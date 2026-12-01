@@ -34,6 +34,7 @@ struct Job {
 struct Rewinds(Arc<AtomicUsize>);
 
 #[subscriber(KafkaTopic::new("seek-jobs"))]
+#[allow(unreachable_code)]
 async fn rewind_stuck_job(
     job: &Job,
     ctx: &mut Context<'_, KafkaContext, Rewinds>,

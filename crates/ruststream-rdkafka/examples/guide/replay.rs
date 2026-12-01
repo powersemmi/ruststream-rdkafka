@@ -67,6 +67,7 @@ struct Projections {
     KafkaTopic::new("ledger").group("balances").commit(Commit::Tracked),
     start_at(KafkaPosition::earliest())
 )]
+#[allow(unreachable_code)]
 async fn project_balance(
     entry: &Entry,
     ctx: &mut Context<'_, KafkaContext, Projections>,
