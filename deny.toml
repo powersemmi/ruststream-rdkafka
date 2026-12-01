@@ -12,6 +12,9 @@ ignore = [
     # paste is unmaintained and feature-complete. It reaches only the publish cost test, through
     # the jemalloc counters that test reads; nothing a user builds depends on it.
     { id = "RUSTSEC-2024-0436", reason = "paste reaches only a test, through tikv-jemalloc-ctl" },
+    # chrono is unmaintained and has no safe upgrade. ruststream-rdkafka uses it directly and
+    # schemars' chrono support pulls it in too.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a direct dependency and schemars pulls it too; no maintained release exists" },
 ]
 
 [licenses]
