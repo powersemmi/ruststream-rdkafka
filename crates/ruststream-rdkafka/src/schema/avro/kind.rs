@@ -5,8 +5,8 @@
 //! `` `i32` cannot carry the Avro type `long` declared at `Order__id__in__orders_value__0002_add_item` ``.
 
 use std::borrow::Cow;
-use std::convert::Infallible;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::time::Duration;
