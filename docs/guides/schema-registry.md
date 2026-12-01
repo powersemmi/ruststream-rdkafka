@@ -17,7 +17,7 @@ In RustStream the schema belongs to the codec, so handlers take and return plain
 ```toml title="Cargo.toml"
 [dependencies]
 ruststream-rdkafka = { version = "0.8", features = ["avro"] }
-apache-avro = { version = "0.22", features = ["derive"] }
+apache-avro = { version = "0.23", features = ["derive"] }
 ```
 
 The `avro` feature adds the Avro codec on top of `schema-registry`, which brings the registry client and the envelope.

@@ -1,4 +1,4 @@
-//! The derived type as `apache_avro`'s `AvroSchema` derive (0.22) sees it: the record's name,
+//! The derived type as `apache_avro`'s `AvroSchema` derive (0.23) sees it: the record's name,
 //! the fields with their names on the wire, and the Avro attributes that change a field's form.
 //!
 //! Serde's attributes are read by `serde_derive_internals`, the parser serde's own derive uses,

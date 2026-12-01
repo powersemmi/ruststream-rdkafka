@@ -19,7 +19,7 @@ fn the_derive_exports_the_runtime_schema() {
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
              [workspace]\n\n[dependencies]\n\
              ruststream-rdkafka = {{ path = {rdkafka:?}, features = [\"avro\", \"schema-check\"] }}\n\
-             apache-avro = {{ version = \"0.22\", features = [\"derive\"] }}\n\
+             apache-avro = {{ version = \"0.23\", features = [\"derive\"] }}\n\
              serde = {{ version = \"1\", features = [\"derive\"] }}\n\
              serde_json = \"1\"\n"
         ),
