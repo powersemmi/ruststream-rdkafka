@@ -2,6 +2,9 @@
 //! production app on `KafkaBroker`, connected in process.
 
 #![cfg(feature = "testing")]
+// The core's expansion maps the error of an infallible context key (`Ctx<Position>`,
+// `Ctx<SeekHandle>`) through `Into`, which rustc 1.100 reports as an unreachable call.
+#![allow(unreachable_code)]
 
 use std::convert::Infallible;
 use std::sync::Arc;
