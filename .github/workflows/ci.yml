@@ -347,7 +347,10 @@ jobs:
       # margin for the later toolchains' builds.
       - name: Free stable's test binaries
         if: "!cancelled() && steps.stable.outcome == 'success'"
-        run: find target/debug/deps -maxdepth 1 -type f -executable -delete
+        # Cargo names the binaries it built: their place in the build dir moves between releases.
+        run: |
+          cargo test --locked --workspace --all-features --tests --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' | xargs -r rm -f
 
       - name: cargo test (beta)
         if: "!cancelled() && steps.stable.outcome == 'success'"
