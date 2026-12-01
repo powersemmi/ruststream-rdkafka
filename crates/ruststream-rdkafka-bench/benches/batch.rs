@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Consuming in batches of 64: the subscription hands over one record and whatever librdkafka has
 //! already fetched behind it, up to 64, the handler reads them as a slice, and the runtime settles
