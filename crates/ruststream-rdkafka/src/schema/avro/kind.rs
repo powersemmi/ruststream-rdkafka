@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -42,7 +43,7 @@ pub trait Reads<Kind, Site> {}
 
 macro_rules! marker {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
-        $($(#[$doc])* #[derive(Debug)] #[allow(non_camel_case_types)] pub enum $name {})*
+        $($(#[$doc])* #[derive(Debug)] #[allow(non_camel_case_types)] pub struct $name(Infallible);)*
     };
 }
 

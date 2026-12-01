@@ -8,6 +8,9 @@
 
 // A test drives the app on its own task; the app's cold path carries no Send.
 #![allow(clippy::future_not_send)]
+// The core's expansion maps the error of an infallible context key (`Ctx<Position>`,
+// `Ctx<SeekHandle>`) through `Into`, which rustc 1.100 reports as an unreachable call.
+#![allow(unreachable_code)]
 
 use std::collections::HashMap;
 use std::convert::Infallible;
