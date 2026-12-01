@@ -26,7 +26,7 @@ testing = ["ruststream-rdkafka/testing"]
 [dev-dependencies]
 # The code-cost benchmarks: callgrind and DHAT through gungraun, the release the core uses.
 # `just bench-code` installs the runner of the release the lock file pins.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 ruststream-rdkafka.workspace = true
 ruststream = { workspace = true, features = ["macros", "json"] }
 rdkafka.workspace = true
