@@ -5,6 +5,7 @@
 //! `` `i32` cannot carry the Avro type `long` declared at `Order__id__in__orders_value__0002_add_item` ``.
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Mutex;
@@ -42,7 +43,7 @@ pub trait Reads<Kind, Site> {}
 
 macro_rules! marker {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
-        $($(#[$doc])* #[derive(Debug)] #[allow(non_camel_case_types)] pub enum $name {})*
+        $($(#[$doc])* #[derive(Debug)] #[allow(non_camel_case_types)] pub struct $name(Infallible);)*
     };
 }
 
