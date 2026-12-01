@@ -18,7 +18,7 @@ schema 本身保存在注册中心里。
 ```toml title="Cargo.toml"
 [dependencies]
 ruststream-rdkafka = { version = "0.8", features = ["avro"] }
-apache-avro = { version = "0.22", features = ["derive"] }
+apache-avro = { version = "0.23", features = ["derive"] }
 ```
 
 `avro` feature 在 `schema-registry` 之上加入 Avro 编解码器，后者带来注册中心客户端和信封。

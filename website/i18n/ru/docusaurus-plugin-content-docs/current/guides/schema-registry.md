@@ -18,7 +18,7 @@ import TabItem from '@theme/TabItem';
 ```toml title="Cargo.toml"
 [dependencies]
 ruststream-rdkafka = { version = "0.8", features = ["avro"] }
-apache-avro = { version = "0.22", features = ["derive"] }
+apache-avro = { version = "0.23", features = ["derive"] }
 ```
 
 Фича `avro` добавляет кодек Avro поверх `schema-registry`, а та приносит клиент реестра и конверт.
