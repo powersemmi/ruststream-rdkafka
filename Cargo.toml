@@ -33,7 +33,7 @@ ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-ma
 ruststream = { version = ">=0.8.0-rc.1, <0.9.0", default-features = false, features = ["tokio"] }
 
 # The `tracing` feature routes librdkafka's own log lines through `tracing` instead of `log`.
-rdkafka = { version = "0.39", features = ["tokio", "tracing"] }
+rdkafka = { version = "0.40", features = ["tokio", "tracing"] }
 bytes = "1"
 # The cart a delivery carries its record on (see `record`).
 yoke = { version = "0.8", features = ["derive"] }
