@@ -25,6 +25,8 @@ allow = [
     # Parts of the rdkafka build tree (and the tokio stack) are BSD-licensed;
     # OSI-approved and permissive.
     "BSD-3-Clause",
+    # zstd-sys (through rdkafka-sys) is BSD-3-Clause AND BSD-2-Clause; permissive.
+    "BSD-2-Clause",
     "ISC",
     # unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0; the Unicode license
     # only covers the embedded character tables and is permissive.
