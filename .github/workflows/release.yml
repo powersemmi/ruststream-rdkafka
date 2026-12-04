@@ -34,7 +34,7 @@ jobs:
           fi
 
   crates-io:
-    name: Publish ruststream-rdkafka to crates.io
+    name: Publish to crates.io
     runs-on: ubuntu-latest
     needs: verify
     environment: crates.io
@@ -55,16 +55,19 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
+      # Dependency order: the macros crate before the broker that depends on it, the
+      # command line tool after the broker it depends on.
       - name: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          name=ruststream-rdkafka
-          version=$(cargo metadata --format-version 1 --no-deps \
-            | jq -r --arg n "$name" '.packages[] | select(.name == $n) | .version')
-          index="https://index.crates.io/${name:0:2}/${name:2:2}/${name}"
-          if curl -fsSL "$index" 2>/dev/null | grep -qF "\"vers\":\"${version}\""; then
-            echo "$name $version already on crates.io, skipping"
-          else
-            cargo publish -p "$name"
-          fi
+          for name in ruststream-rdkafka-schema-macros ruststream-rdkafka ruststream-rdkafka-schema-cli; do
+            version=$(cargo metadata --format-version 1 --no-deps \
+              | jq -r --arg n "$name" '.packages[] | select(.name == $n) | .version')
+            index="https://index.crates.io/${name:0:2}/${name:2:2}/${name}"
+            if curl -fsSL "$index" 2>/dev/null | grep -qF "\"vers\":\"${version}\""; then
+              echo "$name $version already on crates.io, skipping"
+            else
+              cargo publish -p "$name"
+            fi
+          done

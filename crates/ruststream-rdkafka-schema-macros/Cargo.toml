@@ -38,7 +38,9 @@ percent-encoding = "2"
 # assertions name, as a service does. The bound is the release the pinned messages were written
 # with: the early 1.0 releases no longer build against their own dependencies.
 trybuild = "1.0.122"
-ruststream-rdkafka = { workspace = true, features = ["schema-check", "schema-registry", "avro", "uuid", "chrono"] }
+# Path only: the version is dropped on publish, so the macros crate does not need the broker
+# (which depends on it) on crates.io first.
+ruststream-rdkafka = { path = "../ruststream-rdkafka", features = ["schema-check", "schema-registry", "avro", "uuid", "chrono"] }
 ruststream = { workspace = true, features = ["macros", "json"] }
 apache-avro = { workspace = true }
 serde = { workspace = true }
