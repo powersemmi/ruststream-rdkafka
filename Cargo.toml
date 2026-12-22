@@ -14,7 +14,7 @@ members = [
 exclude = ["templates"]
 
 [workspace.package]
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -23,8 +23,8 @@ homepage = "https://powersemmi.github.io/ruststream-rdkafka/latest/"
 authors = ["RustStream contributors"]
 
 [workspace.dependencies]
-ruststream-rdkafka = { path = "crates/ruststream-rdkafka", version = "0.8.0-rc.2" }
-ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-macros", version = "0.8.0-rc.2" }
+ruststream-rdkafka = { path = "crates/ruststream-rdkafka", version = "0.8.0-rc.3" }
+ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-macros", version = "0.8.0-rc.3" }
 
 # The lower bound names the pre-release deliberately: cargo excludes pre-release versions from a
 # range whose bounds carry none, so `>=0.8.0` would refuse the 0.8.0-rc candidates. This form
