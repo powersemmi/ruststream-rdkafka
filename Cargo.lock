@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rdkafka"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 dependencies = [
  "apache-avro",
  "bytes",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rdkafka-bench"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 dependencies = [
  "futures",
  "gungraun",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rdkafka-schema-cli"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-rdkafka-schema-macros"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 dependencies = [
  "apache-avro",
  "base64 0.23.1",
