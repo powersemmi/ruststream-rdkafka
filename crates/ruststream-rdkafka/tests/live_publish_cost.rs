@@ -36,7 +36,7 @@ use rdkafka::util::Timeout;
 use ruststream::{Broker, HeaderMap, OutgoingMessage, PublishPolicy, Publisher, Str, Subscriber};
 use ruststream_rdkafka::{
     Commit, EosOptions, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic,
-    PARTITION_KEY_HEADER, SourceOffset, StartOffset,
+    PARTITION_KEY_HEADER, RecordPosition, StartOffset,
 };
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use tikv_jemalloc_ctl::thread;
@@ -168,18 +168,18 @@ async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
         )
         .await
         .expect("subscribe the input");
-    let source = {
+    let position = {
         let mut stream = Box::pin(subscriber.stream());
         let delivery = stream
             .next()
             .await
             .expect("the stream does not end")
             .expect("the delivery arrives");
-        SourceOffset::new(delivery.topic(), delivery.partition(), delivery.offset())
+        RecordPosition::new(delivery.topic(), delivery.partition(), delivery.offset())
     };
 
     let empty = HeaderMap::new();
-    let paired = EosOptions::default().source(source);
+    let paired = EosOptions::default().source(position);
     let through_pipeline = spent(&pipeline, &output, Some(&paired), || {
         headers(&empty, STAMPS)
     })

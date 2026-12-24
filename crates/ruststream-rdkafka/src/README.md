@@ -107,7 +107,8 @@ item's own documentation keeps the detail.
 
 ## Positions
 
-- [KafkaPosition][c-positions]: [`KafkaPosition`], a place in the log.
+- [KafkaPosition][c-positions]: [`KafkaPosition`], a place in the log, and [`RecordPosition`], the
+  place of one delivered record.
 - [start_at][c-start-at]: opening a subscription at a position on every startup.
 - [Seek][c-seek]: [`SeekHandle`](context::keys::SeekHandle) and [`KafkaSeeker`], moving a running
   subscription.

@@ -34,7 +34,7 @@ struct Lines;
 #[subscriber(KafkaTopic::new("carts").commit(Commit::Transactional("checkout-1".into())))]
 async fn split(
     cart: &Cart,
-    Ctx(source): Ctx<Source>,
+    Ctx(position): Ctx<Position>,
     Out(lines): Out<impl Publisher<Options = EosOptions>, Lines>,
 ) -> HandlerOutcome {
     for item in &cart.items {
@@ -42,7 +42,11 @@ async fn split(
             cart_id: cart.id,
             item: item.clone(),
         };
-        let sent = lines.message(&line).source(source.clone()).publish().await;
+        let sent = lines
+            .message(&line)
+            .source(position.clone())
+            .publish()
+            .await;
         // A failed publish aborts the window, which redelivers the cart.
         if sent.is_err() {
             return HandlerOutcome::retry();
@@ -73,7 +77,7 @@ mod tests {
     use std::error::Error;
 
     use ruststream::testing::TestApp;
-    use ruststream_rdkafka::SourceOffset;
+    use ruststream_rdkafka::RecordPosition;
     use ruststream_rdkafka::prelude::*;
 
     use super::{Cart, CartLine, Lines, app};
@@ -99,7 +103,7 @@ mod tests {
             });
         tb.out::<Lines>()
             .assert_called(3)
-            .with_options(&EosOptions::default().source(SourceOffset::new("carts", 0, 0)));
+            .with_options(&EosOptions::default().source(RecordPosition::new("carts", 0, 0)));
         broker
             .subscriber("carts")
             .assert_called_once()

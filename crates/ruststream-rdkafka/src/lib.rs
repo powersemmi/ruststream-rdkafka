@@ -38,9 +38,7 @@ pub mod schema_registry;
 
 pub use broker::{ClosedKafkaBroker, ConnectedKafkaBroker, KafkaBroker};
 pub use distribution::RoundRobin;
-pub use eos::{
-    EosOptions, EosPipeline, EosPublishSteps, EosReplies, KafkaEosPublish, SourceOffset,
-};
+pub use eos::{EosOptions, EosPipeline, EosPublishSteps, EosReplies, KafkaEosPublish};
 pub use error::KafkaError;
 pub use message::{KafkaMessage, PARTITION_KEY_HEADER};
 #[cfg(feature = "protobuf")]
@@ -57,7 +55,7 @@ pub use schema_registry::{
     SchemaCache, SchemaCachePolicy, SchemaFrame, SchemaFramed, SchemaPrefetch, SchemaRegistry,
     SchemaType, SubjectStrategy,
 };
-pub use seek::{KafkaPosition, KafkaSeeker};
+pub use seek::{KafkaPosition, KafkaSeeker, RecordPosition};
 
 pub use subscriber::KafkaSubscriber;
 pub use subscription::{

@@ -80,7 +80,7 @@ import TabItem from '@theme/TabItem';
 触发重建的那条记账也会回来，这一次投影会应用它。
 
 seek 可以使用上面任何一种位置。
-`Ctx<Position>` 保存投递自身的位置：seek 到那里，会重新读取这条记录及其后的一切。
+`Ctx<Position>` 保存投递自身的位置：`seek(position.into())` 会重新读取这条记录及其后的一切。
 `Ctx<Partition>` 和 `Ctx<Offset>` 为 `offset(..)` 位置提供坐标。
 
 ## 在批处理器中 seek {/* #seek-from-a-batch-handler */}

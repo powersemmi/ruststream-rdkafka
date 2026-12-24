@@ -28,7 +28,7 @@ use ruststream::{
     Subscriber, nonzero, subscriber,
 };
 use ruststream_rdkafka::context::KafkaContext;
-use ruststream_rdkafka::context::keys::Source;
+use ruststream_rdkafka::context::keys::Position;
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, KafkaBroker, KafkaEosPublish, KafkaPublish,
     KafkaPublishSteps as _, KafkaTopic, StartOffset,
@@ -99,7 +99,7 @@ impl Converter {
 async fn convert(
     chunk: &Chunk,
     ctx: &mut Context<'_, KafkaContext, Converter>,
-    Ctx(source): Ctx<Source>,
+    Ctx(position): Ctx<Position>,
     Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
 ) -> HandlerOutcome {
     let earlier = ctx.state().next(chunk.id);
@@ -112,7 +112,7 @@ async fn convert(
     let sent = conversions
         .message(&Converted { id: chunk.id })
         .to(ctx.state().output.as_str())
-        .source(source)
+        .source(position)
         .publish()
         .await;
     if sent.is_err() {

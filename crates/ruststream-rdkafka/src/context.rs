@@ -10,8 +10,8 @@
 //!   only the seek handle; each element of a `&[Message<H, T>]` batch carries its own
 //!   coordinates.
 //! - [Seek][seek]: [`keys::SeekHandle`] and [`keys::Position`] move a running subscription.
-//! - [EosPipeline][eos]: [`keys::Source`] gives a hand-written exactly-once publish its
-//!   coordinates.
+//! - [EosPipeline][eos]: [`keys::Position`] names the delivery an exactly-once publish is paired
+//!   with.
 //!
 //! [context]: https://powersemmi.github.io/ruststream-rdkafka/latest/components/context/
 //! [batch]: https://powersemmi.github.io/ruststream-rdkafka/latest/components/context/batch-context/
@@ -24,10 +24,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ruststream::{BuildBatchContext, BuildContext, Field, Str};
 
-use crate::eos::SourceOffset;
 use crate::message::KafkaMessage;
 use crate::record::Shared;
-use crate::seek::{KafkaPosition, KafkaSeeker};
+use crate::seek::{KafkaSeeker, RecordPosition};
 use crate::tracker::ReadPosition;
 
 /// Native Kafka delivery metadata plus this subscription's reposition handle, built once per
@@ -89,21 +88,17 @@ impl KafkaContext {
         self.topic_name().clone()
     }
 
-    /// The delivery's source coordinates, as an exactly-once pipeline takes them.
-    pub(crate) fn source(&self) -> SourceOffset {
-        SourceOffset::new(self.shared_topic(), self.partition, self.offset).read_in(self.read)
-    }
-
     /// The record key in the form the delivery carries it, handed over the same way.
     pub(crate) fn shared_key(&self) -> Option<Bytes> {
         self.key.clone()
     }
 
-    /// This delivery's own coordinates: seeking to them redelivers exactly this record, and the
-    /// ordered suffix behind it on the partition.
+    /// This delivery's own place in the log. An exactly-once publish is paired with it, and a
+    /// seek to it redelivers exactly this record, and the ordered suffix behind it on the
+    /// partition.
     #[must_use]
-    pub fn position(&self) -> KafkaPosition {
-        KafkaPosition::topic_offset(self.topic(), self.partition, self.offset)
+    pub fn position(&self) -> RecordPosition {
+        RecordPosition::new(self.shared_topic(), self.partition, self.offset).read_in(self.read)
     }
 
     /// The handle repositioning the subscription this delivery came from.
@@ -212,9 +207,7 @@ pub mod keys {
     use bytes::Bytes;
     use ruststream::{ContextField, Str};
 
-    use super::{Field, KafkaBatchContext, KafkaContext, KafkaPosition, KafkaSeeker};
-
-    use crate::eos::SourceOffset;
+    use super::{Field, KafkaBatchContext, KafkaContext, KafkaSeeker, RecordPosition};
 
     /// Reads the source topic name.
     ///
@@ -322,30 +315,11 @@ pub mod keys {
         }
     }
 
-    /// Reads the delivery's source coordinates as one value, the form the
-    /// [`source`](crate::EosPublishSteps::source) step of an exactly-once publish takes.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct Source;
-
-    impl Field<KafkaContext> for Source {
-        type Value<'a> = SourceOffset;
-
-        fn get(self, src: &KafkaContext) -> SourceOffset {
-            src.source()
-        }
-    }
-
-    impl ContextField for Source {
-        type Context = KafkaContext;
-        type Value = SourceOffset;
-        fn read(self, src: &KafkaContext) -> SourceOffset {
-            src.source()
-        }
-    }
-
-    /// Reads this delivery's own log coordinates, in the form
-    /// [`Seeker::seek`](ruststream::Seeker::seek) takes: seeking to them redelivers exactly this
-    /// record.
+    /// Reads this delivery's own place in the log, a [`RecordPosition`].
+    ///
+    /// The [`source`](crate::EosPublishSteps::source) step of an exactly-once publish takes it as
+    /// it is. [`Seeker::seek`](ruststream::Seeker::seek) takes it converted, `position.into()`,
+    /// and redelivers exactly this record.
     ///
     /// # Examples
     ///
@@ -359,10 +333,10 @@ pub mod keys {
     /// #[subscriber("orders")]
     /// async fn place(
     ///     order: &Order,
-    ///     Ctx(here): Ctx<Position>,
+    ///     Ctx(position): Ctx<Position>,
     ///     Ctx(seeker): Ctx<SeekHandle>,
     /// ) -> HandlerOutcome {
-    ///     if order.id == 0 && seeker.seek(here).await.is_err() {
+    ///     if order.id == 0 && seeker.seek(position.into()).await.is_err() {
     ///         return HandlerOutcome::retry();
     ///     }
     ///     HandlerOutcome::ack()
@@ -372,17 +346,17 @@ pub mod keys {
     pub struct Position;
 
     impl Field<KafkaContext> for Position {
-        type Value<'a> = KafkaPosition;
+        type Value<'a> = RecordPosition;
 
-        fn get(self, src: &KafkaContext) -> KafkaPosition {
+        fn get(self, src: &KafkaContext) -> RecordPosition {
             src.position()
         }
     }
 
     impl ContextField for Position {
         type Context = KafkaContext;
-        type Value = KafkaPosition;
-        fn read(self, src: &KafkaContext) -> KafkaPosition {
+        type Value = RecordPosition;
+        fn read(self, src: &KafkaContext) -> RecordPosition {
             src.position()
         }
     }

@@ -25,6 +25,7 @@ A handler binds one field with [`Ctx<K>`](api:ruststream::runtime::Ctx), where `
 A body that reads several fields takes `ctx: &mut Context<'_, KafkaContext>` instead and calls `ctx.context(key)` per field, as the manual form does.
 Reading the context also hands it to the retry position, where [ToSourceTopic](../settlement/to-source-topic.md) reads the topic.
 The same context carries the [`Position`](../positions/index.md) and [`SeekHandle`](../positions/seek.md) keys, which move the subscription through the log.
+`Position` also names the delivery an [exactly-once publish](../transactions/exactly-once/eos-pipeline.md) is paired with.
 
 ## Example
 

@@ -22,7 +22,7 @@ use ruststream::{
 use ruststream_rdkafka::{
     Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, KafkaBroker, KafkaEosPublish,
     KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish,
-    KafkaSubscriber, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER, SourceOffset,
+    KafkaSubscriber, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER, RecordPosition,
     StartOffset,
 };
 use tokio::runtime;
@@ -225,13 +225,13 @@ async fn a_window_opened_from_a_stopped_runtime_still_commits() {
 
     let mut input = Box::pin(subscriber.stream());
     let msg = ready(&mut input).expect("the input record");
-    let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
+    let position = RecordPosition::new(msg.topic(), msg.partition(), msg.offset());
     let forwarding = pipeline.clone();
     on_foreign_runtime(async move || {
         forwarding
             .message(&Body(b"a".to_vec()))
             .to("eos-foreign-out")
-            .source(source)
+            .source(position)
             .publish()
             .await
             .expect("the publish opens the window");
@@ -268,7 +268,7 @@ async fn forward(pipeline: &EosPipeline, msg: KafkaMessage, output: &str) {
     pipeline
         .message(&Body(msg.payload().to_vec()))
         .to(output)
-        .source(SourceOffset::new(
+        .source(RecordPosition::new(
             msg.topic(),
             msg.partition(),
             msg.offset(),

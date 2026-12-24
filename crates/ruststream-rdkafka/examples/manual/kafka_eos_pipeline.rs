@@ -45,14 +45,18 @@ where
         outs: &Outs<(W,)>,
         ctx: &mut Context<'_, KafkaContext>,
     ) -> Result<(), HandlerOutcome> {
-        let source = ctx.context(Source);
+        let position = ctx.context(Position);
         let lines = outs.get(Lines);
         for item in &cart.items {
             let line = CartLine {
                 cart_id: cart.id,
                 item: item.clone(),
             };
-            let sent = lines.message(&line).source(source.clone()).publish().await;
+            let sent = lines
+                .message(&line)
+                .source(position.clone())
+                .publish()
+                .await;
             // A failed publish aborts the window, which redelivers the cart.
             if sent.is_err() {
                 return Err(HandlerOutcome::retry());
@@ -87,7 +91,7 @@ mod tests {
     use std::error::Error;
 
     use ruststream::testing::TestApp;
-    use ruststream_rdkafka::SourceOffset;
+    use ruststream_rdkafka::RecordPosition;
     use ruststream_rdkafka::prelude::*;
 
     use super::{Cart, CartLine, Lines, app};
@@ -113,7 +117,7 @@ mod tests {
             });
         tb.out::<Lines>()
             .assert_called(3)
-            .with_options(&EosOptions::default().source(SourceOffset::new("carts", 0, 0)));
+            .with_options(&EosOptions::default().source(RecordPosition::new("carts", 0, 0)));
         broker
             .subscriber("carts")
             .assert_called_once()

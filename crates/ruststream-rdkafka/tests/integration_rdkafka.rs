@@ -41,7 +41,7 @@ use ruststream_rdkafka::{
     Assignment, Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, EosReplies,
     KafkaBroker, KafkaEosPublish, KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions,
     KafkaPosition, KafkaPublish, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER,
-    PartitionLanes, RoundRobin, SourceOffset, StartOffset, ToSourceTopic,
+    PartitionLanes, RecordPosition, RoundRobin, StartOffset, ToSourceTopic,
 };
 use serde::Deserialize;
 use tokio::sync::Notify;
@@ -1757,7 +1757,7 @@ async fn forward(pipeline: &EosPipeline, msg: &KafkaMessage, output: &str) {
     pipeline
         .message(&Forwarded(msg.payload().to_vec()))
         .to(output)
-        .source(SourceOffset::new(
+        .source(RecordPosition::new(
             msg.topic(),
             msg.partition(),
             msg.offset(),

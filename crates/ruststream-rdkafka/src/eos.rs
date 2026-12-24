@@ -42,6 +42,7 @@ use crate::message::KafkaMessage;
 use crate::publisher::{
     KafkaOutcome, KafkaPublish, KafkaTransactionalPublish, KafkaTransactionalPublisher, refused,
 };
+use crate::seek::RecordPosition;
 use crate::tracker::{
     CommitTracker, PartitionSlot, ReadPosition, Settled, TrackedConsumer, TrackingContext,
 };
@@ -173,63 +174,6 @@ impl LiveSource {
     }
 }
 
-/// The source coordinates of one delivery, which every record published into an exactly-once
-/// window is paired with ([`source`](EosPublishSteps::source)).
-///
-/// In a handler, take them as a `Ctx(source): Ctx<Source>` extractor parameter, or read the
-/// [`keys::Source`](crate::context::keys::Source) field off a declared ctx parameter.
-///
-/// Coordinates taken from a delivery also say which read of the record it was. When a window
-/// aborts, its records are read again, and a handler still running for the earlier read can no
-/// longer publish: the pipeline refuses its coordinates, so the output is published by the new
-/// read alone. Two values are equal when they name the same record.
-#[derive(Debug, Clone)]
-pub struct SourceOffset {
-    topic: Str,
-    partition: i32,
-    offset: i64,
-    /// The read position the delivery was pulled in, for coordinates that come from one.
-    read: Option<ReadPosition>,
-}
-
-impl PartialEq for SourceOffset {
-    fn eq(&self, other: &Self) -> bool {
-        self.topic == other.topic
-            && self.partition == other.partition
-            && self.offset == other.offset
-    }
-}
-
-impl Eq for SourceOffset {}
-
-impl SourceOffset {
-    /// Builds the coordinates by hand; in a handler prefer the
-    /// [`keys::Source`](crate::context::keys::Source) key, whose coordinates also say which read
-    /// of the record the delivery was.
-    #[must_use]
-    pub fn new(topic: impl Into<Str>, partition: i32, offset: i64) -> Self {
-        Self {
-            // The name is shared from here on: a window enrolls, waits on and commits a
-            // partition under this key many times over, and none of those copies it. A caller
-            // holding the subscription's own name hands it over for a reference count.
-            topic: topic.into(),
-            partition,
-            offset,
-            read: None,
-        }
-    }
-
-    /// The same coordinates, as the delivery pulled in `read` carries them.
-    pub(crate) const fn read_in(mut self, read: Option<ReadPosition>) -> Self {
-        self.read = read;
-        self
-    }
-
-    fn key(&self) -> (Str, i32) {
-        (self.topic.clone(), self.partition)
-    }
-}
-
 /// Where the pipeline's current window stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -305,9 +249,9 @@ impl Window {
     }
 
     /// Whether the record at `source` is being read again, by a delivery other than this one.
-    fn superseded(&self, source: &SourceOffset) -> bool {
+    fn superseded(&self, source: &RecordPosition) -> bool {
         !self.replayed.is_empty()
-            && source.read.is_some_and(|read| {
+            && source.read().is_some_and(|read| {
                 self.replayed
                     .get(&read.partition())
                     .is_some_and(|current| read.generation() < *current)
@@ -706,7 +650,7 @@ impl EosPipeline {
 
     /// Joins the open window (opening one when idle), waiting out a commit in progress
     /// unless the delivery is already part of it.
-    async fn admit(&self, source: &SourceOffset) -> Result<Admitted<'_>, KafkaError> {
+    async fn admit(&self, source: &RecordPosition) -> Result<Admitted<'_>, KafkaError> {
         let key = source.key();
         loop {
             // The waiter is created before the phase check so a transition landing in
@@ -726,7 +670,7 @@ impl EosPipeline {
                     }
                     _ if voided || window.failed.is_some() => Admission::Wait,
                     Phase::Open => {
-                        window.enroll(&key, source.offset);
+                        window.enroll(&key, source.offset());
                         Admission::Admitted(window.epoch)
                     }
                     Phase::Opening => Admission::Wait,
@@ -737,9 +681,9 @@ impl EosPipeline {
                         let participant = window
                             .enrolled
                             .get(&key)
-                            .is_some_and(|enrolled| source.offset <= enrolled.highest);
+                            .is_some_and(|enrolled| source.offset() <= enrolled.highest);
                         if participant {
-                            window.enroll(&key, source.offset);
+                            window.enroll(&key, source.offset());
                             Admission::Admitted(window.epoch)
                         } else {
                             Admission::Wait
@@ -760,7 +704,7 @@ impl EosPipeline {
     /// Opens the transaction as the winning publisher and spawns the window's commit task.
     async fn open_window(
         &self,
-        source: &SourceOffset,
+        source: &RecordPosition,
         key: &(Str, i32),
     ) -> Result<Admitted<'_>, KafkaError> {
         // The registry lookup happens once per window, here, and the publish path reads the
@@ -790,7 +734,7 @@ impl EosPipeline {
                 window.phase = Phase::Open;
                 window.failed = None;
                 window.publishing = 0;
-                window.enroll(key, source.offset);
+                window.enroll(key, source.offset());
                 let epoch = window.epoch;
                 drop(window);
                 // On the runtime the broker connected on, not the publishing caller's: the
@@ -874,12 +818,14 @@ impl Drop for Admitted<'_> {
 }
 
 /// The error of a publish on behalf of a delivery whose record is being read again.
-fn superseded(source: &SourceOffset) -> KafkaError {
+fn superseded(source: &RecordPosition) -> KafkaError {
     KafkaError::Publish(
         format!(
             "{}[{}] is being read again from offset {} or below, after an aborted EOS window or a \
              reposition; this delivery is superseded by its replay",
-            source.topic, source.partition, source.offset,
+            source.topic(),
+            source.partition(),
+            source.offset(),
         )
         .into(),
     )
@@ -1138,12 +1084,12 @@ pub(crate) fn encode_source(
     source
 }
 
-fn decode_source(value: &str) -> Option<SourceOffset> {
+fn decode_source(value: &str) -> Option<RecordPosition> {
     let mut parts = value.splitn(3, ':');
     let partition = parts.next()?.parse().ok()?;
     let (offset, read) = parts.next()?.split_once('@')?;
     let topic = parts.next()?;
-    let source = SourceOffset::new(topic, partition, offset.parse().ok()?);
+    let source = RecordPosition::new(topic, partition, offset.parse().ok()?);
     Some(source.read_in(Some(read.parse().ok()?)))
 }
 
@@ -1233,7 +1179,7 @@ impl Publisher for EosPipeline {
                 KafkaError::InvalidOptions(format!(
                     "a record for {} names no source delivery, so the exactly-once pipeline {} \
                      has no offset to commit it with: name it on the publish, \
-                     `.message(..).source(source).publish()` with `Ctx(source): Ctx<Source>`, or \
+                     `.message(..).source(position).publish()` with `Ctx(position): Ctx<Position>`, or \
                      mount a reply with `.transform(EosReplies)` on a `Commit::Transactional` \
                      subscription",
                     msg.name(),
@@ -1265,8 +1211,8 @@ mod tests {
         let read = "7.1.4".parse().expect("a read position");
         let encoded = encode_source("orders:eu:v1", 3, 42, read);
         let decoded = decode_source(&encoded).expect("decodes");
-        assert_eq!(decoded, SourceOffset::new("orders:eu:v1", 3, 42));
-        assert_eq!(decoded.read, Some(read));
+        assert_eq!(decoded, RecordPosition::new("orders:eu:v1", 3, 42));
+        assert_eq!(decoded.read(), Some(read));
     }
 
     #[test]

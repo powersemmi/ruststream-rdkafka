@@ -16,12 +16,14 @@ use ruststream::runtime::{
 };
 use ruststream::subscriber;
 use ruststream::testing::TestApp;
-use ruststream::{OutSlot, Outgoing, OutgoingMessage, Publisher, TransactionalPublisher};
+use ruststream::{
+    OutSlot, Outgoing, OutgoingMessage, Publisher, Seeker as _, TransactionalPublisher,
+};
 use ruststream_rdkafka::context::KafkaContext;
-use ruststream_rdkafka::context::keys::{Partition, Source};
+use ruststream_rdkafka::context::keys::{Partition, Position, SeekHandle};
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
-    KafkaPublish, KafkaTopic, KafkaTopics, PartitionLanes, RoundRobin, SourceOffset,
+    KafkaPublish, KafkaTopic, KafkaTopics, PartitionLanes, RecordPosition, RoundRobin,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
@@ -337,7 +339,7 @@ impl Tries {
 async fn convert(
     chunk: &Chunk,
     ctx: &mut Context<'_, KafkaContext, Tries>,
-    Ctx(source): Ctx<Source>,
+    Ctx(position): Ctx<Position>,
     Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
 ) -> HandlerOutcome {
     let earlier = ctx.state().next(chunk.id);
@@ -352,7 +354,7 @@ async fn convert(
     let sent = conversions
         .message(&converted)
         .to("converted")
-        .source(source.clone())
+        .source(position.clone())
         .publish()
         .await;
     if sent.is_err() {
@@ -363,7 +365,7 @@ async fn convert(
         conversions
             .message(&converted)
             .to("not a topic")
-            .source(source)
+            .source(position)
             .publish()
             .await
             .ok();
@@ -602,7 +604,7 @@ async fn forget_the_source(
     {
         Ok(()) => HandlerOutcome::ack(),
         Err(err) => {
-            assert!(err.to_string().contains(".source(source)"), "{err}");
+            assert!(err.to_string().contains(".source(position)"), "{err}");
             HandlerOutcome::drop()
         }
     }
@@ -638,14 +640,14 @@ async fn a_record_without_a_source_is_refused() {
 #[subscriber(KafkaTopic::new("placed-in").commit(Commit::Transactional("placed-1".to_owned())))]
 async fn place(
     order: &Order,
-    Ctx(source): Ctx<Source>,
+    Ctx(position): Ctx<Position>,
     Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
 ) -> HandlerOutcome {
     let converted = Converted { id: order.id };
     let sent = conversions
         .message(&converted)
         .to("converted")
-        .source(source)
+        .source(position)
         .partition(0)
         .publish()
         .await;
@@ -671,7 +673,7 @@ async fn an_exactly_once_slot_reports_its_source_and_partition() {
         .await
         .expect("publish");
     let expected = EosOptions::default()
-        .source(SourceOffset::new("placed-in", 0, 0))
+        .source(RecordPosition::new("placed-in", 0, 0))
         .partition(0);
     tb.out::<Conversions>()
         .assert_called_once()
@@ -702,8 +704,64 @@ async fn a_partition_cycle_keeps_an_exactly_once_reply_in_its_window() {
         .assert_called_once()
         .with_options(
             &EosOptions::default()
-                .source(SourceOffset::new("eos-in", 0, 0))
+                .source(RecordPosition::new("eos-in", 0, 0))
                 .partition(0),
         );
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// Books the order, then goes back to it once: the record it published and the seek both start
+/// from the one position the handler read.
+#[subscriber(KafkaTopic::new("rewound-in").commit(Commit::Transactional("rewound-1".to_owned())))]
+async fn book_and_rewind(
+    order: &Order,
+    ctx: &mut Context<'_, KafkaContext, Tries>,
+    Ctx(position): Ctx<Position>,
+    Ctx(seeker): Ctx<SeekHandle>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let first = ctx.state().next(order.id) == 0;
+    let sent = conversions
+        .message(&Converted { id: order.id })
+        .to("converted")
+        .source(position.clone())
+        .publish()
+        .await;
+    if sent.is_err() || (first && seeker.seek(position.into()).await.is_err()) {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// The seek brings the same record back and voids the window its first run published into, so the
+/// output holds the second run's record alone.
+#[tokio::test(start_paused = true)]
+async fn one_position_pairs_a_publish_and_seeks_back_to_its_record() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(|()| async { Ok::<_, Infallible>(Tries::default()) })
+        .with_broker(broker(), |b| {
+            b.include(book_and_rewind)
+                .out(Conversions, KafkaEosPublish::new("rewound-1"))
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+    for id in 0..2 {
+        kafka
+            .message(&Order { id })
+            .to("rewound-in")
+            .publish()
+            .await
+            .expect("publish");
+    }
+    let seen: Vec<u64> = kafka
+        .subscriber("rewound-in")
+        .received::<Order>()
+        .into_iter()
+        .map(|order| order.id)
+        .collect();
+    assert_eq!(seen, [0, 0, 1, 1], "each record comes back once");
+    let converted = kafka.published::<Converted>("converted").decoded();
+    assert_eq!(converted, [Converted { id: 0 }, Converted { id: 1 }]);
     tb.shutdown().await.expect("shutdown");
 }

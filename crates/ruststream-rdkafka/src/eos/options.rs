@@ -3,8 +3,8 @@
 
 use ruststream::runtime::{PublishBuilder, PublishSink};
 
-use super::SourceOffset;
 use crate::publisher::KafkaOptions;
+use crate::seek::RecordPosition;
 
 /// The per-record settings of a publish into an exactly-once pipeline's window: the delivery the
 /// record comes from, and the partition it goes to.
@@ -24,7 +24,7 @@ use crate::publisher::KafkaOptions;
 /// use std::error::Error;
 ///
 /// use ruststream::testing::TestApp;
-/// use ruststream_rdkafka::SourceOffset;
+/// use ruststream_rdkafka::RecordPosition;
 /// use ruststream_rdkafka::prelude::*;
 /// use serde::{Deserialize, Serialize};
 ///
@@ -47,11 +47,11 @@ use crate::publisher::KafkaOptions;
 /// #[subscriber(KafkaTopic::new("payments").commit(Commit::Transactional("ledger-1".into())))]
 /// async fn book(
 ///     payment: &Payment,
-///     Ctx(source): Ctx<Source>,
+///     Ctx(position): Ctx<Position>,
 ///     Out(ledger): Out<impl Publisher<Options = EosOptions>, Ledger>,
 /// ) -> HandlerOutcome {
 ///     let entry = Entry { payment_id: payment.id };
-///     if ledger.message(&entry).source(source).publish().await.is_err() {
+///     if ledger.message(&entry).source(position).publish().await.is_err() {
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -71,7 +71,7 @@ use crate::publisher::KafkaOptions;
 ///
 ///     tb.out::<Ledger>()
 ///         .assert_called_once()
-///         .with_options(&EosOptions::default().source(SourceOffset::new("payments", 0, 0)));
+///         .with_options(&EosOptions::default().source(RecordPosition::new("payments", 0, 0)));
 ///     tb.shutdown().await?;
 ///     Ok(())
 /// }
@@ -87,7 +87,7 @@ use crate::publisher::KafkaOptions;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use]
 pub struct EosOptions {
-    source: Option<SourceOffset>,
+    source: Option<RecordPosition>,
     /// What the record carries as any Kafka record does.
     record: KafkaOptions,
 }
@@ -95,7 +95,7 @@ pub struct EosOptions {
 impl EosOptions {
     /// Pairs the record with the delivery at `source`: it joins the window that commits that
     /// delivery's offset.
-    pub fn source(mut self, source: SourceOffset) -> Self {
+    pub fn source(mut self, source: RecordPosition) -> Self {
         self.source = Some(source);
         self
     }
@@ -109,7 +109,7 @@ impl EosOptions {
 
     /// The delivery this record is paired with, or `None` when nothing named one.
     #[must_use]
-    pub const fn source_setting(&self) -> Option<&SourceOffset> {
+    pub const fn source_setting(&self) -> Option<&RecordPosition> {
         self.source.as_ref()
     }
 
@@ -161,13 +161,13 @@ impl EosOptions {
 /// #[subscriber(KafkaTopic::new("carts").commit(Commit::Transactional("checkout-1".into())))]
 /// async fn split(
 ///     cart: &Cart,
-///     Ctx(source): Ctx<Source>,
+///     Ctx(position): Ctx<Position>,
 ///     Out(lines): Out<impl Publisher<Options = EosOptions>, Lines>,
 /// ) -> HandlerOutcome {
 ///     for item in &cart.items {
 ///         let line = CartLine { cart_id: cart.id, item: item.clone() };
 ///         // A failed publish aborts the window, which redelivers the cart.
-///         if lines.message(&line).source(source.clone()).publish().await.is_err() {
+///         if lines.message(&line).source(position.clone()).publish().await.is_err() {
 ///             return HandlerOutcome::retry();
 ///         }
 ///     }
@@ -187,7 +187,7 @@ impl EosOptions {
 /// A plain publisher has no window, so a slot bounded on its options offers no `source`:
 ///
 /// ```compile_fail,E0599
-/// use ruststream_rdkafka::SourceOffset;
+/// use ruststream_rdkafka::RecordPosition;
 /// use ruststream_rdkafka::prelude::*;
 ///
 /// #[derive(serde::Serialize, Outgoing)]
@@ -196,19 +196,36 @@ impl EosOptions {
 ///     cart_id: u64,
 /// }
 ///
-/// async fn write(lines: impl Publisher<Options = KafkaOptions>, source: SourceOffset) {
-///     let _ = lines.message(&CartLine { cart_id: 7 }).source(source).publish().await;
+/// async fn write(lines: impl Publisher<Options = KafkaOptions>, position: RecordPosition) {
+///     let _ = lines.message(&CartLine { cart_id: 7 }).source(position).publish().await;
+/// }
+/// ```
+///
+/// A source is one delivered record, so a place in the log that names none does not compile:
+///
+/// ```compile_fail,E0308
+/// use ruststream_rdkafka::prelude::*;
+///
+/// #[derive(serde::Serialize, Outgoing)]
+/// #[outgoing(name = "cart-lines")]
+/// struct CartLine {
+///     cart_id: u64,
+/// }
+///
+/// async fn write(lines: impl Publisher<Options = EosOptions>) {
+///     let line = CartLine { cart_id: 7 };
+///     let _ = lines.message(&line).source(KafkaPosition::earliest()).publish().await;
 /// }
 /// ```
 pub trait EosPublishSteps {
     /// Pairs this record with the delivery at `source`, which a handler reads with
-    /// `Ctx(source): Ctx<Source>`: the record becomes visible in the same commit that moves the
+    /// `Ctx(position): Ctx<Position>`: the record becomes visible in the same commit that moves the
     /// delivery's offset.
     ///
     /// Every publish into a window names its source; one that does not fails with
     /// [`KafkaError::InvalidOptions`](crate::KafkaError::InvalidOptions).
     #[must_use]
-    fn source(self, source: SourceOffset) -> Self;
+    fn source(self, source: RecordPosition) -> Self;
 
     /// Produces this one record to `partition`, ahead of the partitioner and the record key.
     #[must_use]
@@ -219,7 +236,7 @@ impl<Sink, Body, Enc, Hdrs, Dest> EosPublishSteps for PublishBuilder<Sink, Body,
 where
     Sink: PublishSink<Options = EosOptions>,
 {
-    fn source(mut self, source: SourceOffset) -> Self {
+    fn source(mut self, source: RecordPosition) -> Self {
         self.options_mut()
             .get_or_insert_with(EosOptions::default)
             .source = Some(source);

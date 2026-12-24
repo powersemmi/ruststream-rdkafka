@@ -13,7 +13,7 @@ A handler moves its running subscription through the [`SeekHandle`](api:ruststre
 
 `Ctx<SeekHandle>` binds a [`KafkaSeeker`](api:ruststream_rdkafka::KafkaSeeker) for the subscription the delivery came from.
 Its `seek(position)` takes a [`KafkaPosition`](./index.md), and the next delivery comes from there.
-`Ctx<Partition>` and [`Ctx<Position>`](api:ruststream_rdkafka::context::keys::Position) give the delivery's own coordinates to aim with.
+`Ctx<Partition>` and [`Ctx<Position>`](api:ruststream_rdkafka::context::keys::Position) give the delivery's own coordinates to aim with; `seeker.seek(position.into())` replays the record itself.
 A seek moves this consumer and no other member of the group.
 It commits nothing, and the next rebalance discards it: whoever gets the partitions resumes from the group's committed offsets.
 Under [`Commit::Tracked`](../settlement/tracked.md) a seek clears the tracked position of every partition it moves, so a later commit never passes records the seek replayed and nobody handled.

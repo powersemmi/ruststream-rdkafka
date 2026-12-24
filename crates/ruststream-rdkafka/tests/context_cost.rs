@@ -20,7 +20,7 @@ use ruststream::{
     Subscribe as _, Subscriber,
 };
 use ruststream_rdkafka::context::KafkaContext;
-use ruststream_rdkafka::context::keys::{Key, Source, Topic};
+use ruststream_rdkafka::context::keys::{Key, Position, Topic};
 use ruststream_rdkafka::{KafkaBroker, KafkaPublish, PARTITION_KEY_HEADER};
 
 use crate::alloc_watch::allocations;
@@ -61,7 +61,7 @@ async fn context() -> KafkaContext {
 /// A context field is handed over, not copied.
 ///
 /// The topic name is the one the subscription minted, the key is the delivery's own bytes, and
-/// the source coordinates are built out of both: all three are owned by reference count, so
+/// the record's position is built on the shared name: all three are owned by reference count, so
 /// reading them as many times as a handler likes costs nothing. The key's buffer is promoted to
 /// a shared block on its first read, which is the one allocation a keyed delivery pays.
 #[tokio::test]
@@ -86,9 +86,9 @@ async fn reading_a_context_field_allocates_nothing() {
 
     let before = allocations();
     for _ in 0..READS {
-        black_box(Source.read(&context));
+        black_box(Position.read(&context));
     }
-    let source = allocations() - before;
+    let position = allocations() - before;
 
     assert!(
         first_key <= 1,
@@ -96,10 +96,10 @@ async fn reading_a_context_field_allocates_nothing() {
          promoted to a shared block once, and nothing else is paid",
     );
     assert_eq!(
-        (topic, key, source),
+        (topic, key, position),
         (0, 0, 0),
         "over {READS} reads each, the topic took {topic} allocations, the key {key} and the \
-         source coordinates {source}: the context is copying what the delivery already holds",
+         position {position}: the context is copying what the delivery already holds",
     );
 }
 

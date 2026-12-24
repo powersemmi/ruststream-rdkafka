@@ -79,7 +79,7 @@ The same handler rebuilds the balances when a posting of a newer revision arrive
 The posting that started the rebuild comes back as well, and this time the projection applies it.
 
 A seek takes any of the positions above.
-`Ctx<Position>` holds the delivery's own position: a seek there reads the record again, and everything after it.
+`Ctx<Position>` holds the delivery's own position: `seek(position.into())` reads the record again, and everything after it.
 `Ctx<Partition>` and `Ctx<Offset>` give the coordinates for an `offset(..)` position.
 
 ## Seek from a batch handler

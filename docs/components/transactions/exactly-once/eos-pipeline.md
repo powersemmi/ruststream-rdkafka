@@ -13,8 +13,8 @@ The [`source`](api:ruststream_rdkafka::EosPublishSteps::source) step of a publis
 
 [`EosPipeline`](api:ruststream_rdkafka::EosPipeline) is the live form of [`EosPublish`](./index.md), so a slot bound to that policy holds one.
 A handler reaches the step through a slot bounded on the pipeline's per-record settings, [`EosOptions`](api:ruststream_rdkafka::EosOptions): `Out<impl Publisher<Options = EosOptions>, Slot>`, with this crate's prelude imported.
-The delivery's coordinates are a [`SourceOffset`](api:ruststream_rdkafka::SourceOffset), read with `Ctx<Source>` ([`context::keys::Source`](api:ruststream_rdkafka::context::keys::Source)).
-`lines.message(&line).source(source).publish()` adds the record to the window and pairs it with that offset.
+The delivery is named by its [`RecordPosition`](api:ruststream_rdkafka::RecordPosition), read with [`Ctx<Position>`](api:ruststream_rdkafka::context::keys::Position), the same key a [seek](../../positions/seek.md) aims with.
+`lines.message(&line).source(position).publish()` adds the record to the window and pairs it with that offset.
 A publish that names no source fails with [`KafkaError::InvalidOptions`](api:ruststream_rdkafka::KafkaError::InvalidOptions), and nothing leaves outside the window.
 The [`partition`](api:ruststream_rdkafka::EosPublishSteps::partition) step pins the record, as on [any Kafka publish](../../publishing/partition.md).
 A handler publishes as many records as it needs, then acks: the settled delivery is what lets the window commit.

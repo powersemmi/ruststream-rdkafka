@@ -74,7 +74,7 @@ pub use ruststream::prelude::*;
 
 pub use ruststream::{Positioned, Seeker, TransactionalPublisher};
 
-pub use crate::context::keys::{Partition, Position, SeekHandle, Source, Topic};
+pub use crate::context::keys::{Partition, Position, SeekHandle, Topic};
 pub use crate::{
     Assignment, Commit, EosOptions, EosPublishSteps, EosReplies, KafkaBroker,
     KafkaEosPublish as EosPublish, KafkaOptions, KafkaPartitionedPublish as PartitionedPublish,
