@@ -9,6 +9,8 @@
 //! duplicate. Concurrent publishes may join an open transaction (only the control calls are
 //! exclusive), which is what lets a `workers(n, by_key)` pool share one transactional id.
 
+mod options;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::pending;
@@ -22,26 +24,23 @@ use rdkafka::consumer::{Consumer as _, ConsumerGroupMetadata, StreamConsumer};
 use rdkafka::{Offset, TopicPartitionList};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
-use ruststream::runtime::{
-    ForReply, OutPipeline, Outgoing, PublishContext, PublishTransform, Reads, Slot,
-};
+use ruststream::runtime::{ForReply, Outgoing, PublishContext, PublishTransform, Reads};
 use ruststream::{
-    Lend, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher, Str, TransactionalPublisher as _,
+    Lend, OutgoingMessage, PairError, PublishPolicy, Publisher, Str, TransactionalPublisher as _,
 };
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{debug, error};
 
+pub use self::options::{EosOptions, EosPublishSteps};
 use crate::broker::ConnectedKafkaBroker;
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
 use crate::message::KafkaMessage;
 use crate::publisher::{
-    KafkaOptions, KafkaOutcome, KafkaPublish, KafkaTransactionalPublish,
-    KafkaTransactionalPublisher, refused,
+    KafkaOutcome, KafkaPublish, KafkaTransactionalPublish, KafkaTransactionalPublisher, refused,
 };
 use crate::tracker::{
     CommitTracker, PartitionSlot, ReadPosition, Settled, TrackedConsumer, TrackingContext,
@@ -174,15 +173,16 @@ impl LiveSource {
     }
 }
 
-/// The source coordinates of one delivery, as [`EosPipeline::publish`] needs them.
+/// The source coordinates of one delivery, which every record published into an exactly-once
+/// window is paired with ([`source`](EosPublishSteps::source)).
 ///
 /// In a handler, take them as a `Ctx(source): Ctx<Source>` extractor parameter, or read the
 /// [`keys::Source`](crate::context::keys::Source) field off a declared ctx parameter.
 ///
 /// Coordinates taken from a delivery also say which read of the record it was. When a window
 /// aborts, its records are read again, and a handler still running for the earlier read can no
-/// longer publish: [`EosPipeline::publish`] refuses its coordinates, so the output is published
-/// by the new read alone. Two values are equal when they name the same record.
+/// longer publish: the pipeline refuses its coordinates, so the output is published by the new
+/// read alone. Two values are equal when they name the same record.
 #[derive(Debug, Clone)]
 pub struct SourceOffset {
     topic: Str,
@@ -532,8 +532,9 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
 ///    (`b.include(handler).out_reply(policy)`) or bound for an `after_startup` hook.
 /// 2. Each source subscription: `Commit::Transactional("pipeline-1".into())` - its consumer
 ///    stops committing offsets on its own and registers with the pipeline instead.
-/// 3. The handler: it receives the paired [`EosPipeline`] and calls
-///    [`publish`](EosPipeline::publish) with the delivery's [`SourceOffset`].
+/// 3. The records: a reply joins the window through the [`EosReplies`] transform, and a handler
+///    that publishes through a slot names the delivery with the
+///    [`source`](EosPublishSteps::source) step.
 ///
 /// # Examples
 ///
@@ -652,6 +653,9 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A handler still running when its window aborts is running for a record that is delivered
 /// again. What it publishes from then on is refused, and how it settles changes nothing.
 ///
+/// Every record names the delivery it comes from: a slot's publish with the
+/// [`source`](EosPublishSteps::source) step, a reply through the [`EosReplies`] transform.
+///
 /// Works best over the default `LaneKey::Partition` worker lanes: a partition processes in
 /// order on one lane, so the settle condition follows the lane head and windows close
 /// promptly. Clones share the pipeline.
@@ -698,47 +702,6 @@ impl EosPipeline {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.inner.id
-    }
-
-    /// Publishes `msg` into the pipeline's open window on behalf of the delivery at `source`,
-    /// with the per-record settings in `options` (`None` for the producer's own placement).
-    ///
-    /// The record joins the window's transaction and becomes visible at its commit, atomically
-    /// with the source position. Publish, then return `Ack`: the settled watermark is what
-    /// releases the window's commit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KafkaError::Closed`] once the broker has shut down and
-    /// [`KafkaError::Publish`] when opening the transaction or producing the record fails, or when
-    /// the delivery's window aborted and its record is being delivered again. The right response
-    /// is to fail the handler (`retry()`): the record comes back either way.
-    ///
-    /// # Cancel safety
-    ///
-    /// Not cancel safe: dropping the future may leave the record in the window's transaction.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the internal window mutex is poisoned, which requires a prior panic
-    /// inside the pipeline (an invariant violation, not an operational failure).
-    pub async fn publish<'msg>(
-        &self,
-        source: &SourceOffset,
-        msg: OutgoingMessage<'msg>,
-        options: Option<&KafkaOptions>,
-    ) -> KafkaOutcome<'msg> {
-        let mut admitted = match self.admit(source).await {
-            Ok(admitted) => admitted,
-            Err(error) => return refused(error, msg),
-        };
-        let sent = self
-            .inner
-            .publisher
-            .publish_in_transaction(msg, options)
-            .await;
-        admitted.failed = sent.is_err();
-        sent
     }
 
     /// Joins the open window (opening one when idle), waiting out a commit in progress
@@ -1153,14 +1116,14 @@ async fn abort_window(inner: &PipelineInner) {
     }
 }
 
-/// Header carrying a transactional delivery's source coordinates through the reply path.
-///
-/// Stamped onto every incoming delivery of a `Commit::Transactional` subscription (the value is
+/// The header a `Commit::Transactional` delivery carries its source coordinates in, as
 /// `"{partition}:{offset}@{read}:{topic}"`, where `read` tells one read of the record from a
-/// later one), relayed onto a publishing handler's reply by
-/// [`EosReplies`], and consumed by the pipeline's [`Publisher`] impl to pair the reply with the
-/// consumed offset. It is stripped from every outgoing publish, so it never reaches the wire.
-pub const EOS_SOURCE_HEADER: &str = "kafka-eos-source";
+/// later one.
+///
+/// It is how [`EosReplies`] reads the coordinates under any handler context: the headers are all a
+/// transform generic over the context sees of the delivery. It stays on the delivery, and a
+/// publish that copies a delivery's headers onto its record leaves it off the wire.
+pub(crate) const EOS_SOURCE_HEADER: &str = "kafka-eos-source";
 
 pub(crate) fn encode_source(
     topic: &str,
@@ -1178,18 +1141,14 @@ pub(crate) fn encode_source(
 fn decode_source(value: &str) -> Option<SourceOffset> {
     let mut parts = value.splitn(3, ':');
     let partition = parts.next()?.parse().ok()?;
-    let offset = parts.next()?;
+    let (offset, read) = parts.next()?.split_once('@')?;
     let topic = parts.next()?;
-    // Coordinates written by hand name the record alone.
-    let (offset, read) = match offset.split_once('@') {
-        Some((offset, read)) => (offset, Some(read.parse().ok()?)),
-        None => (offset, None),
-    };
-    Some(SourceOffset::new(topic, partition, offset.parse().ok()?).read_in(read))
+    let source = SourceOffset::new(topic, partition, offset.parse().ok()?);
+    Some(source.read_in(Some(read.parse().ok()?)))
 }
 
-/// The [`PublishTransform`] relaying [`EOS_SOURCE_HEADER`] from the originating delivery onto
-/// the reply, so the pipeline's [`Publisher`] impl can pair the reply with its consumed offset.
+/// The [`PublishTransform`] pairing a reply with the delivery it answers, as the
+/// [`source`](EosPublishSteps::source) step does for a slot's publish.
 ///
 /// A replying handler over an exactly-once pipeline names it as the mount site's
 /// transform step, right after the policy:
@@ -1199,8 +1158,9 @@ fn decode_source(value: &str) -> Option<SourceOffset> {
 /// value. The chain takes the codec the same way, with a `.codec(..)` step.
 ///
 /// This works only for subscriptions in `Commit::Transactional` mode naming that pipeline's id
-/// (they are what stamps the source coordinates being relayed); a reply from any other
-/// subscription fails with a clear error. The `retry_after` deferred-republish fallback does not
+/// (their deliveries carry the source coordinates); a reply from any other subscription fails with
+/// a clear error. It mounts over an exactly-once pipeline alone, whose per-record settings are the
+/// [`EosOptions`] it writes. The `retry_after` deferred-republish fallback does not
 /// apply to these replies either: a delayed copy would break the offset-record pairing.
 ///
 /// Generic over the handler's context type, so bare handlers (no ctx parameter, no `Ctx`
@@ -1208,120 +1168,24 @@ fn decode_source(value: &str) -> Option<SourceOffset> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EosReplies;
 
-// Generic over the per-record settings too: it writes none, so it mounts over the exactly-once
-// pipeline and over any other Kafka publisher alike.
-impl<C, Options> PublishTransform<ForReply<C>, Options> for EosReplies {
+impl<C> PublishTransform<ForReply<C>, EosOptions> for EosReplies {
     // The coordinates come from the delivery being answered, and the destination is whatever the
     // reply already declares: this transform reads, it never names.
     type Destination = Reads;
 
     fn apply(
         &self,
-        out: &mut Outgoing<'_>,
-        _options: &mut Option<Options>,
+        _out: &mut Outgoing<'_>,
+        options: &mut Option<EosOptions>,
         cx: &PublishContext<'_, C>,
     ) {
-        if let Some(source) = cx.headers().get_shared(EOS_SOURCE_HEADER) {
-            out.headers_mut()
-                .insert(Str::from_static(EOS_SOURCE_HEADER), source);
+        let source = cx
+            .headers()
+            .get_str(EOS_SOURCE_HEADER)
+            .and_then(decode_source);
+        if let Some(source) = source {
+            *options = Some(options.take().unwrap_or_default().source(source));
         }
-    }
-}
-
-/// A slot a handler writes into an exactly-once pipeline's open window through: each record
-/// paired with the delivery it came from.
-///
-/// A handler bounds its slot `Out<impl EosWindow>` and the mount site attaches
-/// [`KafkaEosPublish`]; the records join the window's transaction and become visible at its
-/// commit, atomically with the source positions.
-///
-/// # Examples
-///
-/// ```
-/// # #[cfg(feature = "json")]
-/// # mod demo {
-/// use ruststream::OutgoingMessage;
-/// use ruststream_rdkafka::prelude::*;
-/// # #[derive(serde::Deserialize)]
-/// # struct Cart { id: u64, items: Vec<String> }
-///
-/// /// Splits a cart into one record per item, all committed with the cart's offset.
-/// #[subscriber(KafkaTopic::new("carts").commit(Commit::Transactional("checkout-1".into())))]
-/// async fn split(
-///     cart: &Cart,
-///     Ctx(source): Ctx<Source>,
-///     Out(window): Out<impl EosWindow>,
-/// ) -> HandlerOutcome {
-///     for item in &cart.items {
-///         let record = OutgoingMessage::new("cart-lines", item.as_bytes());
-///         // A failed publish aborts the window, which redelivers the cart.
-///         if window.publish_paired(&source, record, None).await.is_err() {
-///             return HandlerOutcome::retry();
-///         }
-///     }
-///     tracing::info!(cart.id, "split");
-///     HandlerOutcome::ack()
-/// }
-///
-/// fn app() -> impl App {
-///     RustStream::new(AppInfo::new("checkout", "0.1.0")).with_broker(
-///         KafkaBroker::new(["localhost:9092"]).default_group("checkout-svc"),
-///         |b| {
-///             b.include(split)
-///                 .out(DefaultSlot, EosPublish::new("checkout-1"))
-///                 .build()
-///         },
-///     )
-/// }
-/// # }
-/// # fn main() {}
-/// ```
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` does not write into an exactly-once pipeline's window",
-    note = "for an `Out<impl EosWindow, _>` slot, attach a `KafkaEosPublish` policy"
-)]
-pub trait EosWindow: Send + Sync {
-    /// Publishes `msg` into the open window on behalf of the delivery at `source`, as
-    /// [`EosPipeline::publish`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`EosPipeline::publish`].
-    fn publish_paired<'msg>(
-        &self,
-        source: &SourceOffset,
-        msg: OutgoingMessage<'msg>,
-        options: Option<&KafkaOptions>,
-    ) -> impl Future<Output = PublishOutcome<'msg, KafkaError, Lend>> + Send;
-}
-
-impl EosWindow for EosPipeline {
-    fn publish_paired<'msg>(
-        &self,
-        source: &SourceOffset,
-        msg: OutgoingMessage<'msg>,
-        options: Option<&KafkaOptions>,
-    ) -> impl Future<Output = PublishOutcome<'msg, KafkaError, Lend>> + Send {
-        self.publish(source, msg, options)
-    }
-}
-
-// The arena entry a handler's `Out` parameter binds, as for `PartitionLanes`: the entry's `Deref`
-// reaches the wired pipeline, and this impl lets the slot satisfy the capability bound itself.
-// The records leave through the pipeline, outside the slot's test capture.
-impl<M, W, EncodeCodec, Pipe, Body> EosWindow for Slot<M, W, EncodeCodec, Pipe, Body>
-where
-    W: EosWindow,
-    EncodeCodec: Send + Sync,
-    Pipe: OutPipeline<W>,
-{
-    fn publish_paired<'msg>(
-        &self,
-        source: &SourceOffset,
-        msg: OutgoingMessage<'msg>,
-        options: Option<&KafkaOptions>,
-    ) -> impl Future<Output = PublishOutcome<'msg, KafkaError, Lend>> + Send {
-        (**self).publish_paired(source, msg, options)
     }
 }
 
@@ -1329,63 +1193,66 @@ impl Publisher for EosPipeline {
     // The record goes out through the transactional publisher underneath, which reads the bytes.
     type Payload = Lend;
     type Error = KafkaError;
-    type Options = KafkaOptions;
+    type Options = EosOptions;
 
-    /// Publishes a reply into the pipeline's open window, paired with the source coordinates
-    /// the [`EOS_SOURCE_HEADER`] carries (stripped before the record is produced).
+    /// Publishes `msg` into the pipeline's open window, paired with the delivery the options name
+    /// as its [`source`](EosPublishSteps::source).
+    ///
+    /// The record joins the window's transaction and becomes visible at its commit, atomically
+    /// with the source position. Publish, then return `Ack`: the settled watermark is what
+    /// releases the window's commit.
     ///
     /// # Errors
     ///
-    /// Returns [`KafkaError::InvalidOptions`] when the header is missing or malformed - the
-    /// originating subscription is not in `Commit::Transactional` mode for this pipeline, or
-    /// the mount site left the [`EosReplies`] transform off the chain; otherwise as
-    /// [`EosPipeline::publish`](EosPipeline::publish).
+    /// Returns [`KafkaError::InvalidOptions`] when the options name no source,
+    /// [`KafkaError::Closed`] once the broker has shut down, and [`KafkaError::Publish`] when
+    /// opening the transaction or producing the record fails, or when the delivery's window
+    /// aborted and its record is being delivered again. The right response to a failed publish is
+    /// to fail the handler (`retry()`): the record comes back either way.
     ///
     /// # Cancel safety
     ///
     /// Not cancel safe: dropping the future may leave the record in the window's transaction.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the internal window mutex is poisoned, which requires a prior panic
+    /// inside the pipeline (an invariant violation, not an operational failure).
     async fn publish<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
     ) -> KafkaOutcome<'msg> {
-        let Some(source) = msg
-            .headers()
-            .get_str(EOS_SOURCE_HEADER)
-            .and_then(decode_source)
+        // A run-time check because the core hands a publisher its settings as an option every
+        // publish may leave empty: a reply is published with whatever the mount site's transforms
+        // wrote, and nothing in the types says a transform wrote this one.
+        let Some((options, source)) =
+            options.and_then(|options| Some((options, options.source_setting()?)))
         else {
             return refused(
-                KafkaError::InvalidOptions(
-                    "an EOS reply carries no source coordinates: the subscription must be in \
-                 `Commit::Transactional` mode for this pipeline, and the reply publisher must \
-                 relay them (add the `EosReplies` transform to the mount site's chain, \
-                 `.out_reply(KafkaEosPublish::new(id)).transform(EosReplies)`)"
-                        .to_owned(),
-                ),
+                KafkaError::InvalidOptions(format!(
+                    "a record for {} names no source delivery, so the exactly-once pipeline {} \
+                     has no offset to commit it with: name it on the publish, \
+                     `.message(..).source(source).publish()` with `Ctx(source): Ctx<Source>`, or \
+                     mount a reply with `.transform(EosReplies)` on a `Commit::Transactional` \
+                     subscription",
+                    msg.name(),
+                    self.inner.id,
+                )),
                 msg,
             );
         };
-        // The reply is rebuilt without the coordinates, so the map the publish filled moves into
-        // the record rather than being copied into it.
-        let (topic, payload, mut headers) = msg.into_parts();
-        let coordinates = headers.remove(EOS_SOURCE_HEADER);
-        let stripped = OutgoingMessage::with_payload(topic, payload).with_headers(headers);
-        self.publish(&source, stripped, options)
-            .await
-            .map_err(|failed| {
-                // The message goes back the way it came, coordinates included, so a caller that
-                // publishes it again reaches the same window.
-                let (error, unsent) = failed.into_parts();
-                let Some(unsent) = unsent else {
-                    return PublishMessageError::new(error);
-                };
-                let (topic, payload, mut headers) = unsent.into_parts();
-                if let Some(coordinates) = coordinates {
-                    headers.insert(Str::from_static(EOS_SOURCE_HEADER), coordinates);
-                }
-                let restored = OutgoingMessage::with_payload(topic, payload).with_headers(headers);
-                PublishMessageError::with_message(error, restored)
-            })
+        let mut admitted = match self.admit(source).await {
+            Ok(admitted) => admitted,
+            Err(error) => return refused(error, msg),
+        };
+        let sent = self
+            .inner
+            .publisher
+            .publish_in_transaction(msg, Some(options.record()))
+            .await;
+        admitted.failed = sent.is_err();
+        sent
     }
 }
 
@@ -1403,19 +1270,13 @@ mod tests {
     }
 
     #[test]
-    fn coordinates_written_by_hand_name_the_record_alone() {
-        let decoded = decode_source("3:42:orders").expect("decodes");
-        assert_eq!(decoded, SourceOffset::new("orders", 3, 42));
-        assert_eq!(decoded.read, None);
-    }
-
-    #[test]
     fn malformed_source_headers_are_rejected() {
         for bad in [
             "",
             "3",
             "3:x:orders",
             "x:42:orders",
+            "3:42:orders",
             "3:42@7:orders",
             "3:42@7.x.1:orders",
         ] {

@@ -12,16 +12,18 @@ use std::thread;
 use std::time::Duration;
 
 use futures::{FutureExt as _, Stream, StreamExt};
+use ruststream::runtime::PublishExt as _;
 use ruststream::testing::{InProcess as _, TestableBroker as _};
 use ruststream::{
-    AckError, ConnectedBroker as _, HeaderMap, IncomingMessage, OutgoingMessage, Partitioned,
-    PublishPolicy as _, Publisher, RawMessage, Seekable as _, Seeker as _, Settle, Subscribe as _,
-    Subscriber, SubscriptionSource as _, TransactionalPublisher,
+    AckError, ConnectedBroker as _, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
+    Partitioned, PublishPolicy as _, Publisher, RawMessage, Seekable as _, Seeker as _, Serialized,
+    Settle, Subscribe as _, Subscriber, SubscriptionSource as _, TransactionalPublisher,
 };
 use ruststream_rdkafka::{
-    Commit, ConnectedKafkaBroker, EosPipeline, KafkaBroker, KafkaEosPublish, KafkaError,
-    KafkaMessage, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish, KafkaSubscriber,
-    KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER, SourceOffset, StartOffset,
+    Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, KafkaBroker, KafkaEosPublish,
+    KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish,
+    KafkaSubscriber, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER, SourceOffset,
+    StartOffset,
 };
 use tokio::runtime;
 use tokio::sync::oneshot;
@@ -227,11 +229,10 @@ async fn a_window_opened_from_a_stopped_runtime_still_commits() {
     let forwarding = pipeline.clone();
     on_foreign_runtime(async move || {
         forwarding
-            .publish(
-                &source,
-                OutgoingMessage::new("eos-foreign-out", b"a".as_slice()),
-                None,
-            )
+            .message(&Body(b"a".to_vec()))
+            .to("eos-foreign-out")
+            .source(source)
+            .publish()
             .await
             .expect("the publish opens the window");
     })
@@ -258,16 +259,21 @@ async fn eos_source(broker: &ConnectedKafkaBroker, topic: &str, id: &str) -> Kaf
         .expect("subscribe an exactly-once source")
 }
 
+/// A record whose body is these bytes, bound for the topic its publish names.
+#[derive(Outgoing, Serialized)]
+struct Body(Vec<u8>);
+
 /// Publishes the delivery's payload to `output` through the pipeline, and settles it.
 async fn forward(pipeline: &EosPipeline, msg: KafkaMessage, output: &str) {
-    let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
-    let payload = msg.payload().to_vec();
     pipeline
-        .publish(
-            &source,
-            OutgoingMessage::new(output, payload.as_slice()),
-            None,
-        )
+        .message(&Body(msg.payload().to_vec()))
+        .to(output)
+        .source(SourceOffset::new(
+            msg.topic(),
+            msg.partition(),
+            msg.offset(),
+        ))
+        .publish()
         .await
         .expect("the pipeline takes the record");
     msg.ack().await.expect("ack");

@@ -130,7 +130,8 @@ item's own documentation keeps the detail.
   [`KafkaPartitionedPublish`] and [`PartitionLanes`].
 - [Exactly once][c-eos]: [`KafkaEosPublish`] with [`Commit::Transactional`].
 - [EosReplies][c-eos-replies]: [`EosReplies`] joins replies to the open window.
-- [EosPipeline][c-eos-pipeline]: [`EosPipeline`] and [`SourceOffset`] publish into it by hand.
+- [EosPipeline][c-eos-pipeline]: [`EosOptions`] and [`EosPublishSteps::source`] pair a slot's
+  record with the delivery it comes from.
 
 ## Formats and tooling
 

@@ -21,17 +21,17 @@ use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
-    App, AppInfo, Ctx, DefaultSlot, HandlerOutcome, Out, RustStream, SubscriberSettings as _,
+    App, AppInfo, Ctx, HandlerOutcome, Out, PublishExt as _, RustStream, SubscriberSettings as _,
 };
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, PublishPolicy, Publisher, Settle,
+    Broker, ConnectedBroker, IncomingMessage, OutSlot, Outgoing, PublishPolicy, Publisher, Settle,
     Subscriber, nonzero, subscriber,
 };
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::Source;
 use ruststream_rdkafka::{
-    Commit, EosWindow, KafkaBroker, KafkaEosPublish, KafkaOptions, KafkaPublish, KafkaTopic,
-    StartOffset,
+    Commit, EosOptions, EosPublishSteps as _, KafkaBroker, KafkaEosPublish, KafkaPublish,
+    KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
@@ -59,13 +59,22 @@ fn unique(base: &str) -> String {
 }
 
 /// A unit of work that says how many of its tries fail before publishing, and how many after.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Outgoing)]
 struct Chunk {
     id: u64,
     work_ms: u64,
     fails_before_publish: u32,
     fails_after_publish: u32,
 }
+
+#[derive(Debug, Serialize, Deserialize, Outgoing)]
+struct Converted {
+    id: u64,
+}
+
+#[derive(OutSlot)]
+#[publishes(Converted)]
+struct Conversions;
 
 /// What a run of the converter reads and writes.
 #[derive(Clone)]
@@ -91,7 +100,7 @@ async fn convert(
     chunk: &Chunk,
     ctx: &mut Context<'_, KafkaContext, Converter>,
     Ctx(source): Ctx<Source>,
-    Out(window): Out<impl EosWindow>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
 ) -> HandlerOutcome {
     let earlier = ctx.state().next(chunk.id);
     if chunk.work_ms > 0 {
@@ -100,10 +109,13 @@ async fn convert(
     if earlier < chunk.fails_before_publish {
         return HandlerOutcome::retry();
     }
-    let output = ctx.state().output.clone();
-    let body = chunk.id.to_string();
-    let record = OutgoingMessage::new(&output, body.as_bytes());
-    if window.publish_paired(&source, record, None).await.is_err() {
+    let sent = conversions
+        .message(&Converted { id: chunk.id })
+        .to(ctx.state().output.as_str())
+        .source(source)
+        .publish()
+        .await;
+    if sent.is_err() {
         return HandlerOutcome::retry();
     }
     if earlier < chunk.fails_before_publish + chunk.fails_after_publish {
@@ -175,13 +187,12 @@ async fn convert_all(url: &str, workers: NonZeroUsize, partitions: i32, chunks: 
         .expect("connect");
     let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
     for (index, chunk) in chunks.iter().enumerate() {
-        let body = serde_json::to_vec(chunk).expect("a chunk encodes");
         let partition = i32::try_from(index).expect("a small count") % partitions;
         seeder
-            .publish(
-                OutgoingMessage::new(&input, body.as_slice()),
-                Some(&KafkaOptions::default().partition(partition)),
-            )
+            .message(chunk)
+            .to(&input)
+            .partition(partition)
+            .publish()
             .await
             .map_err(|err| err.to_string())
             .expect("seed the input");
@@ -209,7 +220,7 @@ async fn convert_all(url: &str, workers: NonZeroUsize, partitions: i32, chunks: 
         .with_broker(KafkaBroker::new([url.to_owned()]), |b| {
             b.include(convert.map_source(|_| source).workers_by_key(workers))
                 .out(
-                    DefaultSlot,
+                    Conversions,
                     KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE),
                 )
                 .build()
@@ -225,9 +236,8 @@ async fn convert_all(url: &str, workers: NonZeroUsize, partitions: i32, chunks: 
                 .await
                 .expect("the stream does not end")
                 .expect("the output is readable");
-            let id = String::from_utf8_lossy(delivery.payload())
-                .parse()
-                .expect("an output is a chunk id");
+            let Converted { id } =
+                serde_json::from_slice(delivery.payload()).expect("an output decodes");
             delivery.ack().await.expect("ack the output");
             ids.push(id);
             ids.len()

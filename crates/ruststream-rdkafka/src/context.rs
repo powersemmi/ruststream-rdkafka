@@ -322,8 +322,8 @@ pub mod keys {
         }
     }
 
-    /// Reads the delivery's source coordinates as one value, the form
-    /// [`EosPipeline::publish`](crate::EosPipeline::publish) takes.
+    /// Reads the delivery's source coordinates as one value, the form the
+    /// [`source`](crate::EosPublishSteps::source) step of an exactly-once publish takes.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Source;
 

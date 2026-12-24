@@ -20,7 +20,9 @@ So a mount site reads the same on every broker.
 Two broker preludes in one file collide on these names; the prefixed types at the crate root tell them apart.
 
 A handler body bounds its slots with capability traits, such as `Out<impl TransactionalPublisher>`, and names no broker type.
-The one exception is a body that sets a per-record setting: [`partition(..)`](../publishing/partition.md) needs [`KafkaPublishSteps`](api:ruststream_rdkafka::KafkaPublishSteps) in scope and the slot bounded `Out<impl Publisher<Options = KafkaOptions>, Marker>`, both from this prelude.
+The one exception is a body that sets a per-record setting, whose step and slot bound both come from this prelude.
+[`partition(..)`](../publishing/partition.md) needs [`KafkaPublishSteps`](api:ruststream_rdkafka::KafkaPublishSteps) in scope and the slot bounded `Out<impl Publisher<Options = KafkaOptions>, Marker>`.
+[`source(..)`](../transactions/exactly-once/eos-pipeline.md) needs [`EosPublishSteps`](api:ruststream_rdkafka::EosPublishSteps) and `Out<impl Publisher<Options = EosOptions>, Marker>`.
 
 ## Example
 

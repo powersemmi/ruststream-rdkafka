@@ -16,12 +16,12 @@ use ruststream::runtime::{
 };
 use ruststream::subscriber;
 use ruststream::testing::TestApp;
-use ruststream::{OutSlot, Outgoing, OutgoingMessage, TransactionalPublisher};
+use ruststream::{OutSlot, Outgoing, OutgoingMessage, Publisher, TransactionalPublisher};
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::{Partition, Source};
 use ruststream_rdkafka::{
-    Commit, EosReplies, EosWindow, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic,
-    KafkaTopics, PartitionLanes,
+    Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
+    KafkaPublish, KafkaTopic, KafkaTopics, PartitionLanes, RoundRobin, SourceOffset,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
@@ -310,6 +310,10 @@ struct Converted {
     id: u64,
 }
 
+#[derive(OutSlot)]
+#[publishes(Converted)]
+struct Conversions;
+
 /// How many times each chunk was tried, held in typed app state.
 #[derive(Clone, Default)]
 struct Tries(Arc<Mutex<HashMap<u64, u32>>>);
@@ -334,7 +338,7 @@ async fn convert(
     chunk: &Chunk,
     ctx: &mut Context<'_, KafkaContext, Tries>,
     Ctx(source): Ctx<Source>,
-    Out(window): Out<impl EosWindow>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
 ) -> HandlerOutcome {
     let earlier = ctx.state().next(chunk.id);
     let hangs_ms = if earlier == 0 { chunk.hangs_ms } else { 0 };
@@ -344,15 +348,25 @@ async fn convert(
     if earlier < chunk.fails_before_publish {
         return HandlerOutcome::retry();
     }
-    let body = format!(r#"{{"id":{}}}"#, chunk.id);
-    let record = OutgoingMessage::new("converted", body.as_bytes());
-    if window.publish_paired(&source, record, None).await.is_err() {
+    let converted = Converted { id: chunk.id };
+    let sent = conversions
+        .message(&converted)
+        .to("converted")
+        .source(source.clone())
+        .publish()
+        .await;
+    if sent.is_err() {
         return HandlerOutcome::retry();
     }
     if earlier == 0 && chunk.refused_record {
-        let refused = OutgoingMessage::new("not a topic", body.as_bytes());
         // The handler overlooks the refusal and settles as if nothing happened.
-        window.publish_paired(&source, refused, None).await.ok();
+        conversions
+            .message(&converted)
+            .to("not a topic")
+            .source(source)
+            .publish()
+            .await
+            .ok();
     }
     if earlier < chunk.fails_before_publish + chunk.fails_after_publish {
         return HandlerOutcome::retry();
@@ -384,7 +398,7 @@ async fn convert_all(pool: Pool, chunks: Vec<(&str, Chunk)>) -> Run {
             };
             b.include(mounted)
                 .out(
-                    DefaultSlot,
+                    Conversions,
                     KafkaEosPublish::new("converter-1").transaction_timeout(DEADLINE),
                 )
                 // A set of topics names where a deferred copy would go; these handlers defer none.
@@ -572,4 +586,124 @@ async fn a_failed_publish_aborts_the_window_at_once() {
     assert_eq!(run.converted, [0, 1]);
     assert!(run.calls > 2, "the window is read again");
     assert!(run.took < PROMPT, "took {:?}", run.took);
+}
+
+#[subscriber(KafkaTopic::new("unpaired-in").commit(Commit::Transactional("unpaired-1".to_owned())))]
+async fn forget_the_source(
+    order: &Order,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let converted = Converted { id: order.id };
+    match conversions
+        .message(&converted)
+        .to("converted")
+        .publish()
+        .await
+    {
+        Ok(()) => HandlerOutcome::ack(),
+        Err(err) => {
+            assert!(err.to_string().contains(".source(source)"), "{err}");
+            HandlerOutcome::drop()
+        }
+    }
+}
+
+/// A record that names no source delivery has no offset to commit with, so it is refused rather
+/// than published outside the window, and the error names the step that is missing.
+#[tokio::test(start_paused = true)]
+async fn a_record_without_a_source_is_refused() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(forget_the_source)
+            .out(Conversions, KafkaEosPublish::new("unpaired-1"))
+            .build()
+    });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+    kafka
+        .message(&Order { id: 1 })
+        .to("unpaired-in")
+        .publish()
+        .await
+        .expect("publish");
+    kafka
+        .subscriber("unpaired-in")
+        .assert_called_once()
+        .settled(HandlerOutcome::drop());
+    kafka
+        .published::<Converted>("converted")
+        .assert_not_called();
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[subscriber(KafkaTopic::new("placed-in").commit(Commit::Transactional("placed-1".to_owned())))]
+async fn place(
+    order: &Order,
+    Ctx(source): Ctx<Source>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let converted = Converted { id: order.id };
+    let sent = conversions
+        .message(&converted)
+        .to("converted")
+        .source(source)
+        .partition(0)
+        .publish()
+        .await;
+    if sent.is_err() {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// The slot records what the handler set on its publish, the pin and the source delivery alike.
+#[tokio::test(start_paused = true)]
+async fn an_exactly_once_slot_reports_its_source_and_partition() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(place)
+            .out(Conversions, KafkaEosPublish::new("placed-1"))
+            .build()
+    });
+    let tb = TestApp::start(app).await.expect("start");
+    tb.broker::<KafkaBroker>()
+        .message(&Order { id: 1 })
+        .to("placed-in")
+        .publish()
+        .await
+        .expect("publish");
+    let expected = EosOptions::default()
+        .source(SourceOffset::new("placed-in", 0, 0))
+        .partition(0);
+    tb.out::<Conversions>()
+        .assert_called_once()
+        .with_options(&expected);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// A cycle of partitions over an exactly-once reply writes beside the source, so the reply still
+/// joins its window. The in-process topic has one partition, which the cycle names.
+#[tokio::test(start_paused = true)]
+async fn a_partition_cycle_keeps_an_exactly_once_reply_in_its_window() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(enrich)
+            .out_reply(KafkaEosPublish::new("enrich-1"))
+            .transform(EosReplies)
+            .transform(RoundRobin::partitions(1))
+    });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+    kafka
+        .message(&Order { id: 1 })
+        .to("eos-in")
+        .publish()
+        .await
+        .expect("publish");
+    kafka
+        .published::<Enriched>("eos-out")
+        .assert_called_once()
+        .with_options(
+            &EosOptions::default()
+                .source(SourceOffset::new("eos-in", 0, 0))
+                .partition(0),
+        );
+    tb.shutdown().await.expect("shutdown");
 }

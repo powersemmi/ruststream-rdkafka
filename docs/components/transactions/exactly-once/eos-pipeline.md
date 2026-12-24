@@ -1,7 +1,7 @@
 ---
 sidebar_position: 2
 title: EosPipeline
-description: "EosWindow::publish_paired sends a record into the open window by hand, with the source coordinates the Source key gives."
+description: "The source step of a publish pairs a record from a slot with the delivery it comes from, so both commit in one window."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,16 +9,17 @@ import TabItem from '@theme/TabItem';
 
 # EosPipeline
 
-[`EosWindow::publish_paired`](api:ruststream_rdkafka::EosWindow::publish_paired) sends a record into the open window by hand, with the source coordinates the `Source` key gives.
+The [`source`](api:ruststream_rdkafka::EosPublishSteps::source) step of a publish pairs a record from a slot with the delivery it comes from, so both commit in one window.
 
 [`EosPipeline`](api:ruststream_rdkafka::EosPipeline) is the live form of [`EosPublish`](./index.md), so a slot bound to that policy holds one.
-A handler writes into the window through the slot's [`EosWindow`](api:ruststream_rdkafka::EosWindow) capability, `Out<impl EosWindow>`, and the manual form names the slot's wired value.
+A handler reaches the step through a slot bounded on the pipeline's per-record settings, [`EosOptions`](api:ruststream_rdkafka::EosOptions): `Out<impl Publisher<Options = EosOptions>, Slot>`, with this crate's prelude imported.
 The delivery's coordinates are a [`SourceOffset`](api:ruststream_rdkafka::SourceOffset), read with `Ctx<Source>` ([`context::keys::Source`](api:ruststream_rdkafka::context::keys::Source)).
-`window.publish_paired(&source, record, None)` adds the record to the window and pairs it with that offset; the last argument is the per-call options, and `None` keeps the producer's own partition choice.
+`lines.message(&line).source(source).publish()` adds the record to the window and pairs it with that offset.
+A publish that names no source fails with [`KafkaError::InvalidOptions`](api:ruststream_rdkafka::KafkaError::InvalidOptions), and nothing leaves outside the window.
+The [`partition`](api:ruststream_rdkafka::EosPublishSteps::partition) step pins the record, as on [any Kafka publish](../../publishing/partition.md).
 A handler publishes as many records as it needs, then acks: the settled delivery is what lets the window commit.
 A failed publish poisons the window, which aborts and is delivered again, so the handler answers it with `retry()`.
-The record is an [`OutgoingMessage`](api:ruststream::OutgoingMessage) the handler encodes itself.
-A refused record comes back inside the error, so the handler still holds it.
+The slot works as any other: its codec encodes the record, its transforms run, and a test reads the settings back with `tb.out::<Slot>().with_options(..)`.
 [`id`](api:ruststream_rdkafka::EosPipeline::id) returns the pipeline id.
 
 ## Example

@@ -352,9 +352,8 @@ impl KafkaSubscriber {
         let partition = record.partition();
         let offset = record.offset();
         // The headers stay unread unless the delivery is asked for them - except under
-        // transactional commits, where the source coordinates ride them so the reply path can
-        // pair a publishing handler's reply with its consumed offset (see EosPipeline::replies);
-        // stripped from every outgoing publish, so they never hit the wire.
+        // transactional commits, where the source coordinates ride them so a reply can be paired
+        // with the offset it answers (see `EosReplies`).
         let headers = OnceLock::new();
         // The generation is captured here, where the delivery is pulled, never where it settles:
         // that is what lets a reposition landing in between tell a delivery of the replaced read

@@ -30,7 +30,7 @@ The window's commit runs on the runtime the broker connected on, so a handler on
 
 The transactional commit needs consumer group membership.
 So `Commit::Transactional` is a [`KafkaTopic`](../../subscriptions/kafka-topic.md) or [`KafkaTopics`](../../subscriptions/kafka-topics.md) mode; [`KafkaPartitions`](../../subscriptions/kafka-partitions.md), which joins no group, works with `Commit::Auto` and `Commit::Tracked`.
-A replying handler reaches the window through [`EosReplies`](./eos-replies.md), and a handler that publishes by hand through [`EosPipeline`](./eos-pipeline.md).
+A replying handler reaches the window through [`EosReplies`](./eos-replies.md), and a handler that publishes through a slot with the [`source`](./eos-pipeline.md) step.
 
 ## Example
 

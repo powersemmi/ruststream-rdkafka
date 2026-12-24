@@ -1,10 +1,9 @@
 //! What a publish through the exactly-once pipeline costs for the headers it carries, against a
 //! real cluster.
 //!
-//! The pipeline is a publisher like any other: it strips the source coordinates the reply
-//! carries and hands the record to the transactional publisher underneath. Stripping is a
-//! header operation, and the map the publish filled should travel into the record rather than be
-//! copied on the way. The cost is read off this thread's allocation counter, because content
+//! The pipeline is a publisher like any other: it pairs the record with the delivery its options
+//! name and hands it to the transactional publisher underneath. The map the publish filled should
+//! travel into the record rather than be copied on the way. The cost is read off this thread's allocation counter, because content
 //! equality cannot tell a hand-over from a copy.
 //!
 //! The plain publisher is the pair: it reaches the same producer with the same record, so what
@@ -34,12 +33,10 @@ use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use rdkafka::util::Timeout;
-use ruststream::{
-    Broker, HeaderMap, IncomingMessage, OutgoingMessage, PublishPolicy, Publisher, Str, Subscriber,
-};
+use ruststream::{Broker, HeaderMap, OutgoingMessage, PublishPolicy, Publisher, Str, Subscriber};
 use ruststream_rdkafka::{
-    Commit, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic, PARTITION_KEY_HEADER,
-    StartOffset,
+    Commit, EosOptions, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic,
+    PARTITION_KEY_HEADER, SourceOffset, StartOffset,
 };
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use tikv_jemalloc_ctl::thread;
@@ -95,13 +92,6 @@ async fn create_topic(url: &str, topic: &str) {
 /// How many headers a publish carries here: what a couple of transforms stamp on the way out.
 const STAMPS: usize = 8;
 
-/// What the pipeline may allocate over the publisher underneath, for the same record.
-///
-/// Three: the source coordinates it decodes out of the reply's headers, and the window
-/// bookkeeping that admits the record into the open transaction. A copy of the header map is not
-/// one of them.
-const BUDGET: usize = 3;
-
 /// A publish's headers, built fresh every time, so no measurement is paid for by an earlier one.
 fn headers(base: &HeaderMap, stamps: usize) -> HeaderMap {
     let mut headers = base.clone();
@@ -112,14 +102,14 @@ fn headers(base: &HeaderMap, stamps: usize) -> HeaderMap {
 }
 
 /// What one publish costs, with the topic's producer and the pipeline's window already open.
-async fn spent<P, H>(publisher: &P, topic: &str, headers: H) -> usize
+async fn spent<P, H>(publisher: &P, topic: &str, options: Option<&P::Options>, headers: H) -> usize
 where
     P: Publisher,
     H: Fn() -> HeaderMap,
 {
     let warm = OutgoingMessage::new(topic, BODY).with_headers(headers());
     publisher
-        .publish(warm, None)
+        .publish(warm, options)
         .await
         .map_err(|err| err.to_string())
         .expect("the cluster accepts the warm-up");
@@ -127,15 +117,16 @@ where
     let msg = OutgoingMessage::new(topic, BODY).with_headers(headers());
     let before = allocations();
     publisher
-        .publish(msg, None)
+        .publish(msg, options)
         .await
         .map_err(|err| err.to_string())
         .expect("the cluster accepts the publish");
     allocations() - before
 }
 
-/// The pipeline takes the header map its reply carries rather than copying it: what it
-/// allocates over the plain publisher is its own bookkeeping, with no map among it.
+/// The pipeline takes the header map its reply carries rather than copying it, and the window a
+/// record joins has its bookkeeping open already: a publish allocates what the plain publisher's
+/// does.
 #[tokio::test]
 async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
     let Some(url) = live::url("KAFKA_TEST_URL") else {
@@ -151,8 +142,8 @@ async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
         .expect("connect");
     let pipeline_id = unique("eos-cost");
 
-    // One record on the input, consumed under the transactional commit mode: its delivery
-    // carries the source coordinates every pipeline reply must quote.
+    // One record on the input, consumed under the transactional commit mode: every record
+    // published through the pipeline is paired with a delivery.
     let plain = KafkaPublish::default()
         .pair(&broker)
         .await
@@ -184,18 +175,21 @@ async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
             .await
             .expect("the stream does not end")
             .expect("the delivery arrives");
-        IncomingMessage::headers(&delivery).clone()
+        SourceOffset::new(delivery.topic(), delivery.partition(), delivery.offset())
     };
 
     let empty = HeaderMap::new();
-    let through_pipeline = spent(&pipeline, &output, || headers(&source, STAMPS)).await;
-    let through_plain = spent(&plain, &output, || headers(&empty, STAMPS)).await;
+    let paired = EosOptions::default().source(source);
+    let through_pipeline = spent(&pipeline, &output, Some(&paired), || {
+        headers(&empty, STAMPS)
+    })
+    .await;
+    let through_plain = spent(&plain, &output, None, || headers(&empty, STAMPS)).await;
 
-    assert!(
-        through_pipeline - through_plain <= BUDGET,
+    assert_eq!(
+        through_pipeline, through_plain,
         "a reply through the pipeline allocates {through_pipeline} where the publisher \
-         underneath allocates {through_plain}, which is {} over the budget of {BUDGET}",
-        through_pipeline - through_plain - BUDGET,
+         underneath allocates {through_plain}",
     );
 }
 
@@ -224,8 +218,8 @@ async fn a_keyed_publish_costs_nothing_for_its_key() {
     let mut keyed = HeaderMap::new();
     keyed.insert(Str::from_static(PARTITION_KEY_HEADER), "order-1");
 
-    let keyless_cost = spent(&publisher, &topic, || headers(&empty, STAMPS)).await;
-    let keyed_cost = spent(&publisher, &topic, || headers(&keyed, STAMPS)).await;
+    let keyless_cost = spent(&publisher, &topic, None, || headers(&empty, STAMPS)).await;
+    let keyed_cost = spent(&publisher, &topic, None, || headers(&keyed, STAMPS)).await;
 
     assert_eq!(
         keyed_cost, keyless_cost,

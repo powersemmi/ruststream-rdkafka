@@ -22,10 +22,12 @@
 //! | [`PartitionedPublish`] | [`KafkaPartitionedPublish`](crate::KafkaPartitionedPublish) |
 //! | [`EosPublish`] | [`KafkaEosPublish`](crate::KafkaEosPublish) |
 //!
-//! One handler body imports this prelude too: the one that adjusts a per-record setting. Naming
-//! [`KafkaPublishSteps`]'s `partition(..)` step needs the trait in
-//! scope and the slot bounded as `Out<impl Publisher<Options = KafkaOptions>, Marker>`, and that
-//! bound is the stated exception to the rule above.
+//! One handler body imports this prelude too: the one that writes a per-record setting. The
+//! `partition(..)` step of [`KafkaPublishSteps`] needs the trait in scope and the slot bounded as
+//! `Out<impl Publisher<Options = KafkaOptions>, Marker>`. The `source(..)` step of
+//! [`EosPublishSteps`], which pairs a record with the delivery it comes from in an exactly-once
+//! window, needs `Out<impl Publisher<Options = EosOptions>, Marker>`. Those bounds are the stated
+//! exception to the rule above.
 //!
 //! Globbing two broker preludes conflicts on these names where one is used (E0659); the prefixed
 //! types at the crate root are the disambiguation.
@@ -74,11 +76,11 @@ pub use ruststream::{Positioned, Seeker, TransactionalPublisher};
 
 pub use crate::context::keys::{Partition, Position, SeekHandle, Source, Topic};
 pub use crate::{
-    Assignment, Commit, EosReplies, EosWindow, KafkaBroker, KafkaEosPublish as EosPublish,
-    KafkaOptions, KafkaPartitionedPublish as PartitionedPublish, KafkaPartitions, KafkaPosition,
-    KafkaPublish as Publish, KafkaPublishSteps, KafkaSeeker, KafkaTopic, KafkaTopicPattern,
-    KafkaTopics, KafkaTransactionalPublish as TransactionalPublish, LaneKey, PartitionLanes,
-    RoundRobin, StartOffset, ToSourceTopic,
+    Assignment, Commit, EosOptions, EosPublishSteps, EosReplies, KafkaBroker,
+    KafkaEosPublish as EosPublish, KafkaOptions, KafkaPartitionedPublish as PartitionedPublish,
+    KafkaPartitions, KafkaPosition, KafkaPublish as Publish, KafkaPublishSteps, KafkaSeeker,
+    KafkaTopic, KafkaTopicPattern, KafkaTopics, KafkaTransactionalPublish as TransactionalPublish,
+    LaneKey, PartitionLanes, RoundRobin, StartOffset, ToSourceTopic,
 };
 
 // `Partitioned` stays out: the core's defaulted `IncomingMessage::partition_key` is already in

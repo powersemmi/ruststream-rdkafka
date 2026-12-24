@@ -1,5 +1,5 @@
-//! `EosWindow::publish_paired` by hand: a handler writes several records into the pipeline's open
-//! window, each paired with the delivery it came from. The scenarios are tests.
+//! The `source` step of an exactly-once publish: a handler writes several records into the
+//! pipeline's open window, each paired with the delivery it came from. The scenarios are tests.
 //!
 //! ```text
 //! cargo test --example kafka_eos_pipeline --features testing
@@ -8,7 +8,6 @@
 // A plain build compiles the service; the tests that use it exist only in the test build.
 #![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
-use ruststream::OutgoingMessage;
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -19,11 +18,16 @@ struct Cart {
     items: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Outgoing)]
+#[outgoing(name = "cart-lines")]
 struct CartLine {
     cart_id: u64,
     item: String,
 }
+
+#[derive(OutSlot)]
+#[publishes(CartLine)]
+struct Lines;
 
 // --8<-- [start:handler]
 /// Splits a cart into one record per item, all committed with the cart's offset.
@@ -31,19 +35,16 @@ struct CartLine {
 async fn split(
     cart: &Cart,
     Ctx(source): Ctx<Source>,
-    Out(window): Out<impl EosWindow>,
+    Out(lines): Out<impl Publisher<Options = EosOptions>, Lines>,
 ) -> HandlerOutcome {
     for item in &cart.items {
         let line = CartLine {
             cart_id: cart.id,
             item: item.clone(),
         };
-        let Ok(payload) = serde_json::to_vec(&line) else {
-            return HandlerOutcome::drop();
-        };
-        let record = OutgoingMessage::new("cart-lines", payload.as_slice());
+        let sent = lines.message(&line).source(source.clone()).publish().await;
         // A failed publish aborts the window, which redelivers the cart.
-        if window.publish_paired(&source, record, None).await.is_err() {
+        if sent.is_err() {
             return HandlerOutcome::retry();
         }
     }
@@ -57,7 +58,7 @@ fn app() -> impl App {
         KafkaBroker::new(["localhost:9092"]).default_group("checkout-svc"),
         |b| {
             b.include(split)
-                .out(DefaultSlot, EosPublish::new("checkout-1"))
+                .out(Lines, EosPublish::new("checkout-1"))
                 .build()
         },
     )
@@ -72,9 +73,10 @@ mod tests {
     use std::error::Error;
 
     use ruststream::testing::TestApp;
+    use ruststream_rdkafka::SourceOffset;
     use ruststream_rdkafka::prelude::*;
 
-    use super::{Cart, CartLine, app};
+    use super::{Cart, CartLine, Lines, app};
 
     #[tokio::test(start_paused = true)]
     async fn every_line_commits_with_the_carts_offset() -> Result<(), Box<dyn Error>> {
@@ -95,6 +97,9 @@ mod tests {
                 cart_id: 4,
                 item: "tray".to_owned(),
             });
+        tb.out::<Lines>()
+            .assert_called(3)
+            .with_options(&EosOptions::default().source(SourceOffset::new("carts", 0, 0)));
         broker
             .subscriber("carts")
             .assert_called_once()
