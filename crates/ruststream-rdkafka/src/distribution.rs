@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ruststream::runtime::{ContextKind, Outgoing, PublishTransform, Reads};
 
+use crate::eos::EosOptions;
 use crate::message::PARTITION_KEY_HEADER;
 use crate::publisher::KafkaOptions;
 
@@ -24,7 +25,8 @@ use crate::publisher::KafkaOptions;
 ///
 /// The cycle writes the same per-record setting the builder's
 /// [`partition`](crate::KafkaPublishSteps::partition) step writes, so it mounts only over a
-/// publisher whose [`Publisher::Options`](ruststream::Publisher::Options) are [`KafkaOptions`].
+/// publisher whose [`Publisher::Options`](ruststream::Publisher::Options) are [`KafkaOptions`],
+/// or the [`EosOptions`] of an exactly-once pipeline.
 /// On an `Out` slot that setting arrives carrying whatever the call site chose, and the cycle
 /// steps aside for it; a reply has no call site, so there the cycle always places.
 ///
@@ -88,6 +90,17 @@ impl RoundRobin {
             next: Arc::new(AtomicU64::new(0)),
         }
     }
+
+    /// The next partition of the cycle, or `None` for a record that is already placed: `pinned`,
+    /// or keyed.
+    fn place(&self, out: &Outgoing<'_>, pinned: Option<i32>) -> Option<i32> {
+        if pinned.is_some() || out.headers().get(PARTITION_KEY_HEADER).is_some() {
+            return None;
+        }
+        // The cycle position is below `count`, which came from a positive `i32`, so it is one.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        Some((self.next.fetch_add(1, Ordering::Relaxed) % self.count) as i32)
+    }
 }
 
 impl<K: ContextKind> PublishTransform<K, KafkaOptions> for RoundRobin {
@@ -96,15 +109,20 @@ impl<K: ContextKind> PublishTransform<K, KafkaOptions> for RoundRobin {
     type Destination = Reads;
 
     fn apply(&self, out: &mut Outgoing<'_>, options: &mut Option<KafkaOptions>, _cx: &K::View<'_>) {
-        if out.headers().get(PARTITION_KEY_HEADER).is_some()
-            || options.is_some_and(|options| options.partition_setting().is_some())
-        {
-            return;
+        let pinned = options.and_then(KafkaOptions::partition_setting);
+        if let Some(partition) = self.place(out, pinned) {
+            *options = Some(options.unwrap_or_default().partition(partition));
         }
-        // The cycle position is below `count`, which came from a positive `i32`, so it is one.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let partition = (self.next.fetch_add(1, Ordering::Relaxed) % self.count) as i32;
-        let placed = options.unwrap_or_default().partition(partition);
-        *options = Some(placed);
+    }
+}
+
+impl<K: ContextKind> PublishTransform<K, EosOptions> for RoundRobin {
+    type Destination = Reads;
+
+    fn apply(&self, out: &mut Outgoing<'_>, options: &mut Option<EosOptions>, _cx: &K::View<'_>) {
+        let pinned = options.as_ref().and_then(EosOptions::partition_setting);
+        if let Some(partition) = self.place(out, pinned) {
+            *options = Some(options.take().unwrap_or_default().partition(partition));
+        }
     }
 }

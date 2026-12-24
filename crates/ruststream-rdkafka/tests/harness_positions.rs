@@ -40,12 +40,12 @@ struct Rewinds(Arc<AtomicUsize>);
 async fn rewind_stuck_job(
     job: &Job,
     ctx: &mut Context<'_, KafkaContext, Rewinds>,
-    Ctx(here): Ctx<Position>,
+    Ctx(position): Ctx<Position>,
     Ctx(seeker): Ctx<SeekHandle>,
 ) -> HandlerOutcome {
     if job.id == 1
         && ctx.state().0.fetch_add(1, Ordering::SeqCst) == 0
-        && seeker.seek(here).await.is_err()
+        && seeker.seek(position.into()).await.is_err()
     {
         return HandlerOutcome::retry();
     }

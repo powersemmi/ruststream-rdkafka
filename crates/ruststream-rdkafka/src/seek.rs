@@ -20,7 +20,7 @@ use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
 use crate::startup::retrying;
-use crate::tracker::{CommitTracker, TrackedConsumer, TrackingContext};
+use crate::tracker::{CommitTracker, ReadPosition, TrackedConsumer, TrackingContext};
 
 /// How long a reposition waits for librdkafka (the seek itself, and the timestamp lookup).
 const SEEK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -125,6 +125,147 @@ impl KafkaPosition {
     #[must_use]
     pub const fn timestamp(when_millis: i64) -> Self {
         Self::Timestamp(when_millis)
+    }
+}
+
+/// The place of one delivered record: its topic, its partition and its offset.
+///
+/// A handler takes its delivery's own as `Ctx(position): Ctx<Position>`, or reads the
+/// [`keys::Position`](crate::context::keys::Position) field off a declared context parameter.
+/// Two things take it from there:
+///
+/// - the [`source`](crate::EosPublishSteps::source) step of an exactly-once publish, which commits
+///   the published record together with this one's offset;
+/// - a seek, as the [`KafkaPosition`] it converts into: `seeker.seek(position.into())` delivers
+///   this record again, and the ordered suffix behind it on the partition.
+///
+/// A position taken from a delivery also says which read of the record it was. When an
+/// exactly-once window aborts, its records are read again, and a handler still running for the
+/// earlier read can no longer publish: the pipeline refuses its position, so the output is
+/// published by the new read alone. Two values are equal when they name the same record.
+///
+/// # Examples
+///
+/// A ledger entry that commits together with the payment it books:
+///
+/// ```
+/// # #[cfg(feature = "json")]
+/// # mod demo {
+/// use ruststream_rdkafka::prelude::*;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Deserialize)]
+/// struct Payment {
+///     id: u64,
+/// }
+///
+/// #[derive(Serialize, Outgoing)]
+/// #[outgoing(name = "ledger")]
+/// struct Entry {
+///     payment_id: u64,
+/// }
+///
+/// #[derive(OutSlot)]
+/// #[publishes(Entry)]
+/// struct Ledger;
+///
+/// #[subscriber(KafkaTopic::new("payments").commit(Commit::Transactional("ledger-1".into())))]
+/// async fn book(
+///     payment: &Payment,
+///     Ctx(position): Ctx<Position>,
+///     Out(ledger): Out<impl Publisher<Options = EosOptions>, Ledger>,
+/// ) -> HandlerOutcome {
+///     tracing::info!(payment.id, partition = position.partition(), offset = position.offset());
+///     let entry = Entry { payment_id: payment.id };
+///     if ledger.message(&entry).source(position).publish().await.is_err() {
+///         return HandlerOutcome::retry();
+///     }
+///     HandlerOutcome::ack()
+/// }
+///
+/// fn app() -> impl App {
+///     RustStream::new(AppInfo::new("ledger", "0.1.0")).with_broker(
+///         KafkaBroker::new(["localhost:9092"]).default_group("ledger-svc"),
+///         |b| b.include(book).out(Ledger, EosPublish::new("ledger-1")).build(),
+///     )
+/// }
+/// # }
+/// # fn main() {}
+/// ```
+#[derive(Debug, Clone)]
+pub struct RecordPosition {
+    /// The subscription's own name, shared: a window enrolls, waits on and commits a partition
+    /// under it many times over, and none of those copies it.
+    topic: Str,
+    partition: i32,
+    offset: i64,
+    /// The read of the record the delivery was, for a position taken from one.
+    read: Option<ReadPosition>,
+}
+
+impl PartialEq for RecordPosition {
+    fn eq(&self, other: &Self) -> bool {
+        self.topic == other.topic
+            && self.partition == other.partition
+            && self.offset == other.offset
+    }
+}
+
+impl Eq for RecordPosition {}
+
+impl RecordPosition {
+    /// Names a record by hand, as a test does to compare with one a handler read. In a handler
+    /// take the [`keys::Position`](crate::context::keys::Position) key, whose value also says
+    /// which read of the record the delivery was.
+    #[must_use]
+    pub fn new(topic: impl Into<Str>, partition: i32, offset: i64) -> Self {
+        Self {
+            topic: topic.into(),
+            partition,
+            offset,
+            read: None,
+        }
+    }
+
+    /// The topic the record is in.
+    #[must_use]
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    /// The partition the record is in.
+    #[must_use]
+    pub const fn partition(&self) -> i32 {
+        self.partition
+    }
+
+    /// The record's offset within its partition.
+    #[must_use]
+    pub const fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    /// The same record, as the delivery pulled in `read` names it.
+    pub(crate) const fn read_in(mut self, read: Option<ReadPosition>) -> Self {
+        self.read = read;
+        self
+    }
+
+    /// The read of the record this is, when it was taken from a delivery.
+    pub(crate) const fn read(&self) -> Option<ReadPosition> {
+        self.read
+    }
+
+    /// The record's partition, by its shared name.
+    pub(crate) fn key(&self) -> (Str, i32) {
+        (self.topic.clone(), self.partition)
+    }
+}
+
+impl From<RecordPosition> for KafkaPosition {
+    /// The position a seek takes: it delivers this record again.
+    fn from(record: RecordPosition) -> Self {
+        Self::topic_offset(&*record.topic, record.partition, record.offset)
     }
 }
 
@@ -542,5 +683,27 @@ mod tests {
                 offset: 1_024,
             },
         );
+    }
+
+    #[test]
+    fn a_records_position_is_a_place_to_seek_to() {
+        let record = RecordPosition::new("orders", 3, 1_024);
+        assert_eq!(
+            (record.topic(), record.partition(), record.offset()),
+            ("orders", 3, 1_024),
+        );
+        assert_eq!(
+            KafkaPosition::from(record),
+            KafkaPosition::topic_offset("orders", 3, 1_024),
+        );
+    }
+
+    #[test]
+    fn two_reads_of_a_record_are_at_one_position() {
+        let first = RecordPosition::new("orders", 3, 1_024);
+        let again = first.clone().read_in("1.2.3".parse().ok());
+        assert!(again.read().is_some());
+        assert_eq!(first, again);
+        assert_ne!(first, RecordPosition::new("orders", 3, 1_025));
     }
 }

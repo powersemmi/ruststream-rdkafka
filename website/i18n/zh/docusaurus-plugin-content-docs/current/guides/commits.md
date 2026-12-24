@@ -19,7 +19,7 @@ Kafka 不结算单条消息。
 |---|---|---|---|---|
 | [`Auto`](../components/settlement/auto.md)（默认） | 什么也不做 | 什么也不做 | 报告不支持，记录不会回来 | 已处理记录的尾部被重新读取，或者已存储但未处理的记录被跳过 |
 | [`Tracked`](api:ruststream_rdkafka::Commit::Tracked) | 结算该偏移量 | 结算该偏移量 | 记录会回来 | 每条未结算的记录都被重新读取 |
-| [`Transactional`](api:ruststream_rdkafka::Commit::Transactional) | 结算该偏移量，随流水线的事务一起提交 | 与 `ack` 相同 | 让窗口停住，直到事务的截止时间 | 打开的窗口被重新读取 |
+| [`Transactional`](api:ruststream_rdkafka::Commit::Transactional) | 结算该偏移量，随流水线的事务一起提交 | 与 `ack` 相同 | 记录会回来，它发布过的那个打开的窗口也随之重新处理 | 打开的窗口被重新读取 |
 
 示例是一个付款服务：付款不能丢，页面浏览可以丢。
 [事务与精确一次](exactly-once.md)讲解第三种模式。

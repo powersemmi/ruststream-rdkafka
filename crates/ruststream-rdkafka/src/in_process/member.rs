@@ -17,7 +17,7 @@ use crate::error::KafkaError;
 use crate::message::PARTITION_KEY_HEADER;
 use crate::seek::KafkaPosition;
 use crate::subscription::StartOffset;
-use crate::tracker::CommitTracker;
+use crate::tracker::{CommitTracker, Rewind};
 
 /// What a member reads.
 #[derive(Debug, Clone)]
@@ -191,19 +191,25 @@ impl Member {
         self.cluster.seek(self.id, to)
     }
 
-    /// Moves one partition to `offset` (the exactly-once pipeline's seek-back).
+    /// Counts a partition an aborted exactly-once window is about to read again as outstanding,
+    /// until its replay starts or the partition moves otherwise.
+    pub(crate) fn expect_replay(&self, topic: &str, partition: i32) {
+        self.cluster.expect_replay(self.id, topic, partition, true);
+    }
+
+    /// Takes [`expect_replay`](Self::expect_replay) back: the partition is not read again.
+    pub(crate) fn forget_replay(&self, topic: &str, partition: i32) {
+        self.cluster.expect_replay(self.id, topic, partition, false);
+    }
+
+    /// Moves one partition back, after an aborted exactly-once window.
     ///
     /// # Errors
     ///
     /// Returns [`KafkaError::Consume`] when this member does not read the partition.
-    pub(crate) fn seek_partition(
-        &self,
-        topic: &str,
-        partition: i32,
-        offset: i64,
-    ) -> Result<(), KafkaError> {
+    pub(crate) fn replay(&self, rewind: &Rewind) -> Result<(), KafkaError> {
         self.cluster
-            .seek_partition(self.id, topic, partition, offset)
+            .replay(self.id, &rewind.topic, rewind.partition, rewind.offset)
     }
 
     /// The group this member commits into.

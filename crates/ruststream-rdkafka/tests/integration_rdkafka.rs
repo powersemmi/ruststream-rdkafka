@@ -27,21 +27,21 @@ use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
     App, AppInfo, ContextKind, Ctx, DefaultSlot, HandlerOutcome, Out, Outgoing as OutgoingRecord,
-    PublishTransform, RETRY_COUNT_HEADER as RUNTIME_RETRY_COUNT_HEADER, Reads, Reply, RustStream,
-    State, SubscriberSettings as _,
+    PublishExt as _, PublishTransform, RETRY_COUNT_HEADER as RUNTIME_RETRY_COUNT_HEADER, Reads,
+    Reply, RustStream, State, SubscriberSettings as _,
 };
 use ruststream::subscriber;
 use ruststream::{
     AckError, BatchStream, Broker, ConnectedBroker, FromRef, HeaderMap, IncomingMessage, Outgoing,
-    OutgoingMessage, Positioned, PublishPolicy, Publisher, Seekable, Seeker, Settle, StartAt,
-    Subscriber, TransactionalPublisher, nonzero,
+    OutgoingMessage, Positioned, PublishPolicy, Publisher, Seekable, Seeker, Serialized, Settle,
+    StartAt, Subscriber, TransactionalPublisher, nonzero,
 };
 use ruststream_rdkafka::context::{KafkaContext, keys};
 use ruststream_rdkafka::{
-    Assignment, Commit, ConnectedKafkaBroker, EosPipeline, EosReplies, KafkaBroker,
-    KafkaEosPublish, KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions, KafkaPosition,
-    KafkaPublish, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER, PartitionLanes,
-    RoundRobin, SourceOffset, StartOffset, ToSourceTopic,
+    Assignment, Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, EosReplies,
+    KafkaBroker, KafkaEosPublish, KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions,
+    KafkaPosition, KafkaPublish, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER,
+    PartitionLanes, RecordPosition, RoundRobin, StartOffset, ToSourceTopic,
 };
 use serde::Deserialize;
 use tokio::sync::Notify;
@@ -1214,16 +1214,7 @@ async fn eos_pipeline_commits_offsets_with_records() {
         let mut stream = Box::pin(subscriber.stream());
         for _ in 0..3 {
             let msg = next_message(&mut stream).await;
-            let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
-            let forwarded: Vec<u8> = msg.payload().to_vec();
-            pipeline
-                .publish(
-                    &source,
-                    OutgoingMessage::new(&output, forwarded.as_slice()),
-                    None,
-                )
-                .await
-                .expect("pipeline publish");
+            forward(&pipeline, &msg, &output).await;
             msg.ack().await.expect("ack");
         }
     }
@@ -1284,10 +1275,9 @@ async fn eos_aborted_window_replays_without_output_duplicates() {
     publish(&broker, &input, b"first").await;
     publish(&broker, &input, b"second").await;
 
-    // A short transaction deadline keeps the stall-abort quick; the deadline also bounds
-    // init/commit, so the transaction coordinator is warmed up by the earlier tests.
+    // The transaction deadline is left at its default, which is longer than this test waits for a
+    // delivery: the retry has to abort the window, not the deadline.
     let pipeline = KafkaEosPublish::new(&pipeline_id)
-        .transaction_timeout(Duration::from_secs(5))
         .commit_interval(Duration::from_millis(50))
         .pair(&broker)
         .await
@@ -1304,21 +1294,11 @@ async fn eos_aborted_window_replays_without_output_duplicates() {
     let mut stream = Box::pin(subscriber.stream());
 
     // First pass: both deliveries publish into the window, but the second one requeues, so
-    // the window can never satisfy its settle condition: it aborts at the deadline and seeks
-    // back. The aborted copies stay invisible to read_committed readers.
+    // the window aborts at once and seeks back. The aborted copies stay invisible to read_committed readers.
     for expected in [b"first".as_slice(), b"second"] {
         let msg = next_message(&mut stream).await;
         assert_eq!(msg.payload(), expected);
-        let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
-        let forwarded: Vec<u8> = msg.payload().to_vec();
-        pipeline
-            .publish(
-                &source,
-                OutgoingMessage::new(&output, forwarded.as_slice()),
-                None,
-            )
-            .await
-            .expect("pipeline publish (first pass)");
+        forward(&pipeline, &msg, &output).await;
         if expected == b"second" {
             msg.nack(true).await.expect("requeue second");
         } else {
@@ -1334,16 +1314,7 @@ async fn eos_aborted_window_replays_without_output_duplicates() {
             expected,
             "aborted window must redeliver whole"
         );
-        let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
-        let forwarded: Vec<u8> = msg.payload().to_vec();
-        pipeline
-            .publish(
-                &source,
-                OutgoingMessage::new(&output, forwarded.as_slice()),
-                None,
-            )
-            .await
-            .expect("pipeline publish (second pass)");
+        forward(&pipeline, &msg, &output).await;
         msg.ack().await.expect("ack");
     }
 
@@ -1777,16 +1748,21 @@ async fn seeking_inside_an_eos_window_replays_without_committing_past_the_target
     broker.shutdown().await.expect("shutdown");
 }
 
+/// The payload of a delivery, as it came.
+#[derive(Outgoing, Serialized)]
+struct Forwarded(Vec<u8>);
+
 /// Publishes a delivery's payload into the pipeline's window, paired with its source offset.
 async fn forward(pipeline: &EosPipeline, msg: &KafkaMessage, output: &str) {
-    let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
-    let payload = msg.payload().to_vec();
     pipeline
-        .publish(
-            &source,
-            OutgoingMessage::new(output, payload.as_slice()),
-            None,
-        )
+        .message(&Forwarded(msg.payload().to_vec()))
+        .to(output)
+        .source(RecordPosition::new(
+            msg.topic(),
+            msg.partition(),
+            msg.offset(),
+        ))
+        .publish()
         .await
         .expect("pipeline publish");
 }
@@ -2261,9 +2237,7 @@ async fn eos_publishing_handler_replies_ride_the_window() {
             let msg = next_message(&mut out_stream).await;
             let payload = String::from_utf8(msg.payload().to_vec()).expect("utf8");
             assert!(
-                msg.headers()
-                    .get(ruststream_rdkafka::EOS_SOURCE_HEADER)
-                    .is_none(),
+                msg.headers().get("kafka-eos-source").is_none(),
                 "the source header must never reach the wire",
             );
             sink.lock().expect("seen mutex poisoned").push(payload);

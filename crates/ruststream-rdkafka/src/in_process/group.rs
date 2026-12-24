@@ -101,6 +101,7 @@ impl State {
             .get_mut(&id)
             .expect("a rebalanced member exists");
         member.assignment = assignment;
+        member.replays.clear();
         member.cursor = 0;
         if let Some(failure) = failure {
             member.failure.get_or_insert(failure);
@@ -151,6 +152,7 @@ impl State {
         }
         let member = self.members.get_mut(&id).expect("the member exists");
         member.assignment = assignment;
+        member.replays.clear();
         if let Some(failure) = failure {
             member.failure.get_or_insert(failure);
         }

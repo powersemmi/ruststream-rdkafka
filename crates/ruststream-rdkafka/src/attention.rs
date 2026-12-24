@@ -1,7 +1,8 @@
 //! What a subscription's stream serves ahead of the fetch queue.
 //!
-//! Two things reach a subscription from outside its consume loop: a delivery a handler handed back
-//! with `nack(true)`, and a start position a rebalance could not apply. Both are rare, and the
+//! Three things reach a subscription from outside its consume loop: a delivery a handler handed
+//! back with `nack(true)`, a partition an aborted exactly-once window has to read again, and a
+//! start position a rebalance could not apply. All are rare, and the
 //! consume loop asks for them once per delivery, so the question is one flag read; the rest sits
 //! behind a mutex that only the rare paths take.
 
@@ -17,8 +18,8 @@ use tokio::sync::futures::Notified;
 use crate::error::KafkaError;
 use crate::message::KafkaMessage;
 
-/// The subscription's side channel: requeued deliveries and a start failure, with the flag the
-/// consume loop reads and the wake a waiting stream selects on.
+/// The subscription's side channel: requeued deliveries, a call to rewind and a start failure,
+/// with the flag the consume loop reads and the wake a waiting stream selects on.
 #[derive(Default)]
 pub(crate) struct Attention {
     /// Whether `pending` holds anything. Written only under the `pending` lock, so the flag never
@@ -38,6 +39,9 @@ struct Pending {
     start_failure: Option<KafkaError>,
     /// Deliveries handed back with `nack(true)`, in the order they were handed back.
     requeued: VecDeque<KafkaMessage>,
+    /// Whether the tracker holds partitions the stream has to move back (see
+    /// [`CommitTracker::rewind`](crate::tracker::CommitTracker::rewind)).
+    rewind: bool,
     /// Set when the subscription closes: a delivery handed back after that has no stream to come
     /// back on, and is released instead.
     closed: bool,
@@ -45,7 +49,7 @@ struct Pending {
 
 impl Pending {
     fn is_empty(&self) -> bool {
-        self.start_failure.is_none() && self.requeued.is_empty()
+        self.start_failure.is_none() && self.requeued.is_empty() && !self.rewind
     }
 }
 
@@ -91,6 +95,26 @@ impl Attention {
         taken
     }
 
+    /// Calls the stream to move back the partitions the tracker holds a rewind for.
+    pub(crate) fn call_rewind(&self) {
+        let mut pending = self.lock();
+        pending.rewind = true;
+        self.raised.store(true, Ordering::Release);
+        drop(pending);
+        self.wake.notify_waiters();
+    }
+
+    /// Takes the call to rewind, for the stream to answer.
+    pub(crate) fn take_rewind(&self) -> bool {
+        if !self.raised() {
+            return false;
+        }
+        let mut pending = self.lock();
+        let called = mem::take(&mut pending.rewind);
+        self.raised.store(!pending.is_empty(), Ordering::Release);
+        called
+    }
+
     /// Hands a delivery back to its subscription, which delivers it again ahead of the fetch
     /// queue. Once the subscription has closed the delivery is released unsettled instead, and
     /// the group hands its record to whoever reads the partition next.
@@ -132,8 +156,7 @@ impl Attention {
         let mut pending = self.lock();
         pending.closed = true;
         let requeued = mem::take(&mut pending.requeued);
-        self.raised
-            .store(pending.start_failure.is_some(), Ordering::Release);
+        self.raised.store(!pending.is_empty(), Ordering::Release);
         drop(pending);
         // Dropped outside the lock: releasing a delivery may release the consumer with it.
         drop(requeued);

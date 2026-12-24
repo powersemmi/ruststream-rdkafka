@@ -8,9 +8,7 @@
 // A plain build compiles the service; the tests that use it exist only in the test build.
 #![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
-use ruststream::OutgoingMessage;
 use ruststream::schemars::{self, JsonSchema};
-use ruststream_rdkafka::EosPipeline;
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,11 +20,16 @@ struct Cart {
     items: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Outgoing, JsonSchema)]
+#[outgoing(name = "cart-lines")]
 struct CartLine {
     cart_id: u64,
     item: String,
 }
+
+#[derive(OutSlot)]
+#[publishes(CartLine)]
+struct Lines;
 
 // --8<-- [start:handler]
 /// Splits a cart into one record per item, all committed with the cart's offset.
@@ -34,7 +37,7 @@ struct Split;
 
 impl<W> Handle<Cart, (), Outs<(W,)>, KafkaContext> for Split
 where
-    W: OutEntry<DefaultSlot, Wire = EosPipeline>,
+    W: OutEntry<Lines, Wire: Publisher<Options = EosOptions>>,
 {
     async fn handle(
         &self,
@@ -42,19 +45,20 @@ where
         outs: &Outs<(W,)>,
         ctx: &mut Context<'_, KafkaContext>,
     ) -> Result<(), HandlerOutcome> {
-        let pipeline: &EosPipeline = outs.get(DefaultSlot);
-        let source = ctx.context(Source);
+        let position = ctx.context(Position);
+        let lines = outs.get(Lines);
         for item in &cart.items {
             let line = CartLine {
                 cart_id: cart.id,
                 item: item.clone(),
             };
-            let Ok(payload) = serde_json::to_vec(&line) else {
-                return Err(HandlerOutcome::drop());
-            };
-            let record = OutgoingMessage::new("cart-lines", payload.as_slice());
+            let sent = lines
+                .message(&line)
+                .source(position.clone())
+                .publish()
+                .await;
             // A failed publish aborts the window, which redelivers the cart.
-            if pipeline.publish(&source, record, None).await.is_err() {
+            if sent.is_err() {
                 return Err(HandlerOutcome::retry());
             }
         }
@@ -72,7 +76,7 @@ fn app() -> impl App {
                 KafkaTopic::new("carts").commit(Commit::Transactional("checkout-1".into()))
             });
             b.include(carts.build())
-                .out(DefaultSlot, EosPublish::new("checkout-1"))
+                .out(Lines, EosPublish::new("checkout-1"))
                 .build()
         },
     )
@@ -87,9 +91,10 @@ mod tests {
     use std::error::Error;
 
     use ruststream::testing::TestApp;
+    use ruststream_rdkafka::RecordPosition;
     use ruststream_rdkafka::prelude::*;
 
-    use super::{Cart, CartLine, app};
+    use super::{Cart, CartLine, Lines, app};
 
     #[tokio::test(start_paused = true)]
     async fn every_line_commits_with_the_carts_offset() -> Result<(), Box<dyn Error>> {
@@ -110,6 +115,9 @@ mod tests {
                 cart_id: 4,
                 item: "tray".to_owned(),
             });
+        tb.out::<Lines>()
+            .assert_called(3)
+            .with_options(&EosOptions::default().source(RecordPosition::new("carts", 0, 0)));
         broker
             .subscriber("carts")
             .assert_called_once()

@@ -16,7 +16,7 @@ Kafka keeps its log, so a subscription can be moved through it, at startup with 
 These three apply to every partition the subscription reads.
 `KafkaPosition::offset(partition, offset)` is one partition at an absolute offset, on every topic the subscription reads.
 `KafkaPosition::topic_offset(topic, partition, offset)` names the topic too, which a subscription over [several topics](../subscriptions/kafka-topics.md) needs.
-A delivery's own coordinates are a position as well: `Ctx<Position>` binds them, and a seek there replays that record.
+A delivery's own place is a [`RecordPosition`](api:ruststream_rdkafka::RecordPosition), which `Ctx<Position>` binds: `position.into()` turns it into a `KafkaPosition`, and a seek there replays that record.
 A position on a partition or a topic the subscription does not read is refused with an error.
 
 ## Example

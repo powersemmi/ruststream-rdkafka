@@ -20,13 +20,17 @@ Every [`commit_interval`](api:ruststream_rdkafka::KafkaEosPublish::commit_interv
 A record becomes visible at that commit, so end-to-end latency is at least the interval.
 A failed publish, a failed commit or a participant that does not settle in time aborts the window.
 The consumers then seek back to the last committed offsets, and the whole window is delivered and published again in a fresh transaction, so the output topic never holds a duplicate.
-A `retry()` from a participant holds its window until the transaction deadline, [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout).
+A handler still running when its window aborts can no longer publish: its delivery is on its way again.
+
+A `retry()` brings its delivery back at once.
+If the delivery had published into the open window, the window aborts and is delivered again whole.
+If it had published nothing, it comes back alone, and a window that holds later records of its partition waits for it, for up to [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout).
 The `retry_after` copy does not apply to the pipeline's replies: a delayed copy would separate the record from its offset.
 The window's commit runs on the runtime the broker connected on, so a handler on a dedicated thread may open a window.
 
 The transactional commit needs consumer group membership.
 So `Commit::Transactional` is a [`KafkaTopic`](../../subscriptions/kafka-topic.md) or [`KafkaTopics`](../../subscriptions/kafka-topics.md) mode; [`KafkaPartitions`](../../subscriptions/kafka-partitions.md), which joins no group, works with `Commit::Auto` and `Commit::Tracked`.
-A replying handler reaches the window through [`EosReplies`](./eos-replies.md), and a handler that publishes by hand through [`EosPipeline`](./eos-pipeline.md).
+A replying handler reaches the window through [`EosReplies`](./eos-replies.md), and a handler that publishes through a slot with the [`source`](./eos-pipeline.md) step.
 
 ## Example
 

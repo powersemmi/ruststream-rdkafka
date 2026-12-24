@@ -3,6 +3,7 @@
 //! The glob a mount site writes brings in the core prelude plus this crate's broker vocabulary.
 //! Nothing here runs; the file exists so the name resolution below is a build gate.
 
+use ruststream_rdkafka::RecordPosition;
 use ruststream_rdkafka::prelude::*;
 
 /// A handler bounds its injected slot with a capability trait, never a policy type, and the
@@ -32,4 +33,12 @@ fn _per_record_settings_resolve<P: Publisher<Options = KafkaOptions>>(_publisher
 
 fn _publish_steps_resolve<B: KafkaPublishSteps>(builder: B) -> B {
     builder.partition(0)
+}
+
+/// The exactly-once pair of the two above: the options a pipeline's slot is bounded on, and the
+/// step that names the delivery a record comes from.
+fn _exactly_once_settings_resolve<P: Publisher<Options = EosOptions>>(_publisher: &P) {}
+
+fn _exactly_once_steps_resolve<B: EosPublishSteps>(builder: B, coordinates: RecordPosition) -> B {
+    builder.source(coordinates).partition(0)
 }

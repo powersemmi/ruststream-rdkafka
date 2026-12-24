@@ -18,7 +18,7 @@ A handler still settles each delivery, so the subscription's [`Commit`](../compo
 |---|---|---|---|---|
 | [`Auto`](../components/settlement/auto.md) (default) | nothing | nothing | reports unsupported, the record does not come back | the tail of handled records is read again, or records stored but not handled are skipped |
 | [`Tracked`](api:ruststream_rdkafka::Commit::Tracked) | settles the offset | settles the offset | the record comes back | every record not settled is read again |
-| [`Transactional`](api:ruststream_rdkafka::Commit::Transactional) | settles the offset, committed with the pipeline's transaction | the same as `ack` | stalls the window until the transaction deadline | the open window is read again |
+| [`Transactional`](api:ruststream_rdkafka::Commit::Transactional) | settles the offset, committed with the pipeline's transaction | the same as `ack` | the record comes back, and with it the open window it published into | the open window is read again |
 
 The example is a payouts service: payouts must not be lost, page views may be.
 [Transactions and exactly-once](exactly-once.md) covers the third mode.

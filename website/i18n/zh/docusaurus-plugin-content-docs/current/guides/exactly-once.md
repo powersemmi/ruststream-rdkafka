@@ -138,8 +138,11 @@ Kafka 事务让一组记录同时变得可见。
 随后消费者 seek 回最后一次提交的偏移量，整个窗口在新的事务中再处理一遍。
 已提交的输出中，每个回复仍然只出现一次。
 
+处理器返回的 `retry()` 会让它的记录立即回来。
+如果这条记录已经向窗口发布过，整个窗口会随它一起回来：窗口中止，并重新处理一遍。
+
 流水线限制了它的处理器能返回什么、以及如何读取：
 
-- 处理器返回的 `retry()` 会让它的窗口一直打开，直到事务超时（未用 [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) 另行设置时为 30 秒），然后窗口重放。
+- 位置绝不会越过一条仍在重试的记录，所以包含同一分区后续记录的窗口会等待它。等待到事务超时为止（未用 [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) 另行设置时为 30 秒），然后窗口重放。
 - [`retry_after`](../components/settlement/retries.md) 不适用于流水线中的处理器：它延迟的副本在窗口之外发布，破坏了记录与偏移量的配对。
 - [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) 不能与 `Commit::Transactional` 组合，这样的订阅无法启动：流水线通过消费者组提交，而读取固定分区的读者不参与任何组。

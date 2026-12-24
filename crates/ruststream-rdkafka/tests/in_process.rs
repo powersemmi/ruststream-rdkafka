@@ -12,19 +12,22 @@ use std::thread;
 use std::time::Duration;
 
 use futures::{FutureExt as _, Stream, StreamExt};
+use ruststream::runtime::PublishExt as _;
 use ruststream::testing::{InProcess as _, TestableBroker as _};
 use ruststream::{
-    AckError, ConnectedBroker as _, HeaderMap, IncomingMessage, OutgoingMessage, Partitioned,
-    PublishPolicy as _, Publisher, RawMessage, Seekable as _, Seeker as _, Settle, Subscribe as _,
-    Subscriber, SubscriptionSource as _, TransactionalPublisher,
+    AckError, ConnectedBroker as _, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
+    Partitioned, PublishPolicy as _, Publisher, RawMessage, Seekable as _, Seeker as _, Serialized,
+    Settle, Subscribe as _, Subscriber, SubscriptionSource as _, TransactionalPublisher,
 };
 use ruststream_rdkafka::{
-    Commit, ConnectedKafkaBroker, KafkaBroker, KafkaEosPublish, KafkaError, KafkaMessage,
-    KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish, KafkaTopic, KafkaTopics, LaneKey,
-    PARTITION_KEY_HEADER, SourceOffset, StartOffset,
+    Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, KafkaBroker, KafkaEosPublish,
+    KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish,
+    KafkaSubscriber, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER, RecordPosition,
+    StartOffset,
 };
 use tokio::runtime;
 use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
 
 /// The production broker as a service configures it, connected in process: its address is never
 /// dialled.
@@ -222,15 +225,14 @@ async fn a_window_opened_from_a_stopped_runtime_still_commits() {
 
     let mut input = Box::pin(subscriber.stream());
     let msg = ready(&mut input).expect("the input record");
-    let source = SourceOffset::new(msg.topic(), msg.partition(), msg.offset());
+    let position = RecordPosition::new(msg.topic(), msg.partition(), msg.offset());
     let forwarding = pipeline.clone();
     on_foreign_runtime(async move || {
         forwarding
-            .publish(
-                &source,
-                OutgoingMessage::new("eos-foreign-out", b"a".as_slice()),
-                None,
-            )
+            .message(&Body(b"a".to_vec()))
+            .to("eos-foreign-out")
+            .source(position)
+            .publish()
             .await
             .expect("the publish opens the window");
     })
@@ -238,12 +240,130 @@ async fn a_window_opened_from_a_stopped_runtime_still_commits() {
     msg.ack().await.expect("ack");
 
     let mut output = Box::pin(output.stream());
-    let committed = tokio::time::timeout(Duration::from_secs(5), output.next())
+    let committed = timeout(Duration::from_secs(5), output.next())
         .await
         .expect("a window opened from a stopped runtime must still commit")
         .expect("the output stream is open")
         .expect("a delivery, not an error");
     assert_eq!(committed.payload(), b"a");
+}
+
+/// A subscription of the pipeline `id`, reading `topic` from its beginning.
+async fn eos_source(broker: &ConnectedKafkaBroker, topic: &str, id: &str) -> KafkaSubscriber {
+    KafkaTopic::new(topic)
+        .group(format!("{id}-{topic}"))
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(id.to_owned()))
+        .subscribe(broker)
+        .await
+        .expect("subscribe an exactly-once source")
+}
+
+/// A record whose body is these bytes, bound for the topic its publish names.
+#[derive(Outgoing, Serialized)]
+struct Body(Vec<u8>);
+
+/// Publishes the delivery's payload to `output` through the pipeline, and settles it.
+async fn forward(pipeline: &EosPipeline, msg: KafkaMessage, output: &str) {
+    pipeline
+        .message(&Body(msg.payload().to_vec()))
+        .to(output)
+        .source(RecordPosition::new(
+            msg.topic(),
+            msg.partition(),
+            msg.offset(),
+        ))
+        .publish()
+        .await
+        .expect("the pipeline takes the record");
+    msg.ack().await.expect("ack");
+}
+
+/// A seek of one subscription voids the window it shares with another. The other one's records
+/// went with the transaction, so its partition is read again too.
+#[tokio::test(start_paused = true)]
+async fn a_window_voided_by_one_source_replays_the_others() {
+    let broker = connected().await;
+    publish(&broker, "void-left", b"left").await;
+    publish(&broker, "void-right", b"right").await;
+    let pipeline = KafkaEosPublish::new("void")
+        .pair(&broker)
+        .await
+        .expect("pair the pipeline");
+    let mut left = eos_source(&broker, "void-left", "void").await;
+    let mut right = eos_source(&broker, "void-right", "void").await;
+    let mut output = tracked("void-out", "void-readers")
+        .subscribe(&broker)
+        .await
+        .expect("subscribe the output");
+    let seeker = right.seeker();
+    let (mut left, mut right) = (Box::pin(left.stream()), Box::pin(right.stream()));
+
+    let msg = ready(&mut left).expect("the left record");
+    forward(&pipeline, msg, "void-out").await;
+    let msg = ready(&mut right).expect("the right record");
+    forward(&pipeline, msg, "void-out").await;
+    seeker
+        .seek(KafkaPosition::earliest())
+        .await
+        .expect("seek inside the window");
+
+    for stream in [&mut left, &mut right] {
+        let msg = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("both partitions are read again")
+            .expect("the stream is open")
+            .expect("a delivery, not an error");
+        forward(&pipeline, msg, "void-out").await;
+    }
+    sleep(Duration::from_secs(1)).await;
+    let mut output = Box::pin(output.stream());
+    let mut committed = drain(&mut output).await;
+    committed.sort();
+    assert_eq!(committed, payloads(&["left", "right"]));
+}
+
+/// A subscription that comes up while a window is open and is repositioned before its first
+/// record keeps out of that window: the reposition voids it, and what the subscription published
+/// there would be lost with it.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_joins_an_open_window_loses_nothing_to_its_start_position() {
+    let broker = connected().await;
+    publish(&broker, "join-first", b"first").await;
+    publish(&broker, "join-late", b"late").await;
+    let pipeline = KafkaEosPublish::new("join")
+        .pair(&broker)
+        .await
+        .expect("pair the pipeline");
+    let mut output = tracked("join-out", "join-readers")
+        .subscribe(&broker)
+        .await
+        .expect("subscribe the output");
+    let mut first = eos_source(&broker, "join-first", "join").await;
+    let mut first = Box::pin(first.stream());
+    let msg = ready(&mut first).expect("the first record");
+    forward(&pipeline, msg, "join-out").await;
+
+    let mut late = eos_source(&broker, "join-late", "join").await;
+    late.seeker()
+        .seek(KafkaPosition::earliest())
+        .await
+        .expect("the start position");
+    let mut late = Box::pin(late.stream());
+    let msg = ready(&mut late).expect("the late record");
+    forward(&pipeline, msg, "join-out").await;
+
+    let msg = timeout(Duration::from_secs(5), first.next())
+        .await
+        .expect("the voided window is read again")
+        .expect("the stream is open")
+        .expect("a delivery, not an error");
+    forward(&pipeline, msg, "join-out").await;
+    sleep(Duration::from_secs(1)).await;
+    let mut output = Box::pin(output.stream());
+    let mut committed = drain(&mut output).await;
+    committed.sort();
+    assert_eq!(committed, payloads(&["first", "late"]));
 }
 
 /// Runs `work` on a single-threaded runtime of its own thread, stopped as soon as `work` returns,
