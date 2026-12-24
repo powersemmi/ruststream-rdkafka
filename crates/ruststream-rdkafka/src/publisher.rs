@@ -29,7 +29,8 @@ use ruststream::{
 };
 use tokio::sync::OnceCell;
 use tokio::task;
-use tracing::warn;
+use tokio::time::timeout;
+use tracing::{error, warn};
 
 #[cfg(feature = "testing")]
 use rdkafka::types::RDKafkaType;
@@ -47,6 +48,8 @@ const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest one commit or abort call blocks. One that is not answered by then is made again,
 /// which resumes it, until its time is over or the broker handle is closed.
 pub(crate) const CALL_SLICE: Duration = Duration::from_secs(1);
+/// How long a dead publisher holds back the caller of `begin_transaction`.
+const DEAD_PAUSE: Duration = Duration::from_secs(1);
 
 /// The least a turn of a retried call takes: the client can answer long before the call's time
 /// is up, and asking again at once would spin the thread.
@@ -918,10 +921,26 @@ enum TxState {
     Unresolved { sent: Sent, since: Instant },
     /// A call failed for good, so the producer runs no further transaction. `commit_in_doubt`
     /// says it was a commit, which the cluster may have applied all the same.
-    Dead {
-        err: ClientError,
-        commit_in_doubt: bool,
-    },
+    Dead { cause: Cause, commit_in_doubt: bool },
+}
+
+/// Why a publisher runs no further transaction.
+#[derive(Debug, Clone)]
+enum Cause {
+    Client(ClientError),
+    /// What the in-process cluster answered.
+    #[cfg(feature = "testing")]
+    InProcess(Arc<str>),
+}
+
+impl Cause {
+    fn error(&self) -> KafkaError {
+        match self {
+            Self::Client(err) => KafkaError::publish(err.clone()),
+            #[cfg(feature = "testing")]
+            Self::InProcess(answer) => KafkaError::Publish(answer.to_string().into()),
+        }
+    }
 }
 
 /// The call that ends a transaction.
@@ -972,6 +991,21 @@ impl TxInner {
         KafkaError::NoTransaction {
             id: self.id.clone(),
         }
+    }
+
+    /// Leaves the publisher dead. The one place that says so in the log: what follows on it is
+    /// only the callers' own retries.
+    fn die(&self, transaction: &mut TxState, cause: Cause, commit_in_doubt: bool) {
+        error!(
+            target: "ruststream_rdkafka",
+            transactional_id = %self.id,
+            error = %cause.error(),
+            "the transactional publisher is dead: every later transaction on it is refused",
+        );
+        *transaction = TxState::Dead {
+            cause,
+            commit_in_doubt,
+        };
     }
 
     fn unknown(&self) -> KafkaError {
@@ -1087,10 +1121,7 @@ impl TxInner {
                     }
                 }
                 Failure::Final => {
-                    *self.transaction() = TxState::Dead {
-                        err: err.clone(),
-                        commit_in_doubt: true,
-                    };
+                    self.die(&mut self.transaction(), Cause::Client(err.clone()), true);
                     return Err(KafkaError::publish(err));
                 }
             }
@@ -1139,10 +1170,7 @@ impl TxInner {
                 return Ok(());
             };
             if matches!(Failure::of(&err), Failure::Final) {
-                *self.transaction() = TxState::Dead {
-                    err: err.clone(),
-                    commit_in_doubt: false,
-                };
+                self.die(&mut self.transaction(), Cause::Client(err.clone()), false);
                 return Err(KafkaError::publish(err));
             }
             if Instant::now() >= deadline || self.state.ensure_open(&self.id).is_err() {
@@ -1359,10 +1387,16 @@ impl KafkaTransactionalPublisher {
                     // A failed commit closes the transaction too, as on the live path.
                     *transaction = TxState::Idle;
                 }
-                return match asked {
+                let ended = match asked {
                     Sent::Commit => cluster.commit(id),
                     Sent::Abort => cluster.abort(id),
                 };
+                // The cluster refuses an end only to a producer it has fenced.
+                if let Err(err) = &ended {
+                    let cause = Cause::InProcess(err.to_string().into());
+                    self.inner.die(&mut self.inner.transaction(), cause, false);
+                }
+                return ended;
             }
         };
         let since = {
@@ -1388,6 +1422,44 @@ impl KafkaTransactionalPublisher {
         self.settle(producer, asked, since, deadline).await
     }
 
+    /// [`begin_transaction`](TransactionalPublisher::begin_transaction) without the pause of a
+    /// dead publisher, for a caller that holds something others wait for.
+    pub(crate) async fn begin(&self) -> Result<(), KafkaError> {
+        self.inner.state.ensure_open(&self.inner.id)?;
+        let Some((sent, since)) = self.try_begin()? else {
+            return Ok(());
+        };
+        let producer = match &self.inner.producer {
+            TxProducer::Kafka(producer) => producer.clone(),
+            // The in-process cluster answers every call at once.
+            #[cfg(feature = "testing")]
+            TxProducer::InProcess { .. } => return Err(self.inner.unknown()),
+        };
+        let deadline = Instant::now() + self.inner.timeout;
+        let settled = self.settle(producer, sent, since, deadline).await;
+        if sent == Sent::Commit && settled.is_ok() {
+            warn!(
+                target: "ruststream_rdkafka",
+                transactional_id = %self.inner.id,
+                "an earlier commit that was not answered in time went through",
+            );
+        }
+        match self.try_begin()? {
+            None => Ok(()),
+            Some(_) => Err(self.inner.unknown()),
+        }
+    }
+
+    /// Holds back the caller of a dead publisher, so that a handler that answers `retry()` tries
+    /// about once a second. Ends early when the broker closes.
+    pub(crate) async fn pause_if_dead(&self) {
+        let dead = matches!(*self.inner.transaction(), TxState::Dead { .. });
+        if dead {
+            // Elapsed is the ordinary end: the broker is still open.
+            let _ = timeout(DEAD_PAUSE, self.inner.state.closed()).await;
+        }
+    }
+
     /// Opens a transaction if nothing stands in the way, or names the unanswered call that does.
     // The guard spans the begin call on purpose, so clippy's earlier drop would be a race.
     #[allow(clippy::significant_drop_tightening)]
@@ -1404,18 +1476,28 @@ impl KafkaTransactionalPublisher {
             }
             TxState::Flushing(since) => return Ok(Some((Sent::Commit, *since))),
             TxState::Unresolved { sent, since } => return Ok(Some((*sent, *since))),
-            TxState::Dead { err, .. } => return Err(KafkaError::publish(err.clone())),
+            TxState::Dead { cause, .. } => return Err(cause.error()),
         }
-        let begun = match &self.inner.producer {
+        match &self.inner.producer {
             TxProducer::Kafka(producer) => {
-                producer.begin_transaction().map_err(KafkaError::publish)
+                if let Err(err) = producer.begin_transaction() {
+                    if matches!(&err, ClientError::Transaction(err) if err.is_fatal()) {
+                        self.inner
+                            .die(&mut transaction, Cause::Client(err.clone()), false);
+                    } else {
+                        *transaction = TxState::Refused;
+                    }
+                    return Err(KafkaError::publish(err));
+                }
             }
             #[cfg(feature = "testing")]
-            TxProducer::InProcess { cluster, id } => cluster.begin(id, self.inner.state.runtime()),
-        };
-        if let Err(err) = begun {
-            *transaction = TxState::Refused;
-            return Err(err);
+            TxProducer::InProcess { cluster, id } => {
+                if let Err(err) = cluster.begin(id, self.inner.state.runtime()) {
+                    let cause = Cause::InProcess(err.to_string().into());
+                    self.inner.die(&mut transaction, cause, false);
+                    return Err(err);
+                }
+            }
         }
         *transaction = TxState::Open(Instant::now());
         Ok(None)
@@ -1576,6 +1658,10 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// [`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout). A commit that
     /// turns out to have gone through is logged as a warning.
     ///
+    /// A dead publisher answers after a second, so a handler that answers `retry()` tries about
+    /// once a second; closing the broker ends that wait. Its death is logged once, as an error
+    /// that names the cause.
+    ///
     /// # Errors
     ///
     /// Returns [`KafkaError::TransactionBusy`] when a transaction is already open on this
@@ -1584,29 +1670,11 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// [`KafkaError::Publish`] when the begin call fails or an earlier commit or abort failed for
     /// good.
     async fn begin_transaction(&self) -> Result<(), Self::Error> {
-        self.inner.state.ensure_open(&self.inner.id)?;
-        let Some((sent, since)) = self.try_begin()? else {
-            return Ok(());
-        };
-        let producer = match &self.inner.producer {
-            TxProducer::Kafka(producer) => producer.clone(),
-            // The in-process cluster answers every call at once.
-            #[cfg(feature = "testing")]
-            TxProducer::InProcess { .. } => return Err(self.inner.unknown()),
-        };
-        let deadline = Instant::now() + self.inner.timeout;
-        let settled = self.settle(producer, sent, since, deadline).await;
-        if sent == Sent::Commit && settled.is_ok() {
-            warn!(
-                target: "ruststream_rdkafka",
-                transactional_id = %self.inner.id,
-                "an earlier commit that was not answered in time went through",
-            );
+        let begun = self.begin().await;
+        if begun.is_err() {
+            self.pause_if_dead().await;
         }
-        match self.try_begin()? {
-            None => Ok(()),
-            Some(_) => Err(self.inner.unknown()),
-        }
+        begun
     }
 
     /// Commits the open transaction, making its records visible atomically.
@@ -1619,7 +1687,8 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// After an error the transaction is closed, except for
     /// [`KafkaError::TransactionOutcomeUnknown`]: there the commit was sent and may still be
     /// applied, and calling `commit` again resumes it. An error the client cannot recover from
-    /// (a fenced producer, for one) leaves the publisher dead: every later `begin_transaction`
+    /// (a fenced producer, for one, which is also what the cluster makes of a producer whose
+    /// transaction outlived its time) leaves the publisher dead: every later `begin_transaction`
     /// reports it.
     ///
     /// A transaction dropped without `commit` or `abort` stays open until someone aborts it.

@@ -26,7 +26,7 @@ use ruststream::{
     SubscriptionSource,
 };
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task;
 
 use crate::eos::{EosSource, PipelineLink};
@@ -66,6 +66,8 @@ pub(crate) struct ConnState {
     /// that alias the connection (publishers paired earlier, clones of the connected form) are
     /// still reachable, so their liveness is the one part of the contract that stays dynamic.
     closed: AtomicBool,
+    /// Woken once, when `closed` is set.
+    closing: Notify,
     /// The runtime `connect` ran on. Every task the broker starts runs here, such as an
     /// exactly-once pipeline's commit window, whichever thread's publish opens it.
     runtime: Handle,
@@ -156,6 +158,15 @@ impl ConnState {
 
     /// Errors once the connection this handle aliases has been shut down, naming the topic the
     /// operation could not reach.
+    /// Resolves once the broker has shut down.
+    pub(crate) async fn closed(&self) {
+        // Created ahead of the check, so a shutdown landing in between still wakes it.
+        let closing = self.closing.notified();
+        if !self.closed.load(Ordering::Acquire) {
+            closing.await;
+        }
+    }
+
     pub(crate) fn ensure_open(&self, topic: &str) -> Result<(), KafkaError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(KafkaError::Closed {
@@ -565,6 +576,7 @@ impl Broker for KafkaBroker {
             eos_sources: Mutex::new(HashMap::new()),
             eos_pipelines: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            closing: Notify::new(),
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
             schema_registry: self.schema_registry,
@@ -629,6 +641,7 @@ impl KafkaBroker {
             eos_sources: Mutex::new(HashMap::new()),
             eos_pipelines: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            closing: Notify::new(),
             // Taken when the transition is called, which is on the runtime that awaits it.
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
@@ -1173,6 +1186,7 @@ impl ConnectedBroker for ConnectedKafkaBroker {
         // Closed before the flush: a publish racing the teardown must not enter a queue nobody
         // will drain afterwards.
         self.state.closed.store(true, Ordering::Release);
+        self.state.closing.notify_waiters();
         let cell = match &self.state.transport {
             Transport::Kafka(cell) => cell,
             // The in-process cluster takes a record as it is produced, so nothing is in flight.
