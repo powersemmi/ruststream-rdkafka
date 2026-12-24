@@ -46,17 +46,13 @@ where
         ctx: &mut Context<'_, KafkaContext>,
     ) -> Result<(), HandlerOutcome> {
         let source = ctx.context(Source);
+        let lines = outs.get(Lines);
         for item in &cart.items {
             let line = CartLine {
                 cart_id: cart.id,
                 item: item.clone(),
             };
-            let sent = outs
-                .get(Lines)
-                .message(&line)
-                .source(source.clone())
-                .publish()
-                .await;
+            let sent = lines.message(&line).source(source.clone()).publish().await;
             // A failed publish aborts the window, which redelivers the cart.
             if sent.is_err() {
                 return Err(HandlerOutcome::retry());
