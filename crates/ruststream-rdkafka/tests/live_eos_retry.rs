@@ -63,6 +63,8 @@ struct Chunk {
     work_ms: u64,
     fails_before_publish: u32,
     fails_after_publish: u32,
+    /// How long the first try hangs after it published.
+    hangs_ms: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Outgoing)]
@@ -119,6 +121,9 @@ async fn convert(
     if earlier < chunk.fails_before_publish + chunk.fails_after_publish {
         return HandlerOutcome::retry();
     }
+    if earlier == 0 && chunk.hangs_ms > 0 {
+        sleep(Duration::from_millis(chunk.hangs_ms)).await;
+    }
     HandlerOutcome::ack()
 }
 
@@ -154,6 +159,18 @@ fn assert_fully_committed(url: &str, group: &str, topic: &str, partitions: i32) 
 // A test drives the app on its own task; the app's cold path carries no Send.
 #[allow(clippy::future_not_send)]
 async fn convert_all(url: &str, workers: NonZeroUsize, partitions: i32, chunks: Vec<Chunk>) {
+    convert_within(url, DEADLINE, workers, partitions, chunks).await;
+}
+
+/// [`convert_all`] under a transaction of `transaction_time`.
+#[allow(clippy::future_not_send)]
+async fn convert_within(
+    url: &str,
+    transaction_time: Duration,
+    workers: NonZeroUsize,
+    partitions: i32,
+    chunks: Vec<Chunk>,
+) {
     let (input, output) = (unique("retry-in"), unique("retry-out"));
     let (group, pipeline) = (unique("retry-group"), unique("retry-pipeline"));
     create_topic(url, &input, partitions).await;
@@ -199,7 +216,7 @@ async fn convert_all(url: &str, workers: NonZeroUsize, partitions: i32, chunks: 
             b.include(convert.map_source(|_| source).workers_by_key(workers))
                 .out(
                     Conversions,
-                    KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE),
+                    KafkaEosPublish::new(pipeline).transaction_timeout(transaction_time),
                 )
                 .build()
         });
@@ -277,6 +294,28 @@ async fn a_retried_record_is_not_passed_by_the_ones_behind_it() {
     convert_all(&url, nonzero!(4), 1, chunks).await;
 }
 
+/// A handler that hangs past the work time of its transaction has the window aborted while the
+/// coordinator still holds it: the same publisher commits the replay. The stand's coordinator
+/// looks for expired transactions only now and then, so this run holds the service to the outcome,
+/// not to the moment of the abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_handler_leaves_a_publisher_that_commits() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunks = vec![
+        Chunk {
+            hangs_ms: 8_000,
+            ..Chunk::default()
+        },
+        Chunk {
+            id: 1,
+            ..Chunk::default()
+        },
+    ];
+    convert_within(&url, Duration::from_secs(5), nonzero!(4), 1, chunks).await;
+}
+
 /// Partitions share one pipeline, and records of each fail on both sides of their publish while
 /// the others are in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -290,6 +329,7 @@ async fn retries_under_load_commit_every_output_once() {
             work_ms: id % 7,
             fails_before_publish: u32::from(id % 11 == 3),
             fails_after_publish: u32::from(id % 17 == 5),
+            ..Chunk::default()
         })
         .collect();
     convert_all(&url, nonzero!(4), 4, chunks).await;

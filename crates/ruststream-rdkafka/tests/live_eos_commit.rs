@@ -578,10 +578,7 @@ async fn run(
         seeker: Arc::clone(&seeker),
         refusals: Arc::clone(&refusals),
     };
-    let broker = KafkaBroker::new([address]).producer_config(
-        "transaction.timeout.ms",
-        transaction_time.as_millis().to_string(),
-    );
+    let broker = KafkaBroker::new([address]);
     let app = RustStream::new(AppInfo::new("forwarder", "0.0.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(state))
         .with_broker(broker, |b| {
@@ -592,7 +589,7 @@ async fn run(
             )
             .out(
                 Forwarded,
-                KafkaEosPublish::new(pipeline).transaction_timeout(Duration::from_secs(10)),
+                KafkaEosPublish::new(pipeline).transaction_timeout(transaction_time),
             )
             .build()
         });

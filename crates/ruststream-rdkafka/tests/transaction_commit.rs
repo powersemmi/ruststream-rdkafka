@@ -3,7 +3,7 @@
 //! request with an error, as a real one does when its coordinator stalls or rejects a call.
 
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
@@ -33,29 +33,25 @@ fn recover(cluster: &Cluster) {
     stall(cluster, Duration::ZERO);
 }
 
-/// A broker whose transactions live `transaction_time` (`transaction.timeout.ms`).
-async fn connected(bootstrap: String, transaction_time: Duration) -> ConnectedKafkaBroker {
+async fn connected(bootstrap: String) -> ConnectedKafkaBroker {
     KafkaBroker::new([bootstrap])
-        .producer_config(
-            "transaction.timeout.ms",
-            transaction_time.as_millis().to_string(),
-        )
         .connect()
         .await
         .expect("connect")
 }
 
-/// A publisher whose transaction control calls may block `call_timeout`.
+/// A publisher whose transactions live `transaction_time`, which is also how long each call about
+/// one may block.
 async fn publisher(
     broker: &ConnectedKafkaBroker,
     id: &str,
-    call_timeout: Duration,
+    transaction_time: Duration,
 ) -> KafkaTransactionalPublisher {
     broker
         .transactional_publisher(
             KafkaPublish::default()
                 .transactional_id(id)
-                .transaction_timeout(call_timeout),
+                .transaction_timeout(transaction_time),
         )
         .await
         .expect("transactional publisher")
@@ -83,8 +79,8 @@ async fn runs_another_transaction(publisher: &KafkaTransactionalPublisher) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_answered_late_is_committed() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
-    let publisher = publisher(&broker, "late", Duration::from_secs(2)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "late", Duration::from_secs(20)).await;
     begin_and_publish(&publisher).await;
 
     stall(&cluster, Duration::from_secs(4));
@@ -99,11 +95,11 @@ async fn a_commit_answered_late_is_committed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_outlasting_the_transaction_is_unknown_until_the_next_begin() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(3)).await;
-    let publisher = publisher(&broker, "unknown", Duration::from_secs(10)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "unknown", Duration::from_secs(3)).await;
     begin_and_publish(&publisher).await;
 
-    stall(&cluster, Duration::from_secs(6));
+    stall(&cluster, Duration::from_secs(5));
     let outcome = publisher.commit().await;
     assert!(
         matches!(outcome, Err(KafkaError::TransactionOutcomeUnknown { .. })),
@@ -123,8 +119,8 @@ async fn a_commit_outlasting_the_transaction_is_unknown_until_the_next_begin() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abort_after_an_unknown_commit_that_went_through_says_so() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(3)).await;
-    let publisher = publisher(&broker, "settled", Duration::from_secs(10)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "settled", Duration::from_secs(3)).await;
     begin_and_publish(&publisher).await;
 
     stall(&cluster, Duration::from_secs(5));
@@ -143,7 +139,7 @@ async fn an_abort_after_an_unknown_commit_that_went_through_says_so() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_commit_leaves_the_publisher_usable() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "dropped", Duration::from_secs(10)).await;
     begin_and_publish(&publisher).await;
 
@@ -160,7 +156,7 @@ async fn a_dropped_commit_leaves_the_publisher_usable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_abort_is_resumed() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "abort", Duration::from_secs(2)).await;
     begin_and_publish(&publisher).await;
 
@@ -175,7 +171,7 @@ async fn an_unanswered_abort_is_resumed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_that_requires_an_abort_closes_the_transaction() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "abortable", Duration::from_secs(10)).await;
     publisher.begin_transaction().await.expect("begin");
     cluster.request_errors(
@@ -194,12 +190,42 @@ async fn a_commit_that_requires_an_abort_closes_the_transaction() {
         .expect("the failed transaction is closed");
 }
 
+/// Records that have not left nine tenths of the transaction's time after its begin are aborted
+/// there, while the coordinator still holds the transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_outlasting_the_work_time_is_aborted_before_the_transaction_ends() {
+    let cluster = cluster();
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "flush-cut", Duration::from_secs(10)).await;
+    let began = Instant::now();
+    publisher.begin_transaction().await.expect("begin");
+    cluster.request_errors(
+        RDKafkaApiKey::Produce,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT; 200],
+    );
+    timeout(Duration::from_millis(100), publish(&publisher))
+        .await
+        .expect_err("the record stays queued");
+
+    publisher.commit().await.expect_err("the flush ran out");
+    let took = began.elapsed();
+
+    assert!(
+        (Duration::from_secs(9)..Duration::from_millis(9800)).contains(&took),
+        "took {took:?}"
+    );
+    publisher
+        .begin_transaction()
+        .await
+        .expect("the failed transaction is closed");
+}
+
 /// A commit the client cannot recover from closes the transaction, and every later begin reports
 /// why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fatal_commit_leaves_a_dead_publisher() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "fatal", Duration::from_secs(10)).await;
     begin_and_publish(&publisher).await;
     cluster.request_errors(
@@ -244,7 +270,7 @@ async fn dead(broker: &ConnectedKafkaBroker, cluster: &Cluster) -> KafkaTransact
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dead_publisher_answers_a_begin_after_a_pause() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = dead(&broker, &cluster).await;
 
     let mut begin = pin!(publisher.begin_transaction());
@@ -265,7 +291,7 @@ async fn a_dead_publisher_answers_a_begin_after_a_pause() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_pause_of_a_dead_publisher_ends_with_the_broker() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = dead(&broker, &cluster).await;
 
     let mut begin = pin!(publisher.begin_transaction());
@@ -284,7 +310,7 @@ async fn the_pause_of_a_dead_publisher_ends_with_the_broker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_commit_that_is_flushing() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "flushing", Duration::from_secs(20)).await;
     publisher.begin_transaction().await.expect("begin");
 
@@ -304,7 +330,7 @@ async fn shutdown_ends_a_commit_that_is_flushing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_commit_that_is_being_resumed() {
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "resumed", Duration::from_secs(10)).await;
     begin_and_publish(&publisher).await;
 

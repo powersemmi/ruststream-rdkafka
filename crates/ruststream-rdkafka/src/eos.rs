@@ -66,6 +66,8 @@ const OFFSETS_RETRY: Duration = Duration::from_millis(100);
 pub(crate) struct EosSource {
     tracker: Weak<CommitTracker>,
     consumer: WeakConsumer,
+    /// The subscription and its consumer group, as the logs name them.
+    origin: Arc<str>,
 }
 
 /// The consumer behind a registered source, held weakly: a librdkafka consumer, or, under the
@@ -86,8 +88,13 @@ enum LiveConsumer {
 }
 
 impl EosSource {
-    pub(crate) fn new(tracker: &Arc<CommitTracker>, consumer: &Arc<TrackedConsumer>) -> Self {
+    pub(crate) fn new(
+        tracker: &Arc<CommitTracker>,
+        consumer: &Arc<TrackedConsumer>,
+        origin: Arc<str>,
+    ) -> Self {
         Self {
+            origin,
             tracker: Arc::downgrade(tracker),
             consumer: WeakConsumer::Kafka(Arc::downgrade(consumer)),
         }
@@ -95,8 +102,13 @@ impl EosSource {
 
     /// A source reading through a member of the in-process cluster.
     #[cfg(feature = "testing")]
-    pub(crate) fn in_process(tracker: &Arc<CommitTracker>, member: &Arc<Member>) -> Self {
+    pub(crate) fn in_process(
+        tracker: &Arc<CommitTracker>,
+        member: &Arc<Member>,
+        origin: Arc<str>,
+    ) -> Self {
         Self {
+            origin,
             tracker: Arc::downgrade(tracker),
             consumer: WeakConsumer::InProcess(Arc::downgrade(member)),
         }
@@ -114,6 +126,7 @@ impl EosSource {
     fn upgrade(&self) -> Option<LiveSource> {
         Some(LiveSource {
             tracker: self.tracker.upgrade()?,
+            origin: Arc::clone(&self.origin),
             consumer: match &self.consumer {
                 WeakConsumer::Kafka(consumer) => LiveConsumer::Kafka(consumer.upgrade()?),
                 #[cfg(feature = "testing")]
@@ -127,6 +140,7 @@ impl EosSource {
 struct LiveSource {
     tracker: Arc<CommitTracker>,
     consumer: LiveConsumer,
+    origin: Arc<str>,
 }
 
 impl LiveSource {
@@ -460,6 +474,8 @@ struct Unsettled {
 enum Abort {
     /// One of its participants answered `retry()`, which is the handler's own decision.
     Retried,
+    /// A participant did not settle in the time the transaction's work has.
+    Stalled(String),
     /// Something went wrong.
     Failed(KafkaError),
     /// The commit was asked for and failed.
@@ -606,8 +622,9 @@ impl KafkaEosPublish {
         self
     }
 
-    /// See [`KafkaTransactionalPublish::transaction_timeout`]; it doubles as the deadline a
-    /// window waits for its participants to settle.
+    /// See [`KafkaTransactionalPublish::transaction_timeout`]; a window waits for its
+    /// participants to settle until nine tenths of it have passed since the window opened.
+    /// Starting the pipeline may wait twice as long.
     pub fn transaction_timeout(mut self, timeout: Duration) -> Self {
         self.transactional = self.transactional.transaction_timeout(timeout);
         self
@@ -649,7 +666,7 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// it waits until every delivery that published into it has settled (the shared watermark
 /// reached the enrolled offsets), adds the settled source positions and their group metadata to
 /// the transaction, and commits. On any failure - a failed publish, a settle stall (a handler
-/// hanging past the publisher's transaction timeout), a rebalance revoking an enrolled
+/// that has not finished when nine tenths of the transaction's time have passed), a rebalance revoking an enrolled
 /// partition, a commit error - the window aborts and the consumers seek back, so the whole
 /// window redelivers and republishes into a fresh transaction; committed output still never
 /// duplicates.
@@ -674,7 +691,7 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A handler that answers `retry()` gets its delivery again at once. When the delivery had
 /// published into the open window, the window aborts and is delivered again whole. When it had
 /// published nothing, it alone comes back, and a window holding later records of its partition
-/// stays open until it settles, for up to the transaction timeout: the partition's committed
+/// stays open until it settles, for up to nine tenths of the transaction timeout: the partition's committed
 /// position never passes it.
 ///
 /// A handler still running when its window aborts is running for a record that is delivered
@@ -880,8 +897,11 @@ impl EosPipeline {
             .lock()
             .expect("sources mutex poisoned")
             .iter()
-            .filter_map(EosSource::upgrade)
-            .any(|source| source.tracker.is_repositioned())
+            // The trackers alone: this runs on every publish, and a whole source would take a
+            // reference to each thing it holds.
+            .filter(|source| source.alive())
+            .filter_map(|source| source.tracker.upgrade())
+            .any(|tracker| tracker.is_repositioned())
     }
 }
 
@@ -995,6 +1015,11 @@ async fn run_window(inner: Arc<PipelineInner>) {
             error = %err,
             "the publisher closed before the EOS window's commit finished",
         ),
+        Err(Abort::Stalled(stall)) => error!(
+            target: "ruststream_rdkafka",
+            pipeline = %inner.id,
+            "{stall}; the window is aborted and redelivers",
+        ),
         Err(Abort::Commit(err) | Abort::Failed(err)) => error!(
             target: "ruststream_rdkafka",
             pipeline = %inner.id,
@@ -1076,10 +1101,10 @@ async fn commit_window(inner: &PipelineInner) -> Result<(), Abort> {
     Ok(())
 }
 
-/// Waits until every enrolled (topic, partition) has settled up to its enrolled offset, with
-/// the publisher's transaction-timeout as the stall deadline. Returns the sources to commit.
+/// Waits until every enrolled (topic, partition) has settled up to its enrolled offset, for as
+/// long as the transaction's work may take. Returns the sources to commit.
 async fn wait_settled(inner: &PipelineInner) -> Result<Vec<LiveSource>, Abort> {
-    let deadline = Instant::now() + inner.publisher.deadline();
+    let deadline = inner.publisher.work_deadline();
     loop {
         // Read again on every turn: a window that opened again for a retried delivery admits
         // subscriptions that came up since.
@@ -1123,16 +1148,39 @@ async fn wait_settled(inner: &PipelineInner) -> Result<Vec<LiveSource>, Abort> {
         tokio::select! {
             () = any(wakes) => {}
             () = interrupted => {}
-            () = sleep_until(deadline) => return Err(Abort::Failed(KafkaError::Publish(
-                format!(
-                    "EOS window stalled: {topic}[{partition}] did not settle up to offset \
-                     {up_to} within the transaction deadline (a hung handler, or a delivery \
-                     retried until then)",
-                )
-                .into(),
-            ))),
+            () = sleep_until(deadline) => {
+                return Err(Abort::Stalled(stalled(&inner.publisher, &sources, &unsettled)));
+            }
         }
     }
+}
+
+/// Names the delivery a window gave up waiting for.
+fn stalled(
+    publisher: &KafkaTransactionalPublisher,
+    sources: &[LiveSource],
+    unsettled: &Unsettled,
+) -> String {
+    let Unsettled {
+        topic,
+        partition,
+        up_to,
+    } = unsettled;
+    let (origin, offset) = sources
+        .iter()
+        .find_map(|source| {
+            let offset = source.tracker.first_outstanding(topic, *partition)?;
+            Some((&*source.origin, offset))
+        })
+        // The partition left its source after the delivery came.
+        .unwrap_or(("an unknown subscription", *up_to));
+    format!(
+        "EOS window stalled: the handler of {origin}, has not settled {topic}[{partition}] \
+         offset {offset} after {:?} of the transaction's {:?} (it hangs, or keeps answering \
+         retry)",
+        publisher.work_time(),
+        publisher.transaction_time(),
+    )
 }
 
 /// One source's part of a window's commit.
@@ -1342,7 +1390,7 @@ async fn abort_window(inner: &PipelineInner) {
     abort_transaction(inner).await;
     // The abort refused or purged whatever was still being published. The next transaction
     // opens once those publishes returned, so none of them can reach it.
-    let deadline = Instant::now() + inner.publisher.deadline();
+    let deadline = Instant::now() + inner.publisher.transaction_time();
     loop {
         let interrupted = inner.interrupted.notified();
         let publishing = inner
@@ -1646,6 +1694,60 @@ mod tests {
             "{} outputs committed without their offsets",
             outputs.len()
         );
+    }
+
+    /// The log line of a window that waited for its handlers names the delivery still running.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_window_names_the_handler_it_waited_for() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new("stalled")
+            .commit_interval(Duration::from_secs(3600))
+            .transaction_timeout(Duration::from_secs(60))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut subscriber = KafkaTopic::new("in")
+            .group("stalled-group")
+            .start(StartOffset::Earliest)
+            .commit(Commit::Transactional("stalled".to_owned()))
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let delivery = pin!(subscriber.stream())
+            .next()
+            .await
+            .expect("a delivery")
+            .expect("readable");
+        let source = delivery
+            .headers()
+            .get_str(EOS_SOURCE_HEADER)
+            .and_then(decode_source)
+            .expect("the delivery names its source");
+        let options = EosOptions::default().source(source);
+        pipeline
+            .publish(OutgoingMessage::new("out", b"output"), Some(&options))
+            .await
+            .expect("publish into the window");
+
+        let Err(Abort::Stalled(stall)) = wait_settled(&pipeline.inner).await else {
+            panic!("the delivery is never settled");
+        };
+        assert_eq!(
+            stall,
+            "EOS window stalled: the handler of subscription \"in\", consumer group \
+             \"stalled-group\", has not settled in[0] offset 0 after 54s of the transaction's 60s \
+             (it hangs, or keeps answering retry)"
+        );
+        drop(delivery);
     }
 
     #[test]

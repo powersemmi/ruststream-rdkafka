@@ -12,7 +12,7 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
@@ -29,7 +29,7 @@ use ruststream::{
 };
 use tokio::sync::OnceCell;
 use tokio::task;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::{error, warn};
 
 #[cfg(feature = "testing")]
@@ -42,8 +42,6 @@ use crate::convert;
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, ProducerId, create_offline};
-
-const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The longest one commit or abort call blocks. One that is not answered by then is made again,
 /// which resumes it, until its time is over or the broker handle is closed.
@@ -364,7 +362,7 @@ impl KafkaPublish {
         KafkaTransactionalPublish {
             queue_timeout: self.queue_timeout,
             id: id.into(),
-            transaction_timeout: DEFAULT_TRANSACTION_TIMEOUT,
+            transaction_timeout: None,
         }
     }
 
@@ -649,7 +647,7 @@ fn produce_in_process(
 pub struct KafkaTransactionalPublish {
     queue_timeout: Option<Duration>,
     id: String,
-    transaction_timeout: Duration,
+    transaction_timeout: Option<Duration>,
 }
 
 impl KafkaTransactionalPublish {
@@ -659,14 +657,27 @@ impl KafkaTransactionalPublish {
         self
     }
 
-    /// How long transaction control calls may block: `init`, the flush before a commit, an
-    /// abort, and the settling of an earlier call that was not answered. Defaults to 30 seconds.
+    /// How long one transaction may take: the producer's `transaction.timeout.ms`, which the
+    /// cluster's coordinator enforces too, aborting a transaction open longer and fencing its
+    /// producer. It wins over the same property set through
+    /// [`KafkaBroker::producer_config`](crate::KafkaBroker::producer_config) or
+    /// [`config`](crate::KafkaBroker::config). Without it nothing is set, and librdkafka's
+    /// default of 60 seconds holds unless those set another.
     ///
-    /// A commit is waited for while the transaction's own time lasts: librdkafka's
-    /// `transaction.timeout.ms`, counted from `begin_transaction` and 60 seconds unless set
-    /// through [`KafkaBroker::producer_config`](crate::KafkaBroker::producer_config).
+    /// The value in force limits every call. The work of a transaction has to be over nine tenths
+    /// of that time after `begin_transaction` (54 seconds by default): the flush before a commit,
+    /// and in an exactly-once window the wait for its handlers and the offsets, end there, and
+    /// the transaction is aborted. The last tenth is kept for that abort, or for the commit, so
+    /// set the time no tighter than the network allows: with one second the abort has 100 ms,
+    /// less than a round trip to a distant cluster may take. A commit already sent is waited for
+    /// until the whole time has passed since `begin_transaction`, and an abort or the settling of
+    /// an earlier call may each block that long. Starting the publisher may wait twice as long
+    /// (120 seconds by default).
+    ///
+    /// The client refuses the start on a value below one second, and on a `message.timeout.ms`
+    /// or `socket.timeout.ms` set above it.
     pub const fn transaction_timeout(mut self, timeout: Duration) -> Self {
-        self.transaction_timeout = timeout;
+        self.transaction_timeout = Some(timeout);
         self
     }
 
@@ -772,7 +783,8 @@ impl ConnectedKafkaBroker {
     ///
     /// Returns [`KafkaError::Closed`] once the connection has been shut down and
     /// [`KafkaError::Publish`] when the producer cannot be created or the initialization fails
-    /// within the policy's [`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout).
+    /// within twice the transaction's time
+    /// ([`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout)).
     ///
     /// # Examples
     ///
@@ -824,16 +836,19 @@ pub(crate) async fn open_transactional(
     state.ensure_open(policy.id())?;
     let mut config = state.producer_config().clone();
     config.set("transactional.id", policy.id());
+    if let Some(timeout) = policy.transaction_timeout {
+        config.set("transaction.timeout.ms", timeout.as_millis().to_string());
+    }
     #[cfg(feature = "testing")]
     if let Some(cluster) = state.in_process() {
         // The configuration is validated as the live producer's creation would validate it, and
         // the pairing fences every earlier one with this id, as `init_transactions` does.
         create_offline(&config, RDKafkaType::RD_KAFKA_PRODUCER).map_err(KafkaError::publish)?;
+        let transaction_time = transaction_time(&config)?;
         let producer = TxProducer::InProcess {
             cluster: Arc::clone(cluster),
-            id: cluster.init_transactions(policy.id()),
+            id: cluster.init_transactions(policy.id(), transaction_time),
         };
-        let transaction_time = transaction_time(&config)?;
         return Ok(KafkaTransactionalPublisher::with(
             state,
             producer,
@@ -842,15 +857,14 @@ pub(crate) async fn open_transactional(
         ));
     }
     let producer: FutureProducer = config.create().map_err(KafkaError::publish)?;
+    let transaction_time = transaction_time(&config)?;
     // init_transactions blocks (it fences earlier producers with this id), so it runs on the
-    // blocking pool.
+    // blocking pool. librdkafka documents twice the transaction's time as its own limit for it.
     let init = producer.clone();
-    let timeout = policy.transaction_timeout;
-    task::spawn_blocking(move || init.init_transactions(timeout))
+    task::spawn_blocking(move || init.init_transactions(transaction_time.saturating_mul(2)))
         .await
         .map_err(|err| KafkaError::Publish(Box::new(err)))?
         .map_err(KafkaError::publish)?;
-    let transaction_time = transaction_time(&config)?;
     Ok(KafkaTransactionalPublisher::with(
         state,
         TxProducer::Kafka(producer),
@@ -891,8 +905,8 @@ struct TxInner {
     state: Arc<ConnState>,
     producer: TxProducer,
     queue_timeout: Option<Duration>,
-    timeout: Duration,
-    /// The cluster's limit on one transaction, counted from its begin.
+    /// `transaction.timeout.ms` in force: the cluster's limit on one transaction, and the limit
+    /// of every call about one.
     transaction_time: Duration,
     id: String,
     /// Where the transaction stands. Interleaving `publish` with
@@ -1128,10 +1142,23 @@ impl TxInner {
         }
     }
 
+    /// How long after its begin the work of a transaction has to be over. The coordinator counts
+    /// the whole time from that begin and fences the producer at its end, so the last tenth is
+    /// left for the abort, or for sending the commit.
+    fn work_time(&self) -> Duration {
+        self.transaction_time
+            .saturating_sub(self.transaction_time / 10)
+    }
+
+    /// The moment the work of the transaction begun at `since` has to be over.
+    fn work_by(&self, since: Instant) -> Instant {
+        since + self.work_time()
+    }
+
     /// Waits for the transaction's records to leave before its commit is sent, aborting one whose
-    /// records take longer than a call may block.
+    /// records are still there when its work has to be over.
     fn flush(&self, producer: &FutureProducer, since: Instant) -> Result<(), KafkaError> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self.work_by(since);
         loop {
             // Nothing was sent, so a closed handle has nothing to wait for.
             self.state.ensure_open(&self.id)?;
@@ -1152,7 +1179,7 @@ impl TxInner {
             sent: Sent::Abort,
             since,
         };
-        if let Err(err) = self.send_abort(producer, Instant::now() + self.timeout) {
+        if let Err(err) = self.send_abort(producer, Instant::now() + self.transaction_time) {
             warn!(
                 target: "ruststream_rdkafka",
                 transactional_id = %self.id,
@@ -1276,7 +1303,7 @@ impl fmt::Debug for KafkaTransactionalPublisher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KafkaTransactionalPublisher")
             .field("id", &self.inner.id)
-            .field("timeout", &self.inner.timeout)
+            .field("transaction_time", &self.inner.transaction_time)
             .finish_non_exhaustive()
     }
 }
@@ -1293,7 +1320,6 @@ impl KafkaTransactionalPublisher {
                 state: Arc::clone(state),
                 producer,
                 queue_timeout: policy.queue_timeout,
-                timeout: policy.transaction_timeout,
                 transaction_time,
                 id: policy.id.clone(),
                 transaction: Mutex::new(TxState::Idle),
@@ -1306,10 +1332,6 @@ impl KafkaTransactionalPublisher {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.inner.id
-    }
-
-    pub(crate) fn deadline(&self) -> Duration {
-        self.inner.timeout
     }
 
     /// The transaction's own time, the native `transaction.timeout.ms`.
@@ -1370,6 +1392,21 @@ impl KafkaTransactionalPublisher {
             .map_err(|err| KafkaError::Publish(Box::new(err)))?
     }
 
+    /// How long the work of one transaction may take, out of the transaction's time.
+    pub(crate) fn work_time(&self) -> Duration {
+        self.inner.work_time()
+    }
+
+    /// The moment the work of the transaction under way has to be over. Now, when none is.
+    pub(crate) fn work_deadline(&self) -> Instant {
+        match *self.inner.transaction() {
+            TxState::Open(since) | TxState::Flushing(since) | TxState::Unresolved { since, .. } => {
+                self.inner.work_by(since)
+            }
+            TxState::Idle | TxState::Refused | TxState::Dead { .. } => Instant::now(),
+        }
+    }
+
     /// Ends the transaction with `asked`, or settles the call an earlier end left unanswered.
     // Each guard spans its check and the state change that claims the transaction.
     #[allow(clippy::significant_drop_tightening)]
@@ -1417,7 +1454,7 @@ impl KafkaTransactionalPublisher {
         };
         let deadline = match asked {
             Sent::Commit => since + self.inner.transaction_time,
-            Sent::Abort => Instant::now() + self.inner.timeout,
+            Sent::Abort => Instant::now() + self.inner.transaction_time,
         };
         self.settle(producer, asked, since, deadline).await
     }
@@ -1435,7 +1472,7 @@ impl KafkaTransactionalPublisher {
             #[cfg(feature = "testing")]
             TxProducer::InProcess { .. } => return Err(self.inner.unknown()),
         };
-        let deadline = Instant::now() + self.inner.timeout;
+        let deadline = Instant::now() + self.inner.transaction_time;
         let settled = self.settle(producer, sent, since, deadline).await;
         if sent == Sent::Commit && settled.is_ok() {
             warn!(
@@ -1564,7 +1601,9 @@ impl KafkaTransactionalPublisher {
                 ));
             }
         };
-        let timeout = self.inner.timeout;
+        let timeout = self
+            .work_deadline()
+            .saturating_duration_since(Instant::now());
         task::spawn_blocking(move || {
             producer.send_offsets_to_transaction(&offsets, &metadata, timeout)
         })
@@ -1679,10 +1718,10 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
 
     /// Commits the open transaction, making its records visible atomically.
     ///
-    /// The call flushes the records first, within the policy's
-    /// [`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout); a flush that runs
-    /// out aborts the transaction. It then waits for the cluster's answer while the
-    /// transaction's own time (`transaction.timeout.ms`, counted from `begin_transaction`) lasts.
+    /// The call flushes the records first, for at most the transaction's time
+    /// ([`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout)); a flush that
+    /// runs out aborts the transaction. It then waits for the cluster's answer while that time,
+    /// counted from `begin_transaction`, lasts.
     ///
     /// After an error the transaction is closed, except for
     /// [`KafkaError::TransactionOutcomeUnknown`]: there the commit was sent and may still be
@@ -2023,7 +2062,66 @@ where
 
 #[cfg(test)]
 mod tests {
+    use rdkafka::Offset;
+    use rdkafka::consumer::{BaseConsumer, Consumer as _};
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+    use ruststream::{Broker as _, ConnectedBroker as _};
+
     use super::*;
+    use crate::KafkaBroker;
+
+    /// The offsets are asked for until the work of the transaction has to be over, not for the
+    /// whole time again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offsets_are_not_waited_for_past_the_work_time() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("offsets", 1, 1).expect("topic");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let publisher = broker
+            .transactional_publisher(
+                KafkaPublish::default()
+                    .transactional_id("offsets")
+                    .transaction_timeout(Duration::from_secs(10)),
+            )
+            .await
+            .expect("publisher");
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", "offsets")
+            .create()
+            .expect("consumer");
+        let metadata = consumer.group_metadata().expect("group metadata");
+        let mut offsets = TopicPartitionList::new();
+        offsets
+            .add_partition_offset("offsets", 0, Offset::Offset(1))
+            .expect("offset");
+
+        let began = Instant::now();
+        publisher.begin_transaction().await.expect("begin");
+        cluster.request_errors(
+            RDKafkaApiKey::AddOffsetsToTxn,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS; 100],
+        );
+        publisher
+            .send_offsets(offsets, metadata)
+            .await
+            .expect_err("refused until the time is up");
+        let took = began.elapsed();
+
+        assert!(
+            (Duration::from_secs(9)..Duration::from_millis(9800)).contains(&took),
+            "took {took:?}"
+        );
+        publisher
+            .abort()
+            .await
+            .expect("the transaction is still its own to abort");
+        broker.shutdown().await.expect("shutdown");
+    }
 
     #[test]
     fn transactional_id_is_a_type_transition() {
@@ -2031,10 +2129,31 @@ mod tests {
         let transactional = plain.transactional_id("svc-1");
         assert_eq!(transactional.id(), "svc-1");
         assert_eq!(transactional.queue_timeout, plain.queue_timeout_setting());
-        assert_eq!(
-            transactional.transaction_timeout,
-            DEFAULT_TRANSACTION_TIMEOUT
-        );
+        assert_eq!(transactional.transaction_timeout, None);
+    }
+
+    /// The value in force is the policy's, else the broker's property, else the client's own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_calls_are_limited_by_the_transaction_time_in_force() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let unset = KafkaPublish::default().transactional_id("unset");
+        let set = unset.clone().transaction_timeout(Duration::from_secs(10));
+        for (property, policy, expected) in [
+            (None, unset.clone(), 60),
+            (Some("45000"), unset, 45),
+            (Some("45000"), set, 10),
+        ] {
+            let mut broker = KafkaBroker::new([cluster.bootstrap_servers()]);
+            if let Some(millis) = property {
+                broker = broker.producer_config("transaction.timeout.ms", millis);
+            }
+            let broker = broker.connect().await.expect("connect");
+            let publisher = broker
+                .transactional_publisher(policy)
+                .await
+                .expect("publisher");
+            assert_eq!(publisher.transaction_time(), Duration::from_secs(expected));
+        }
     }
 
     #[test]
@@ -2044,6 +2163,6 @@ mod tests {
             .transaction_timeout(Duration::from_secs(5));
         let derived = policy.with_id(format!("{}-p3", policy.id()));
         assert_eq!(derived.id(), "svc-1-p3");
-        assert_eq!(derived.transaction_timeout, Duration::from_secs(5));
+        assert_eq!(derived.transaction_timeout, Some(Duration::from_secs(5)));
     }
 }

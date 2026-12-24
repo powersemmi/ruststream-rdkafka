@@ -560,19 +560,25 @@ async fn a_run_the_abort_left_behind_publishes_nothing() {
     assert!(run.took < PROMPT, "took {:?}", run.took);
 }
 
-/// A window whose participant hangs waits out the deadline and is read again; the hung run
-/// publishes nothing when it wakes.
+/// A window whose participant hangs is aborted a tenth of the transaction's time before it ends:
+/// the publisher lives, the window is read again and commits, and the hung run publishes nothing
+/// when it wakes.
 #[tokio::test(start_paused = true)]
 async fn a_hung_delivery_holds_its_window_until_the_deadline() {
     let hung = Chunk {
-        hangs_ms: 55_000,
+        hangs_ms: 47_000,
         ..Chunk::new(0)
     };
     let chunks = vec![("chunks", hung), ("chunks", Chunk::new(1))];
     let run = convert_all(FOUR_WORKERS, chunks).await;
     assert_eq!(run.converted, [0, 1]);
     assert_eq!(run.calls, 4, "both chunks run again after the abort");
-    assert!(run.took > DEADLINE, "took {:?}", run.took);
+    let aborts_after = DEADLINE.saturating_sub(DEADLINE / 10);
+    assert!(
+        (aborts_after..DEADLINE).contains(&run.took),
+        "took {:?}",
+        run.took
+    );
 }
 
 /// A publish that fails poisons the window whatever the handler answers: the window aborts at

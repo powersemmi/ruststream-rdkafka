@@ -1115,6 +1115,27 @@ async fn a_transaction_past_its_timeout_leaves_a_dead_publisher() {
     is_dead(&publisher).await;
 }
 
+/// `transaction_timeout` is the cluster's own limit on the transaction: past it the producer is
+/// fenced, and within it a commit goes through.
+#[tokio::test(start_paused = true)]
+async fn the_policys_transaction_timeout_is_the_clusters_limit() {
+    let broker = connected().await;
+    let publisher = KafkaPublish::default()
+        .transactional_id("short")
+        .transaction_timeout(Duration::from_secs(5))
+        .pair(&broker)
+        .await
+        .expect("pair");
+    publisher.begin_transaction().await.expect("begin");
+    sleep(Duration::from_secs(4)).await;
+    publisher.commit().await.expect("within the limit");
+
+    publisher.begin_transaction().await.expect("begin");
+    sleep(Duration::from_secs(6)).await;
+
+    is_dead(&publisher).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_abort_of_a_transaction_past_its_timeout_is_refused() {
     let broker = connected().await;

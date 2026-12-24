@@ -185,7 +185,7 @@ fn an_eager_and_a_cooperative_member_cannot_share_a_group() {
 async fn a_committed_reader_waits_for_a_transaction_and_never_sees_an_aborted_one() {
     let cluster = cluster();
     let reader = member(&cluster, "g", &["out"], &[]);
-    let producer = cluster.init_transactions("tx-1");
+    let producer = cluster.init_transactions("tx-1", Duration::from_secs(60));
 
     cluster.begin(&producer, &Handle::current()).expect("begin");
     cluster
@@ -229,9 +229,9 @@ async fn a_committed_reader_waits_for_a_transaction_and_never_sees_an_aborted_on
 #[tokio::test]
 async fn a_second_pairing_fences_the_first() {
     let cluster = cluster();
-    let older = cluster.init_transactions("tx-1");
+    let older = cluster.init_transactions("tx-1", Duration::from_secs(60));
     cluster.begin(&older, &Handle::current()).expect("begin");
-    let newer = cluster.init_transactions("tx-1");
+    let newer = cluster.init_transactions("tx-1", Duration::from_secs(60));
     let fenced = cluster
         .commit(&older)
         .expect_err("the older producer is fenced");
@@ -245,14 +245,13 @@ async fn a_second_pairing_fences_the_first() {
 async fn a_transaction_open_past_its_timeout_is_aborted() {
     let cluster = cluster();
     let reader = member(&cluster, "g", &["out"], &[]);
-    let producer = cluster.init_transactions("tx-1");
+    let producer = cluster.init_transactions("tx-1", Duration::from_secs(60));
     cluster.begin(&producer, &Handle::current()).expect("begin");
     cluster
         .produce("out", None, b"late", &HeaderMap::new(), Some(&producer))
         .expect("produce");
     produce(&cluster, "out", "behind", None);
 
-    // librdkafka's default `transaction.timeout.ms` is a minute.
     tokio::time::sleep(Duration::from_secs(61)).await;
     assert_eq!(
         drain(&reader),

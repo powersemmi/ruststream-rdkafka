@@ -19,8 +19,10 @@ Outside an open transaction the publisher sends like a plain one.
 
 The transactional id is the fencing unit: initializing a producer with an id fences the previous producer that held it.
 So the id is stable and unique per running instance, for example one per replica.
-[`transaction_timeout`](api:ruststream_rdkafka::KafkaTransactionalPublish::transaction_timeout) bounds how long `begin`, `commit` and `abort` may block (30 seconds by default).
-It is the call deadline; Kafka's own `transaction.timeout.ms` is a producer property, set through [`producer_config`](../broker/config.md).
+A transaction may take as long as the producer's `transaction.timeout.ms`, 60 seconds by default, and each call about it may wait that long.
+The work of a transaction has to be over after nine tenths of that time, or it is aborted while the coordinator still holds it.
+[`transaction_timeout`](api:ruststream_rdkafka::KafkaTransactionalPublish::transaction_timeout) sets that property: with `transaction_timeout(Duration::from_secs(10))` the calls wait 10 seconds, and the coordinator aborts a transaction open longer than that.
+The client refuses the start when a `message.timeout.ms` or `socket.timeout.ms` you set is above it.
 [`queue_timeout`](api:ruststream_rdkafka::KafkaTransactionalPublish::queue_timeout) bounds the wait for space in librdkafka's local queue.
 
 One producer runs one transaction at a time.
