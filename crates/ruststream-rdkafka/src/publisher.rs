@@ -905,8 +905,10 @@ struct TxInner {
 /// Where a publisher's transaction stands.
 #[derive(Debug)]
 enum TxState {
-    /// No transaction.
+    /// No transaction: never begun, or the last one settled.
     Idle,
+    /// The last begin failed, so what the caller publishes next was meant for a transaction.
+    Refused,
     /// Open since its begin.
     Open(Instant),
     /// A commit was asked of the transaction begun at this instant, and its records have not all
@@ -923,6 +925,14 @@ enum TxState {
 enum Sent {
     Commit,
     Abort,
+}
+
+/// The producer a publish goes through.
+enum Route {
+    /// The broker's shared plain producer.
+    Plain,
+    /// The transactional producer, into its open transaction.
+    Transaction,
 }
 
 /// What the client says a failed commit or abort leaves to do.
@@ -1141,7 +1151,8 @@ impl TxInner {
 /// [`KafkaTransactionalPublish`] policy pairs, so nothing is lazy here: the handle is fenced
 /// from the moment it exists. Clones share one producer and one transaction state.
 ///
-/// Outside an open transaction the handle publishes like a plain one. A second
+/// Outside an open transaction the handle publishes like a plain one, unless the last
+/// `begin_transaction` failed, a commit is unanswered or the publisher is dead. A second
 /// `begin_transaction` reports [`KafkaError::TransactionBusy`], and a `commit` or `abort` with
 /// nothing open reports [`KafkaError::NoTransaction`].
 ///
@@ -1265,6 +1276,22 @@ impl KafkaTransactionalPublisher {
         &self.inner.state
     }
 
+    /// Where a publish goes. A record that may have been meant for a transaction never leaves
+    /// outside one.
+    fn route(&self) -> Result<Route, KafkaError> {
+        match &*self.inner.transaction() {
+            TxState::Idle => Ok(Route::Plain),
+            TxState::Open(_) => Ok(Route::Transaction),
+            TxState::Unresolved {
+                sent: Sent::Commit, ..
+            } => Err(self.inner.unknown()),
+            TxState::Refused
+            | TxState::Flushing(_)
+            | TxState::Unresolved { .. }
+            | TxState::Dead(_) => Err(self.no_transaction()),
+        }
+    }
+
     fn is_open(&self) -> bool {
         matches!(*self.inner.transaction(), TxState::Open(_))
     }
@@ -1284,6 +1311,8 @@ impl KafkaTransactionalPublisher {
     }
 
     /// Ends the transaction with `asked`, or settles the call an earlier end left unanswered.
+    // Each guard spans its check and the state change that claims the transaction.
+    #[allow(clippy::significant_drop_tightening)]
     async fn end(&self, asked: Sent) -> Result<(), KafkaError> {
         self.inner.state.ensure_open(&self.inner.id)?;
         let producer = match &self.inner.producer {
@@ -1315,7 +1344,9 @@ impl KafkaTransactionalPublisher {
                     since
                 }
                 TxState::Flushing(since) | TxState::Unresolved { since, .. } => since,
-                TxState::Idle | TxState::Dead(_) => return Err(self.inner.no_transaction()),
+                TxState::Idle | TxState::Refused | TxState::Dead(_) => {
+                    return Err(self.inner.no_transaction());
+                }
             }
         };
         let deadline = match asked {
@@ -1333,7 +1364,7 @@ impl KafkaTransactionalPublisher {
         // begins cannot both pass the check.
         let mut transaction = self.inner.transaction();
         match &*transaction {
-            TxState::Idle => {}
+            TxState::Idle | TxState::Refused => {}
             TxState::Open(_) => {
                 return Err(KafkaError::TransactionBusy {
                     id: self.inner.id.clone(),
@@ -1343,14 +1374,16 @@ impl KafkaTransactionalPublisher {
             TxState::Unresolved { sent, since } => return Ok(Some((*sent, *since))),
             TxState::Dead(err) => return Err(KafkaError::publish(err.clone())),
         }
-        match &self.inner.producer {
+        let begun = match &self.inner.producer {
             TxProducer::Kafka(producer) => {
-                producer.begin_transaction().map_err(KafkaError::publish)?;
+                producer.begin_transaction().map_err(KafkaError::publish)
             }
             #[cfg(feature = "testing")]
-            TxProducer::InProcess { cluster, id } => {
-                cluster.begin(id, self.inner.state.runtime())?;
-            }
+            TxProducer::InProcess { cluster, id } => cluster.begin(id, self.inner.state.runtime()),
+        };
+        if let Err(err) = begun {
+            *transaction = TxState::Refused;
+            return Err(err);
         }
         *transaction = TxState::Open(Instant::now());
         Ok(None)
@@ -1456,14 +1489,16 @@ impl Publisher for KafkaTransactionalPublisher {
     type Options = KafkaOptions;
 
     /// Publishes `msg` to the topic named by [`OutgoingMessage::name`]. Inside an open
-    /// transaction the record joins it; otherwise it goes out through the broker's shared plain
-    /// producer.
+    /// transaction the record joins it; on a publisher that never began one, or settled the last
+    /// one, it goes out through the broker's shared plain producer.
     ///
     /// # Errors
     ///
     /// Returns [`KafkaError::Closed`] once the connection this handle aliases has been shut
-    /// down and [`KafkaError::Publish`] when the cluster rejects the record or the delivery
-    /// times out.
+    /// down, [`KafkaError::NoTransaction`] after a failed `begin_transaction` and on a publisher a
+    /// failed commit or abort left dead, [`KafkaError::TransactionOutcomeUnknown`] while a
+    /// commit is unanswered, and [`KafkaError::Publish`] when the cluster rejects the record or
+    /// the delivery times out. The record comes back with the error.
     ///
     /// # Cancel safety
     ///
@@ -1476,11 +1511,10 @@ impl Publisher for KafkaTransactionalPublisher {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        // With anything but no transaction the record is the transactional producer's, which
-        // takes it into an open one and refuses it otherwise.
-        let idle = matches!(*self.inner.transaction(), TxState::Idle);
-        if !idle {
-            return self.send_transactional(msg, options).await;
+        match self.route() {
+            Ok(Route::Plain) => {}
+            Ok(Route::Transaction) => return self.send_transactional(msg, options).await,
+            Err(error) => return refused(error, msg),
         }
         #[cfg(feature = "testing")]
         if let TxProducer::InProcess { cluster, .. } = &self.inner.producer {

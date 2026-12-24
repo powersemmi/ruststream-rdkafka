@@ -109,6 +109,11 @@ async fn a_commit_outlasting_the_transaction_is_unknown_until_the_next_begin() {
         matches!(outcome, Err(KafkaError::TransactionOutcomeUnknown { .. })),
         "{outcome:?}"
     );
+    let refused = publish(&publisher).await;
+    assert!(
+        matches!(refused, Err(KafkaError::TransactionOutcomeUnknown { .. })),
+        "{refused:?}"
+    );
     recover(&cluster);
 
     runs_another_transaction(&publisher).await;
@@ -213,6 +218,11 @@ async fn a_fatal_commit_leaves_a_dead_publisher() {
         let begun = publisher.begin_transaction().await.expect_err("dead");
         assert!(begun.to_string().contains("authorization"), "{begun}");
     }
+    let refused = publish(&publisher).await;
+    assert!(
+        matches!(refused, Err(KafkaError::NoTransaction { .. })),
+        "{refused:?}"
+    );
 }
 
 /// Shutdown ends a commit that is still waiting for its records to leave: nothing was sent, so

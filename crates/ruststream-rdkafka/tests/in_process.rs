@@ -940,6 +940,31 @@ async fn a_second_pairing_of_one_transactional_id_fences_the_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_after_a_failed_begin_is_refused() {
+    let broker = connected().await;
+    let older = broker
+        .transactional_publisher(KafkaPublish::default().transactional_id("txn-failed-begin"))
+        .await
+        .expect("transactional publisher");
+    let _newer = broker
+        .transactional_publisher(KafkaPublish::default().transactional_id("txn-failed-begin"))
+        .await
+        .expect("transactional publisher");
+    older.begin_transaction().await.expect_err("fenced");
+
+    let refused = older
+        .publish(OutgoingMessage::new("failed-begin-out", b"stray"), None)
+        .await
+        .expect_err("a record the caller meant for a transaction")
+        .into_error();
+    assert!(
+        matches!(&refused, KafkaError::NoTransaction { id } if id == "txn-failed-begin"),
+        "{refused}"
+    );
+    assert_eq!(broker.published("failed-begin-out").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transaction_misuse_errors_instead_of_silently_succeeding() {
     let broker = connected().await;
     let publisher = broker
