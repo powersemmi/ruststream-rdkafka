@@ -143,6 +143,6 @@ A record that has already published into the window takes the whole window with 
 
 The pipeline limits what its handlers can return and how they read:
 
-- The position never passes a record that is still being retried, so a window that holds later records of its partition waits for it. The wait ends at the transaction timeout, 30 seconds unless [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) sets another, and then the window replays.
+- The position never passes a record that is still being retried, so a window that holds later records of its partition waits for it. The wait ends shortly before the transaction's time is over, after 54 seconds by default, and then the window replays. [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) sets the time.
 - [`retry_after`](../components/settlement/retries.md) does not belong in a pipeline handler: its delayed copy is published outside the window and breaks the pairing of records and offsets.
 - [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) does not combine with `Commit::Transactional`, and such a subscription fails to start: the pipeline commits through the consumer group, and a reader of fixed partitions takes no part in one.

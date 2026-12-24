@@ -996,8 +996,11 @@ impl ConnectedKafkaBroker {
             }
         };
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
-            self.state
-                .register_eos(pipeline, &tracker, EosSource::new(&tracker, &consumer));
+            self.state.register_eos(
+                pipeline,
+                &tracker,
+                EosSource::new(&tracker, &consumer, origin(&plan.name, group.as_deref())),
+            );
         }
         let settings = plan.settings;
         let subscriber = KafkaSubscriber::new(
@@ -1136,6 +1139,7 @@ impl ConnectedKafkaBroker {
                 (None, Some((topic.clone(), partitions.clone())))
             }
         };
+        let origin = origin(&plan.name, group.as_deref());
         let spec = MemberSpec::read(
             plan.name.clone(),
             group,
@@ -1147,8 +1151,11 @@ impl ConnectedKafkaBroker {
         )?;
         let member = cluster.join(spec);
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
-            self.state
-                .register_eos(pipeline, &tracker, EosSource::in_process(&tracker, &member));
+            self.state.register_eos(
+                pipeline,
+                &tracker,
+                EosSource::in_process(&tracker, &member, origin),
+            );
         }
         let settings = plan.settings;
         let subscriber = KafkaSubscriber::in_process(
@@ -1307,6 +1314,15 @@ fn assign_partitions(
     )
     .map_err(KafkaError::subscribe)?;
     consumer.assign(&assignment).map_err(KafkaError::subscribe)
+}
+
+/// How the logs name an exactly-once subscription.
+fn origin(name: &str, group: Option<&str>) -> Arc<str> {
+    format!(
+        "subscription {name:?}, consumer group {:?}",
+        group.unwrap_or_default()
+    )
+    .into()
 }
 
 #[cfg(test)]

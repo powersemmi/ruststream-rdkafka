@@ -17,6 +17,8 @@ use crate::error::KafkaError;
 #[derive(Default)]
 pub(super) struct Transactional {
     pub(super) epoch: u64,
+    /// The latest pairing's `transaction.timeout.ms`.
+    pub(super) timeout: Duration,
     pub(super) open: Option<OpenTransaction>,
 }
 
@@ -40,13 +42,18 @@ pub(super) enum Outcome {
 impl Cluster {
     /// Pairs a transactional producer: the id's epoch moves on, which fences every earlier
     /// pairing, and a transaction an earlier one left open is aborted.
-    pub(crate) fn init_transactions(&self, transactional_id: &str) -> ProducerId {
+    pub(crate) fn init_transactions(
+        &self,
+        transactional_id: &str,
+        timeout: Duration,
+    ) -> ProducerId {
         let mut state = self.lock();
         let entry = state
             .transactions
             .entry(transactional_id.to_owned())
             .or_default();
         entry.epoch += 1;
+        entry.timeout = timeout;
         let epoch = entry.epoch;
         let left_open = entry.open.take();
         if let Some(open) = left_open {
@@ -70,12 +77,13 @@ impl Cluster {
     /// The transaction's timeout timer runs on `runtime`, the one the broker connected on.
     pub(crate) fn begin(&self, producer: &ProducerId, runtime: &Handle) -> Result<(), KafkaError> {
         let mut state = self.lock();
-        state.expire(self.settings.transaction_timeout);
+        state.expire();
         state.check_epoch(producer)?;
         let entry = state
             .transactions
             .get_mut(&producer.transactional_id)
             .expect("a paired producer has an entry");
+        let timeout = entry.timeout;
         entry.open = Some(OpenTransaction {
             producer: producer.clone(),
             started: Instant::now(),
@@ -86,12 +94,11 @@ impl Cluster {
         // The broker aborts a transaction that outlives its timeout on its own clock; a timer is
         // what reaches a reader waiting in front of it.
         let cluster = self.this.clone();
-        let timeout = self.settings.transaction_timeout;
         runtime.spawn(async move {
             tokio::time::sleep(timeout).await;
             if let Some(cluster) = cluster.upgrade() {
                 let mut state = cluster.lock();
-                state.expire(timeout);
+                state.expire();
                 let changes = state.reconcile();
                 drop(state);
                 cluster.apply(changes);
@@ -112,7 +119,7 @@ impl Cluster {
         positions: &[((Str, i32), i64)],
     ) -> Result<(), KafkaError> {
         let mut state = self.lock();
-        state.expire(self.settings.transaction_timeout);
+        state.expire();
         state.check_epoch(producer)?;
         let Some(open) = state.open_transaction(producer) else {
             return Err(no_open_transaction(producer));
@@ -133,7 +140,7 @@ impl Cluster {
     /// would commit is no longer open (the cluster aborted it on its timeout).
     fn end(&self, producer: &ProducerId, outcome: Outcome) -> Result<(), KafkaError> {
         let mut state = self.lock();
-        state.expire(self.settings.transaction_timeout);
+        state.expire();
         let result = state.check_epoch(producer).and_then(|()| {
             let open = state
                 .transactions
@@ -206,7 +213,7 @@ impl State {
 
     /// Aborts every transaction open longer than `timeout` and fences its producer, as the
     /// broker does.
-    pub(super) fn expire(&mut self, timeout: Duration) {
+    pub(super) fn expire(&mut self) {
         let now = Instant::now();
         let expired: Vec<OpenTransaction> = self
             .transactions
@@ -215,7 +222,7 @@ impl State {
                 entry
                     .open
                     .as_ref()
-                    .is_some_and(|open| now.duration_since(open.started) >= timeout)
+                    .is_some_and(|open| now.duration_since(open.started) >= entry.timeout)
             })
             .filter_map(|entry| {
                 entry.epoch += 1;

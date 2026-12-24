@@ -601,6 +601,18 @@ impl CommitTracker {
             })
     }
 
+    /// The lowest delivered offset of a partition that has not settled.
+    pub(crate) fn first_outstanding(&self, topic: &Str, partition: i32) -> Option<i64> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .slots
+            .get(&(topic.clone(), partition))
+            .and_then(|index| partitions.states[*index].outstanding.lowest())
+    }
+
     /// Records that a pipeline committed `settled`: an abort from here on resumes after it.
     pub(crate) fn committed(&self, settled: &Settled) {
         let mut partitions = self

@@ -144,6 +144,6 @@ Kafka 事务让一组记录同时变得可见。
 
 流水线限制了它的处理器能返回什么、以及如何读取：
 
-- 位置绝不会越过一条仍在重试的记录，所以包含同一分区后续记录的窗口会等待它。等待到事务超时为止（未用 [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) 另行设置时为 30 秒），然后窗口重放。
+- 位置绝不会越过一条仍在重试的记录，所以包含同一分区后续记录的窗口会等待它。等待在事务时限即将用完前结束（默认为 54 秒），然后窗口重放。时限由 [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) 设置。
 - [`retry_after`](../components/settlement/retries.md) 不适用于流水线中的处理器：它延迟的副本在窗口之外发布，破坏了记录与偏移量的配对。
 - [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) 不能与 `Commit::Transactional` 组合，这样的订阅无法启动：流水线通过消费者组提交，而读取固定分区的读者不参与任何组。
