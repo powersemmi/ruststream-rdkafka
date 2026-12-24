@@ -46,7 +46,7 @@ const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The longest one commit or abort call blocks. One that is not answered by then is made again,
 /// which resumes it, until its time is over or the broker handle is closed.
-const CALL_SLICE: Duration = Duration::from_secs(1);
+pub(crate) const CALL_SLICE: Duration = Duration::from_secs(1);
 
 /// The least a turn of a retried call takes: the client can answer long before the call's time
 /// is up, and asking again at once would spin the thread.
@@ -916,8 +916,12 @@ enum TxState {
     Flushing(Instant),
     /// `sent` was asked of the client for the transaction begun at `since`, and is not answered.
     Unresolved { sent: Sent, since: Instant },
-    /// A call failed for good, so the producer runs no further transaction.
-    Dead(ClientError),
+    /// A call failed for good, so the producer runs no further transaction. `commit_in_doubt`
+    /// says it was a commit, which the cluster may have applied all the same.
+    Dead {
+        err: ClientError,
+        commit_in_doubt: bool,
+    },
 }
 
 /// The call that ends a transaction.
@@ -1075,13 +1079,18 @@ impl TxInner {
                     return Err(KafkaError::publish(err));
                 }
                 Failure::Unanswered => {
+                    // Before the checks: a caller that resumes past the transaction's time
+                    // must not spin either.
+                    pace(turn);
                     if Instant::now() >= deadline || self.state.ensure_open(&self.id).is_err() {
                         return Err(self.unknown());
                     }
-                    pace(turn);
                 }
                 Failure::Final => {
-                    *self.transaction() = TxState::Dead(err.clone());
+                    *self.transaction() = TxState::Dead {
+                        err: err.clone(),
+                        commit_in_doubt: true,
+                    };
                     return Err(KafkaError::publish(err));
                 }
             }
@@ -1130,7 +1139,10 @@ impl TxInner {
                 return Ok(());
             };
             if matches!(Failure::of(&err), Failure::Final) {
-                *self.transaction() = TxState::Dead(err.clone());
+                *self.transaction() = TxState::Dead {
+                    err: err.clone(),
+                    commit_in_doubt: false,
+                };
                 return Err(KafkaError::publish(err));
             }
             if Instant::now() >= deadline || self.state.ensure_open(&self.id).is_err() {
@@ -1272,6 +1284,15 @@ impl KafkaTransactionalPublisher {
         self.inner.timeout
     }
 
+    /// The transaction's own time, the native `transaction.timeout.ms`.
+    pub(crate) fn transaction_time(&self) -> Duration {
+        self.inner.transaction_time
+    }
+
+    pub(crate) fn outcome_unknown(&self) -> KafkaError {
+        self.inner.unknown()
+    }
+
     pub(crate) fn state(&self) -> &Arc<ConnState> {
         &self.inner.state
     }
@@ -1288,8 +1309,19 @@ impl KafkaTransactionalPublisher {
             TxState::Refused
             | TxState::Flushing(_)
             | TxState::Unresolved { .. }
-            | TxState::Dead(_) => Err(self.no_transaction()),
+            | TxState::Dead { .. } => Err(self.no_transaction()),
         }
+    }
+
+    /// Whether the publisher died on a commit it cannot tell the outcome of.
+    pub(crate) fn commit_in_doubt(&self) -> bool {
+        matches!(
+            *self.inner.transaction(),
+            TxState::Dead {
+                commit_in_doubt: true,
+                ..
+            }
+        )
     }
 
     fn is_open(&self) -> bool {
@@ -1344,7 +1376,7 @@ impl KafkaTransactionalPublisher {
                     since
                 }
                 TxState::Flushing(since) | TxState::Unresolved { since, .. } => since,
-                TxState::Idle | TxState::Refused | TxState::Dead(_) => {
+                TxState::Idle | TxState::Refused | TxState::Dead { .. } => {
                     return Err(self.inner.no_transaction());
                 }
             }
@@ -1372,7 +1404,7 @@ impl KafkaTransactionalPublisher {
             }
             TxState::Flushing(since) => return Ok(Some((Sent::Commit, *since))),
             TxState::Unresolved { sent, since } => return Ok(Some((*sent, *since))),
-            TxState::Dead(err) => return Err(KafkaError::publish(err.clone())),
+            TxState::Dead { err, .. } => return Err(KafkaError::publish(err.clone())),
         }
         let begun = match &self.inner.producer {
             TxProducer::Kafka(producer) => {

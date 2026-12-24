@@ -474,6 +474,22 @@ impl CommitTracker {
             .collect()
     }
 
+    /// Whether the partition still reads where this subscription left it: no seek and no revoke
+    /// has moved it since it last delivered.
+    pub(crate) fn holds(&self, topic: &Str, partition: i32) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .slots
+            .get(&(topic.clone(), partition))
+            .is_some_and(|index| {
+                let state = &partitions.states[*index];
+                !state.moved && state.resume.is_some()
+            })
+    }
+
     /// Takes a partition back to where an aborted window has to read it again from, returning
     /// the read position its replay is delivered under.
     ///

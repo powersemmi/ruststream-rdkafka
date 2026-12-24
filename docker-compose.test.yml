@@ -31,6 +31,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The coordinator leaves a timed out transaction for a minute, so the test that holds a
+      # commit past the transaction's time meets it unaborted.
+      KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS: 60000
     healthcheck:
       test:
         [
