@@ -130,38 +130,15 @@ struct LiveSource {
 }
 
 impl LiveSource {
-    /// Adds this source's settled positions to the pipeline's open transaction, fenced by the
-    /// source's group.
-    async fn send_offsets(
-        &self,
-        publisher: &KafkaTransactionalPublisher,
-        positions: &[Settled],
-        token: &str,
-    ) -> Result<(), KafkaError> {
+    /// The group this source's offsets are committed under, as it is now.
+    fn group(&self) -> Result<Group, KafkaError> {
         match &self.consumer {
-            LiveConsumer::Kafka(consumer) => {
-                let mut offsets = TopicPartitionList::new();
-                for settled in positions {
-                    let (topic, partition) = &settled.partition;
-                    let mut element = offsets.add_partition(topic, *partition);
-                    element
-                        .set_offset(Offset::Offset(settled.next))
-                        .map_err(KafkaError::publish)?;
-                    element.set_metadata(token);
-                }
-                publisher
-                    .send_offsets(offsets, group_metadata(consumer)?)
-                    .await
-            }
+            LiveConsumer::Kafka(consumer) => group_metadata(consumer).map(Group::Kafka),
             #[cfg(feature = "testing")]
-            LiveConsumer::InProcess(member) => {
-                let group = member.group().ok_or_else(no_group_metadata)?;
-                let positions: Vec<_> = positions
-                    .iter()
-                    .map(|settled| (settled.partition.clone(), settled.next))
-                    .collect();
-                publisher.send_offsets_in_process(&group, &positions)
-            }
+            LiveConsumer::InProcess(member) => member
+                .group()
+                .map(Group::InProcess)
+                .ok_or_else(no_group_metadata),
         }
     }
 
@@ -215,6 +192,46 @@ impl LiveSource {
             return rewound;
         }
         self.tracker.rewind(topic, partition)
+    }
+}
+
+/// The consumer group one source's offsets are committed under.
+enum Group {
+    Kafka(ConsumerGroupMetadata),
+    #[cfg(feature = "testing")]
+    InProcess(String),
+}
+
+impl Group {
+    /// Adds `positions` to the pipeline's open transaction, fenced by this group.
+    async fn send_offsets(
+        self,
+        publisher: &KafkaTransactionalPublisher,
+        positions: &[Settled],
+        token: &str,
+    ) -> Result<(), KafkaError> {
+        match self {
+            Self::Kafka(metadata) => {
+                let mut offsets = TopicPartitionList::new();
+                for settled in positions {
+                    let (topic, partition) = &settled.partition;
+                    let mut element = offsets.add_partition(topic, *partition);
+                    element
+                        .set_offset(Offset::Offset(settled.next))
+                        .map_err(KafkaError::publish)?;
+                    element.set_metadata(token);
+                }
+                publisher.send_offsets(offsets, metadata).await
+            }
+            #[cfg(feature = "testing")]
+            Self::InProcess(group) => {
+                let positions: Vec<_> = positions
+                    .iter()
+                    .map(|settled| (settled.partition.clone(), settled.next))
+                    .collect();
+                publisher.send_offsets_in_process(&group, &positions)
+            }
+        }
     }
 }
 
@@ -1115,19 +1132,77 @@ async fn wait_settled(inner: &PipelineInner) -> Result<Vec<LiveSource>, Abort> {
     }
 }
 
+/// One source's part of a window's commit.
+struct Taken<'a> {
+    source: &'a LiveSource,
+    group: Group,
+    settled: Vec<Settled>,
+}
+
+/// Takes what each source commits and checks that it is still the whole window: a rebalance or a
+/// seek empties positions after [`wait_settled`] saw them, and output committed without them would
+/// be produced again.
+fn take_positions<'a>(
+    inner: &PipelineInner,
+    sources: &'a [LiveSource],
+) -> Result<Vec<Taken<'a>>, KafkaError> {
+    let mut taken = Vec::with_capacity(sources.len());
+    for source in sources {
+        // The group first, so a position never goes out under a later generation than its own: a
+        // rebalance from here on is seen by the check below, or by the cluster, which knows the
+        // generation this group names.
+        let group = source.group();
+        let settled = source.tracker.settled();
+        if !settled.is_empty() {
+            taken.push(Taken {
+                source,
+                group: group?,
+                settled,
+            });
+        }
+    }
+    let window = inner.window.lock().expect("window mutex poisoned");
+    let covered = window
+        .enrolled
+        .iter()
+        .all(|((topic, partition), enrolled)| {
+            let up_to = enrolled.highest;
+            taken.iter().flat_map(|part| &part.settled).any(|settled| {
+                let (name, number) = &settled.partition;
+                name == topic && number == partition && up_to < settled.next
+            })
+        });
+    let moved = sources
+        .iter()
+        .any(|source| source.tracker.is_repositioned());
+    drop(window);
+    if !covered || moved {
+        return Err(KafkaError::InvalidOptions(
+            "a partition of this window was revoked or repositioned before its offsets were \
+             taken; the window is delivered again"
+                .to_owned(),
+        ));
+    }
+    Ok(taken)
+}
+
 /// Adds every source's settled positions (with its group metadata) to the transaction and
 /// commits it.
 async fn try_commit(inner: &PipelineInner, sources: &[LiveSource]) -> Result<(), Abort> {
     let token = inner
         .tokens
         .of(inner.window.lock().expect("window mutex poisoned").epoch);
-    let mut sent = Vec::with_capacity(sources.len());
-    for source in sources {
-        let settled = source.tracker.settled();
-        if settled.is_empty() {
-            continue;
-        }
-        source
+    let parts = take_positions(inner, sources)?;
+    let mut sent = Vec::with_capacity(parts.len());
+    for Taken {
+        source,
+        group,
+        settled,
+    } in parts
+    {
+        // From here a rebalance is the cluster's to catch: it takes the offsets only from the
+        // group's current generation, and the window aborts when it refuses them.
+        group
             .send_offsets(&inner.publisher, &settled, &token)
             .await?;
         sent.push((source, settled));
@@ -1438,11 +1513,22 @@ impl Publisher for EosPipeline {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "testing")]
+    use std::pin::pin;
+
+    #[cfg(feature = "testing")]
+    use futures::StreamExt as _;
     use rdkafka::mocking::MockCluster;
+    #[cfg(feature = "testing")]
+    use ruststream::testing::InProcess as _;
     use ruststream::{Broker as _, ConnectedBroker as _, OutgoingMessage};
+    #[cfg(feature = "testing")]
+    use ruststream::{IncomingMessage as _, Settle as _, Subscriber as _, SubscriptionSource as _};
     use tokio::time::timeout;
 
     use super::*;
+    #[cfg(feature = "testing")]
+    use crate::{Commit, KafkaTopic, StartOffset};
     use crate::{KafkaBroker, KafkaPublish};
 
     /// A publish dropped while its window's transaction opens leaves the window openable.
@@ -1494,6 +1580,69 @@ mod tests {
             .expect("admitted");
         drop(admitted);
         broker.shutdown().await.expect("shutdown");
+    }
+
+    /// A partition revoked after the window saw its deliveries settled leaves no offset to send:
+    /// the output is not committed without it.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_revoke_before_the_offsets_are_taken_commits_nothing() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new("revoked")
+            .commit_interval(Duration::from_secs(3600))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut subscriber = KafkaTopic::new("in")
+            .group("revoked")
+            .start(StartOffset::Earliest)
+            .commit(Commit::Transactional("revoked".to_owned()))
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let delivery = pin!(subscriber.stream())
+            .next()
+            .await
+            .expect("a delivery")
+            .expect("readable");
+        let source = delivery
+            .headers()
+            .get_str(EOS_SOURCE_HEADER)
+            .and_then(decode_source)
+            .expect("the delivery names its source");
+        let options = EosOptions::default().source(source);
+        pipeline
+            .publish(OutgoingMessage::new("out", b"output"), Some(&options))
+            .await
+            .expect("publish into the window");
+        delivery.ack().await.expect("settle");
+
+        let inner = &pipeline.inner;
+        let Ok(sources) = wait_settled(inner).await else {
+            panic!("the delivery is settled");
+        };
+        // What a rebalance does to a partition it takes away.
+        sources[0].tracker.reposition(&Str::from("in"), 0);
+        let committed = try_commit(inner, &sources).await.is_ok();
+
+        let outputs = broker
+            .state()
+            .in_process()
+            .expect("in process")
+            .published("out");
+        assert!(
+            !committed && outputs.is_empty(),
+            "{} outputs committed without their offsets",
+            outputs.len()
+        );
     }
 
     #[test]
