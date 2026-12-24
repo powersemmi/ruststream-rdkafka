@@ -19,6 +19,8 @@ The pipeline works in windows.
 Every [`commit_interval`](api:ruststream_rdkafka::KafkaEosPublish::commit_interval) (100 ms by default) it waits until the window's deliveries have settled, adds their positions and the group's metadata to the transaction, and commits.
 A record becomes visible at that commit, so end-to-end latency is at least the interval.
 A failed publish, a failed commit or a participant that does not settle in time aborts the window.
+A commit that was sent and not yet answered has not failed: the window waits for the answer before it does anything else.
+The offsets a window commits carry a short mark in their metadata, `rs1:{instance}:{window}`, by which the pipeline finds out whether a commit whose answer was lost went through; the offsets alone cannot tell after a replay.
 The consumers then seek back to the last committed offsets, and the whole window is delivered and published again in a fresh transaction, so the output topic never holds a duplicate.
 A handler still running when its window aborts can no longer publish: its delivery is on its way again.
 

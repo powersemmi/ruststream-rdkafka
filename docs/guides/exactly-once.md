@@ -134,6 +134,7 @@ At the end of a window it waits for every delivery that published into it to set
 So a reply becomes visible at least one commit interval after the handler returned it.
 
 A failed publish, a failed commit or a delivery that does not settle in time aborts the window.
+A commit that was sent and not yet answered has not failed: the window waits for the answer before it does anything else.
 The consumers then seek back to the last committed offsets, and the whole window is handled again in a fresh transaction.
 The committed output still holds each reply once.
 
