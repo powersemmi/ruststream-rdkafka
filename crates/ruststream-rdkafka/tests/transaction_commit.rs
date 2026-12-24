@@ -225,6 +225,60 @@ async fn a_fatal_commit_leaves_a_dead_publisher() {
     );
 }
 
+/// A publisher whose commit was refused for good.
+// The test awaits it on its own task, and the mock cluster's handle is not `Sync`.
+#[allow(clippy::future_not_send)]
+async fn dead(broker: &ConnectedKafkaBroker, cluster: &Cluster) -> KafkaTransactionalPublisher {
+    let publisher = publisher(broker, "dead", Duration::from_secs(10)).await;
+    begin_and_publish(&publisher).await;
+    cluster.request_errors(
+        RDKafkaApiKey::EndTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
+    );
+    publisher.commit().await.expect_err("refused for good");
+    publisher
+}
+
+/// A dead publisher answers `begin_transaction` after a pause, so that a handler that retries does
+/// not spin. The pause holds nothing a publish needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_publisher_answers_a_begin_after_a_pause() {
+    let cluster = cluster();
+    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let publisher = dead(&broker, &cluster).await;
+
+    let mut begin = pin!(publisher.begin_transaction());
+    timeout(Duration::from_millis(700), &mut begin)
+        .await
+        .expect_err("the answer is held back");
+    timeout(Duration::from_millis(100), publish(&publisher))
+        .await
+        .expect("a publish does not wait for the pause")
+        .expect_err("dead");
+    timeout(Duration::from_secs(1), begin)
+        .await
+        .expect("the pause ends")
+        .expect_err("dead");
+}
+
+/// Closing the broker ends a dead publisher's pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pause_of_a_dead_publisher_ends_with_the_broker() {
+    let cluster = cluster();
+    let broker = connected(cluster.bootstrap_servers(), Duration::from_secs(60)).await;
+    let publisher = dead(&broker, &cluster).await;
+
+    let mut begin = pin!(publisher.begin_transaction());
+    timeout(Duration::from_millis(100), &mut begin)
+        .await
+        .expect_err("the answer is held back");
+    broker.shutdown().await.expect("shutdown");
+    timeout(Duration::from_millis(300), begin)
+        .await
+        .expect("the closed broker ends the pause")
+        .expect_err("dead");
+}
+
 /// Shutdown ends a commit that is still waiting for its records to leave: nothing was sent, so
 /// there is nothing to wait for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

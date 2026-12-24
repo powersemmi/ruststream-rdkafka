@@ -27,7 +27,7 @@ use ruststream_rdkafka::{
 };
 use tokio::runtime;
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 /// The production broker as a service configures it, connected in process: its address is never
 /// dialled.
@@ -1080,4 +1080,60 @@ async fn handles_aliasing_a_shut_down_connection_error() {
             "{err}"
         );
     }
+}
+
+/// A producer whose transaction the cluster ended behind its back runs no further one, and its
+/// next `begin_transaction` answers after a pause.
+async fn is_dead(publisher: &impl TransactionalPublisher<Error = KafkaError>) {
+    publisher.commit().await.expect_err("the cluster ended it");
+    for _ in 0..2 {
+        let asked = Instant::now();
+        publisher.begin_transaction().await.expect_err("dead");
+        assert_eq!(asked.elapsed(), Duration::from_secs(1));
+    }
+}
+
+async fn transactional(
+    broker: &ConnectedKafkaBroker,
+) -> impl TransactionalPublisher<Error = KafkaError> {
+    KafkaPublish::default()
+        .transactional_id("dying")
+        .pair(broker)
+        .await
+        .expect("pair")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_past_its_timeout_leaves_a_dead_publisher() {
+    let broker = connected().await;
+    let publisher = transactional(&broker).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    // librdkafka's default `transaction.timeout.ms` is a minute.
+    sleep(Duration::from_secs(61)).await;
+
+    is_dead(&publisher).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_of_a_transaction_past_its_timeout_is_refused() {
+    let broker = connected().await;
+    let publisher = transactional(&broker).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    sleep(Duration::from_secs(61)).await;
+
+    publisher.abort().await.expect_err("the cluster fenced it");
+    publisher.begin_transaction().await.expect_err("dead");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_producer_fenced_by_a_newer_one_is_dead() {
+    let broker = connected().await;
+    let publisher = transactional(&broker).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    let _newer = transactional(&broker).await;
+
+    is_dead(&publisher).await;
 }

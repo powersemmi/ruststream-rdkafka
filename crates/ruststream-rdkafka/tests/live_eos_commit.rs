@@ -798,11 +798,15 @@ async fn a_lost_commit_is_delivered_again() {
     assert_eq!(outcome.ids, [0_u64; 0]);
     assert_ne!(outcome.committed, Offset::Offset(3));
     let firsts = outcome.delivered.iter().filter(|seen| **seen == 0).count();
+    println!("deliveries to the dead publisher: {firsts}");
     assert!(
         firsts > 1,
         "{:?}",
         &outcome.delivered[..outcome.delivered.len().min(16)]
     );
+    // The handler answers `retry()`, and each try waits for the dead publisher's pause: about one
+    // delivery a second for as long as the output is watched.
+    assert!(firsts < 40, "{firsts} deliveries of one record");
 }
 
 /// How long a service whose commit or whose question about it is unanswered may take to stop.

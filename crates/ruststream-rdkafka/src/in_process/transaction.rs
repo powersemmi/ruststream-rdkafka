@@ -204,7 +204,8 @@ impl State {
             .and_then(|entry| entry.open.as_mut())
     }
 
-    /// Aborts every transaction open longer than `timeout`, as the broker does.
+    /// Aborts every transaction open longer than `timeout` and fences its producer, as the
+    /// broker does.
     pub(super) fn expire(&mut self, timeout: Duration) {
         let now = Instant::now();
         let expired: Vec<OpenTransaction> = self
@@ -216,7 +217,10 @@ impl State {
                     .as_ref()
                     .is_some_and(|open| now.duration_since(open.started) >= timeout)
             })
-            .filter_map(|entry| entry.open.take())
+            .filter_map(|entry| {
+                entry.epoch += 1;
+                entry.open.take()
+            })
             .collect();
         for open in expired {
             self.finish(open, Outcome::Abort);

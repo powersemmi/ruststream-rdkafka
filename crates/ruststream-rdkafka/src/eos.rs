@@ -837,7 +837,7 @@ impl EosPipeline {
         let begun = if stale {
             Err(superseded(source))
         } else {
-            self.inner.publisher.begin_transaction().await
+            self.inner.publisher.begin().await
         };
         let mut window = self.inner.window.lock().expect("window mutex poisoned");
         match begun {
@@ -863,6 +863,9 @@ impl EosPipeline {
             Err(err) => {
                 // Ahead of `opening`, which takes the lock again.
                 drop(window);
+                // And ahead of the pause, which the next publish does not wait behind.
+                drop(opening);
+                self.inner.publisher.pause_if_dead().await;
                 Err(err)
             }
         }
