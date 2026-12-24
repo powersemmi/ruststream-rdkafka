@@ -11,9 +11,10 @@ use bytes::Bytes;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, Settle, Str};
 
 use crate::convert;
+use crate::eos;
 use crate::record::{HeldRecord, Shared};
 use crate::seek::{KafkaPosition, KafkaSeeker};
-use crate::tracker::PartitionSlot;
+use crate::tracker::{CommitTracker, PartitionSlot, ReadPosition};
 
 /// Header carrying a message's partition key, mapped onto Kafka's native record key.
 ///
@@ -121,8 +122,11 @@ impl PartitionText {
 ///   uncommitted.
 ///
 /// Under `Commit::Transactional` the settlements report to the exactly-once pipeline instead,
-/// and `nack(true)` keeps the open window from committing: it aborts, and its replay delivers
-/// the record again with the rest of the window.
+/// and `nack(true)` delivers the record again at once, by the shorter of two ways. A delivery
+/// that published nothing into the open window is handed back to its subscription, as under
+/// `Commit::Tracked`. A delivery that published into it aborts the window, whose replay delivers
+/// the record again with the rest of the window. The pipeline commits nothing past the record
+/// until it settles.
 ///
 /// Wire headers map name for name; a null-valued Kafka header arrives with an empty value
 /// (presence preserved).
@@ -216,6 +220,25 @@ impl KafkaMessage {
     /// the seeker and the topic name alike.
     pub(crate) fn shared_handle(&self) -> Arc<Shared> {
         Arc::clone(self.record.shared())
+    }
+
+    /// The commit tracker of the subscription.
+    pub(crate) fn tracker(&self) -> &Arc<CommitTracker> {
+        &self.record.shared().tracker
+    }
+
+    /// The partition this record was consumed from, under the name its pipeline enrolls it.
+    pub(crate) fn source_key(&self) -> (Str, i32) {
+        (self.topic_name().clone(), self.partition)
+    }
+
+    /// The read position this delivery was pulled in, which an exactly-once pipeline tells it
+    /// from a replay of its record by.
+    pub(crate) fn read_position(&self) -> Option<ReadPosition> {
+        match &self.settlement {
+            Settlement::Transactional { slot } => Some(self.tracker().read_position(*slot)),
+            Settlement::Advisory | Settlement::Tracked { .. } => None,
+        }
     }
 
     /// The topic name this delivery carries itself, when its subscription reads several.
@@ -345,9 +368,9 @@ impl Settle for KafkaMessage {
     /// Settles negatively. `requeue = false` drops the delivery: the offset settles so the
     /// committed position can move past it. `requeue = true` hands the delivery back to its
     /// subscription, which delivers it again; its offset stays unsettled until then. Under
-    /// `Commit::Transactional` it aborts the open window, whose replay delivers it again. Under
-    /// `Commit::Auto` `requeue = false` is an advisory no-op and `requeue = true` is unsupported
-    /// (see the type-level settlement mapping).
+    /// `Commit::Transactional` a delivery that published into the open window aborts it instead,
+    /// and the window's replay delivers it again. Under `Commit::Auto` `requeue = false` is an
+    /// advisory no-op and `requeue = true` is unsupported (see the type-level settlement mapping).
     ///
     /// Kafka counts no deliveries of its own, so a registration that caps its attempts with
     /// `max_attempts(..)` gets the framework's count instead: the runtime republishes the
@@ -375,11 +398,12 @@ impl Settle for KafkaMessage {
                 tracker.attention.requeue(self);
                 Ok(())
             }
-            // Under an exactly-once pipeline the unsettled offset keeps the open window from
-            // committing: it aborts, and its seek back delivers the whole window again, this
-            // record included. Delivering it again inside the window would publish its output
-            // twice in one transaction.
-            (true, Settlement::Transactional { .. }) => Ok(()),
+            // Handed back, or replayed with the window it published into (see `eos::retry`).
+            (true, Settlement::Transactional { slot }) => {
+                let slot = *slot;
+                eos::retry(self, slot);
+                Ok(())
+            }
             (false, _) => self.settle(),
         })
     }

@@ -29,7 +29,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task;
 
-use crate::eos::EosSource;
+use crate::eos::{EosSource, PipelineLink};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, MemberSpec, ProducerSettings};
@@ -60,6 +60,8 @@ pub(crate) struct ConnState {
     /// Subscriptions in `Commit::Transactional` mode, keyed by their pipeline id (the
     /// transactional id of the `EosPipeline` that commits their offsets).
     eos_sources: Mutex<HashMap<String, Vec<EosSource>>>,
+    /// Where each pipeline id's subscriptions find their pipeline once it pairs.
+    eos_pipelines: Mutex<HashMap<String, Arc<PipelineLink>>>,
     /// Flipped by `shutdown`. The ladder makes owner-side misuse a compile error, but handles
     /// that alias the connection (publishers paired earlier, clones of the connected form) are
     /// still reachable, so their liveness is the one part of the contract that stays dynamic.
@@ -163,12 +165,30 @@ impl ConnState {
         Ok(())
     }
 
-    fn register_eos(&self, pipeline: &str, source: EosSource) {
+    /// The link between `pipeline` and its subscriptions, whichever side asks first.
+    pub(crate) fn pipeline_link(&self, pipeline: &str) -> Arc<PipelineLink> {
+        let mut links = self
+            .eos_pipelines
+            .lock()
+            .expect("eos pipeline registry mutex poisoned");
+        Arc::clone(links.entry(pipeline.to_owned()).or_default())
+    }
+
+    fn register_eos(&self, pipeline: &str, tracker: &CommitTracker, source: EosSource) {
         let mut sources = self
             .eos_sources
             .lock()
             .expect("eos source registry mutex poisoned");
-        sources.entry(pipeline.to_owned()).or_default().push(source);
+        sources
+            .entry(pipeline.to_owned())
+            .or_default()
+            .push(source.clone());
+        drop(sources);
+        // Once the registry has it, so a window opening right now finds it in one of the two.
+        tracker
+            .pipeline
+            .get_or_init(|| self.pipeline_link(pipeline))
+            .adopt(source);
     }
 
     pub(crate) fn eos_sources(&self, pipeline: &str) -> Vec<EosSource> {
@@ -543,6 +563,7 @@ impl Broker for KafkaBroker {
             flush_timeout: self.flush_timeout,
             assignment_timeout: self.assignment_timeout,
             eos_sources: Mutex::new(HashMap::new()),
+            eos_pipelines: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
@@ -606,6 +627,7 @@ impl KafkaBroker {
             flush_timeout: self.flush_timeout,
             assignment_timeout: self.assignment_timeout,
             eos_sources: Mutex::new(HashMap::new()),
+            eos_pipelines: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             // Taken when the transition is called, which is on the runtime that awaits it.
             runtime: Handle::current(),
@@ -962,7 +984,7 @@ impl ConnectedKafkaBroker {
         };
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state
-                .register_eos(pipeline, EosSource::new(&tracker, &consumer));
+                .register_eos(pipeline, &tracker, EosSource::new(&tracker, &consumer));
         }
         let settings = plan.settings;
         let subscriber = KafkaSubscriber::new(
@@ -1113,7 +1135,7 @@ impl ConnectedKafkaBroker {
         let member = cluster.join(spec);
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state
-                .register_eos(pipeline, EosSource::in_process(&tracker, &member));
+                .register_eos(pipeline, &tracker, EosSource::in_process(&tracker, &member));
         }
         let settings = plan.settings;
         let subscriber = KafkaSubscriber::in_process(

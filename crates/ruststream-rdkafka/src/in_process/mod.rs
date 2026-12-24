@@ -150,6 +150,8 @@ struct MemberState {
     spec: MemberSpec,
     /// The partitions this member reads, with the offset it reads next.
     assignment: BTreeMap<(String, i32), i64>,
+    /// The partitions an aborted exactly-once window is about to read again.
+    replays: BTreeSet<(String, i32)>,
     /// Where the partitions it reads were last handed out from, for a rotation that does not
     /// starve one partition behind another.
     cursor: usize,
@@ -376,6 +378,7 @@ impl Cluster {
             MemberState {
                 spec,
                 assignment: BTreeMap::new(),
+                replays: BTreeSet::new(),
                 cursor: 0,
                 held_start: None,
                 failure,
@@ -438,24 +441,39 @@ impl Cluster {
         result
     }
 
+    /// Records whether the member is about to read a partition again, after an aborted
+    /// exactly-once window.
+    fn expect_replay(&self, id: u64, topic: &str, partition: i32, expected: bool) {
+        let mut state = self.lock();
+        if let Some(member) = state.members.get_mut(&id) {
+            let key = (topic.to_owned(), partition);
+            if expected && member.assignment.contains_key(&key) {
+                member.replays.insert(key);
+            } else {
+                member.replays.remove(&key);
+            }
+        }
+        let changes = state.reconcile();
+        drop(state);
+        self.apply(changes);
+    }
+
     /// Moves one partition the member reads to `offset`, without touching its bookkeeping: the
-    /// exactly-once pipeline's seek-back after an aborted window.
+    /// replay of an aborted exactly-once window.
     ///
     /// # Errors
     ///
     /// Returns [`KafkaError::Consume`] when the member does not read that partition.
-    fn seek_partition(
-        &self,
-        id: u64,
-        topic: &str,
-        partition: i32,
-        offset: i64,
-    ) -> Result<(), KafkaError> {
+    fn replay(&self, id: u64, topic: &str, partition: i32, offset: i64) -> Result<(), KafkaError> {
         let mut state = self.lock();
+        let key = (topic.to_owned(), partition);
         let result = state
             .members
             .get_mut(&id)
-            .and_then(|member| member.assignment.get_mut(&(topic.to_owned(), partition)))
+            .and_then(|member| {
+                member.replays.remove(&key);
+                member.assignment.get_mut(&key)
+            })
             .map(|position| *position = offset)
             .ok_or_else(|| {
                 KafkaError::consume(RdKafkaError::Seek(format!(
@@ -560,7 +578,9 @@ impl State {
             };
             match resolved {
                 Some(offset) => {
-                    member.assignment.insert((topic, partition), offset);
+                    let key = (topic, partition);
+                    member.replays.remove(&key);
+                    member.assignment.insert(key, offset);
                 }
                 None => {
                     member.failure.get_or_insert(Failure::NoOffset);
@@ -649,6 +669,7 @@ impl State {
         let mut wake = Vec::new();
         for member in self.members.values() {
             let mut waiting = member.failure.is_some();
+            backlog += member.replays.len();
             for ((topic, partition), position) in &member.assignment {
                 if let Some(log) = self.partition(topic, *partition) {
                     let pending = member.spec.isolation.backlog(&log.entries, *position);

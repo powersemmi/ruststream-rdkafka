@@ -6,12 +6,14 @@ use std::num::NonZeroUsize;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 #[cfg(feature = "schema-registry")]
 use bytes::Bytes;
 #[cfg(feature = "testing")]
 use futures::future::Either;
 use futures::{Stream, ready};
+use rdkafka::Offset;
 use rdkafka::consumer::Consumer as _;
 use rdkafka::error::RDKafkaErrorCode;
 #[cfg(feature = "schema-registry")]
@@ -24,7 +26,7 @@ use crate::batch::Arm;
 use crate::batch::Refill;
 use crate::broker::ConnState;
 use crate::convert;
-use crate::eos::EOS_SOURCE_HEADER;
+use crate::eos::{EOS_SOURCE_HEADER, encode_source};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
@@ -34,7 +36,7 @@ use crate::record::{Cart, HeldRecord, LiveShared, Shared};
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
 use crate::seek::KafkaSeeker;
 use crate::subscription::{Commit, LaneKey};
-use crate::tracker::{CommitTracker, TrackedConsumer};
+use crate::tracker::{CommitTracker, Rewind, TrackedConsumer};
 
 /// Whether librdkafka is already retrying this error by itself, making a stream error item
 /// noise rather than signal. The set is deliberately small and explicit; when in doubt, the
@@ -44,6 +46,10 @@ fn is_transient(err: &rdkafka::error::KafkaError) -> bool {
     // broker auto-creates topics, and librdkafka keeps refreshing metadata until it appears.
     err.rdkafka_error_code() == Some(RDKafkaErrorCode::UnknownTopicOrPartition)
 }
+
+/// How long the stream waits for librdkafka to move a partition back after an aborted
+/// exactly-once window.
+const SEEK_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a delivery's topic name comes from.
 ///
@@ -350,14 +356,6 @@ impl KafkaSubscriber {
         // pair a publishing handler's reply with its consumed offset (see EosPipeline::replies);
         // stripped from every outgoing publish, so they never hit the wire.
         let headers = OnceLock::new();
-        if matches!(self.commit, Commit::Transactional(_)) {
-            let mut map = convert::headers_from_message(&record);
-            map.insert(
-                Str::from_static(EOS_SOURCE_HEADER),
-                crate::eos::encode_source(topic, partition, offset),
-            );
-            headers.set(map).expect("the cell was just created");
-        }
         // The generation is captured here, where the delivery is pulled, never where it settles:
         // that is what lets a reposition landing in between tell a delivery of the replaced read
         // position apart from one the new position produced.
@@ -366,9 +364,16 @@ impl KafkaSubscriber {
             Commit::Tracked => Settlement::Tracked {
                 slot: self.tracker.delivered(topic, partition, offset),
             },
-            Commit::Transactional(_) => Settlement::Transactional {
-                slot: self.tracker.delivered(topic, partition, offset),
-            },
+            Commit::Transactional(_) => {
+                let slot = self.tracker.delivered(topic, partition, offset);
+                let mut map = convert::headers_from_message(&record);
+                map.insert(
+                    Str::from_static(EOS_SOURCE_HEADER),
+                    encode_source(topic, partition, offset, self.tracker.read_position(slot)),
+                );
+                headers.set(map).expect("the cell was just created");
+                Settlement::Transactional { slot }
+            }
         };
         // The key itself is not built here: a subscription with no keyed lanes is never asked
         // for one, and both forms answer out of what the delivery already holds.
@@ -522,11 +527,36 @@ async fn cold_turn(tracker: Arc<CommitTracker>, cart: Cart) -> ColdTurn {
 
 /// What waits ahead of the fetch queue, once the flag says something does: a start failure
 /// first, then a delivery handed back with `nack(true)`. A handed-back delivery whose partition
-/// moved since (a seek, a revoke) is released instead, since the replay or the partition's next
-/// owner delivers its record.
-fn attended(tracker: &CommitTracker) -> Option<Result<KafkaMessage, KafkaError>> {
+/// moved since (a seek, a revoke, an aborted window) is released instead, since the replay or the
+/// partition's next owner delivers its record.
+///
+/// Partitions an aborted exactly-once window has to read again are moved back here, through
+/// `seek`: between two pulls of the one stream that reads them, so no record of the old position
+/// is taken for one of the replay.
+fn attended(
+    tracker: &CommitTracker,
+    seek: impl Fn(&Rewind) -> Result<(), KafkaError>,
+) -> Option<Result<KafkaMessage, KafkaError>> {
     if let Some(err) = tracker.attention.take_start_failure() {
         return Some(Err(err));
+    }
+    if tracker.attention.take_rewind() {
+        for rewind in tracker.rewinds() {
+            match seek(&rewind) {
+                Ok(()) => tracker.rewound(&rewind),
+                // A revoked partition cannot seek, and its new owner resumes from the committed
+                // offset on its own. Any other partition stays marked, which keeps its records
+                // from settling and asks for the seek again with the next one it delivers.
+                Err(err) => warn!(
+                    target: "ruststream_rdkafka",
+                    topic = %rewind.topic,
+                    partition = rewind.partition,
+                    offset = rewind.offset,
+                    error = %err,
+                    "seek-back after an aborted EOS window failed",
+                ),
+            }
+        }
     }
     while let Some(delivery) = tracker.attention.take_requeued() {
         if delivery.is_current() {
@@ -534,6 +564,18 @@ fn attended(tracker: &CommitTracker) -> Option<Result<KafkaMessage, KafkaError>>
         }
     }
     None
+}
+
+/// Moves one partition of a live consumer back, after an aborted exactly-once window.
+fn seek_back(cart: &Cart, rewind: &Rewind) -> Result<(), KafkaError> {
+    cart.consumer
+        .seek(
+            &rewind.topic,
+            rewind.partition,
+            Offset::Offset(rewind.offset),
+            SEEK_BACK_TIMEOUT,
+        )
+        .map_err(KafkaError::consume)
 }
 
 /// Runs the registry middleware over a delivery.
@@ -595,7 +637,7 @@ impl Stream for KafkaStream<'_> {
             // could not apply (a subscription that was not opened where it was asked must not
             // pass for a working one), then a delivery handed back with `nack(true)`.
             if this.tracker.attention.raised()
-                && let Some(item) = attended(&this.tracker)
+                && let Some(item) = attended(&this.tracker, |rewind| seek_back(&this.cart, rewind))
             {
                 return Poll::Ready(Some(item));
             }
@@ -700,7 +742,7 @@ impl BatchSubscriber for KafkaSubscriber {
                 // queue - see `stream` for why the wait is a select and not a check.
                 let first = loop {
                     let woken = tracker.attention.waiter();
-                    match attended(&tracker) {
+                    match attended(&tracker, |rewind| seek_back(&cart, rewind)) {
                         Some(Ok(delivery)) => break delivery,
                         Some(Err(err)) => {
                             drop(woken);
@@ -785,7 +827,7 @@ mod in_process {
     async fn turn(member: &Arc<Member>, tracker: &CommitTracker) -> Turn {
         loop {
             let woken = tracker.attention.waiter();
-            if let Some(item) = attended(tracker) {
+            if let Some(item) = attended(tracker, |rewind| member.replay(rewind)) {
                 return Turn::Attended(item);
             }
             tokio::select! {
@@ -882,5 +924,39 @@ mod in_process {
                 (Some(Ok(())), (sub, member, shared, size, failed), batch)
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn a_seek_back_that_fails_is_asked_for_again_with_the_next_record() {
+        let tracker = CommitTracker::default();
+        let topic = Str::from_static("t");
+        tracker.delivered(&topic, 0, 4);
+        let replay = tracker.rewind(&topic, 0).expect("the partition rewinds");
+        let refused = attended(&tracker, |_| {
+            Err(KafkaError::InvalidOptions("not now".to_owned()))
+        });
+        assert!(refused.is_none());
+
+        // The consumer still reads on from where it was, which must not count as the replay.
+        let early = tracker.delivered(&topic, 0, 5);
+        assert!(!tracker.is_current(early));
+        let target = Cell::new(None);
+        let moved = attended(&tracker, |rewind| {
+            target.set(Some(rewind.offset));
+            Ok(())
+        });
+        assert!(moved.is_none());
+        assert_eq!(target.get(), Some(4));
+        assert_eq!(
+            tracker.read_position(tracker.delivered(&topic, 0, 4)),
+            replay
+        );
     }
 }

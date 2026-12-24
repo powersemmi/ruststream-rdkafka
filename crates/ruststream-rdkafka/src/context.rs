@@ -24,9 +24,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ruststream::{BuildBatchContext, BuildContext, Field, Str};
 
+use crate::eos::SourceOffset;
 use crate::message::KafkaMessage;
 use crate::record::Shared;
 use crate::seek::{KafkaPosition, KafkaSeeker};
+use crate::tracker::ReadPosition;
 
 /// Native Kafka delivery metadata plus this subscription's reposition handle, built once per
 /// delivery.
@@ -41,6 +43,8 @@ pub struct KafkaContext {
     offset: i64,
     timestamp_millis: Option<i64>,
     key: Option<Bytes>,
+    /// The read position of a `Commit::Transactional` delivery.
+    read: Option<ReadPosition>,
 }
 
 impl KafkaContext {
@@ -85,6 +89,11 @@ impl KafkaContext {
         self.topic_name().clone()
     }
 
+    /// The delivery's source coordinates, as an exactly-once pipeline takes them.
+    pub(crate) fn source(&self) -> SourceOffset {
+        SourceOffset::new(self.shared_topic(), self.partition, self.offset).read_in(self.read)
+    }
+
     /// The record key in the form the delivery carries it, handed over the same way.
     pub(crate) fn shared_key(&self) -> Option<Bytes> {
         self.key.clone()
@@ -112,6 +121,7 @@ impl fmt::Debug for KafkaContext {
             .field("offset", &self.offset)
             .field("timestamp_millis", &self.timestamp_millis)
             .field("key", &self.key)
+            .field("read", &self.read)
             .field("seeker", &self.shared.seeker)
             .finish()
     }
@@ -126,6 +136,7 @@ impl BuildContext<KafkaMessage> for KafkaContext {
             offset: msg.offset(),
             timestamp_millis: msg.timestamp_millis(),
             key: msg.key().map(Bytes::copy_from_slice),
+            read: msg.read_position(),
         }
     }
 }
@@ -320,7 +331,7 @@ pub mod keys {
         type Value<'a> = SourceOffset;
 
         fn get(self, src: &KafkaContext) -> SourceOffset {
-            SourceOffset::new(src.shared_topic(), src.partition(), src.offset())
+            src.source()
         }
     }
 
@@ -328,7 +339,7 @@ pub mod keys {
         type Context = KafkaContext;
         type Value = SourceOffset;
         fn read(self, src: &KafkaContext) -> SourceOffset {
-            SourceOffset::new(src.shared_topic(), src.partition(), src.offset())
+            src.source()
         }
     }
 

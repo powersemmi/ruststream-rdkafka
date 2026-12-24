@@ -11,9 +11,12 @@
 //! stored position in the background and once more when the consumer closes.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::mem;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rdkafka::consumer::{
     BaseConsumer, Consumer as _, ConsumerContext, RebalanceProtocol, StreamConsumer,
@@ -27,6 +30,7 @@ use tokio::sync::futures::Notified;
 use tracing::warn;
 
 use crate::attention::Attention;
+use crate::eos::PipelineLink;
 use crate::error::KafkaError;
 use crate::seek::{self, KafkaPosition};
 use crate::startup::Startup;
@@ -41,6 +45,90 @@ use crate::startup::Startup;
 pub(crate) struct PartitionSlot {
     index: usize,
     generation: u64,
+}
+
+/// One read position of one partition of one subscription: a [`PartitionSlot`] that also names
+/// its tracker, which is what tells it apart from every other one a pipeline reads.
+///
+/// A delivery of a `Commit::Transactional` subscription publishes under it, so its pipeline
+/// recognizes a delivery whose record is being read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadPosition {
+    tracker: u64,
+    slot: PartitionSlot,
+}
+
+impl ReadPosition {
+    /// The partition this is a position of, among every partition of every subscription.
+    pub(crate) const fn partition(self) -> (u64, usize) {
+        (self.tracker, self.slot.index)
+    }
+
+    /// Which of the partition's positions this is; a later one is higher.
+    pub(crate) const fn generation(self) -> u64 {
+        self.slot.generation
+    }
+}
+
+impl fmt::Display for ReadPosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{}.{}",
+            self.tracker, self.slot.index, self.slot.generation
+        )
+    }
+}
+
+/// The text is not a read position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParseReadPositionError;
+
+impl FromStr for ReadPosition {
+    type Err = ParseReadPositionError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text.splitn(3, '.');
+        let mut part = || parts.next().ok_or(ParseReadPositionError);
+        let (tracker, index, generation) = (part()?, part()?, part()?);
+        Ok(Self {
+            tracker: tracker.parse().map_err(|_| ParseReadPositionError)?,
+            slot: PartitionSlot {
+                index: index.parse().map_err(|_| ParseReadPositionError)?,
+                generation: generation.parse().map_err(|_| ParseReadPositionError)?,
+            },
+        })
+    }
+}
+
+/// A tracker's own number, unique in the process.
+#[derive(Debug)]
+struct TrackerId(u64);
+
+impl Default for TrackerId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The settled position of one partition, as a pipeline adds it to its transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct Settled {
+    slot: PartitionSlot,
+    /// The partition, by name.
+    pub(crate) partition: (Str, i32),
+    /// The next offset to consume, which is what a Kafka commit names.
+    pub(crate) next: i64,
+}
+
+/// A partition the stream has to move back to `offset`.
+#[derive(Debug, Clone)]
+pub(crate) struct Rewind {
+    slot: PartitionSlot,
+    pub(crate) topic: Str,
+    pub(crate) partition: i32,
+    pub(crate) offset: i64,
 }
 
 /// The partitions this subscription has delivered from, and the slot each one owns.
@@ -187,6 +275,19 @@ struct PartitionState {
     /// Bumped by every reposition of this partition (a seek, a revoke). Deliveries carry the
     /// generation they were pulled in, and settling under a superseded one is a no-op.
     generation: u64,
+    /// Where this read position resumes when an exactly-once window aborts: after the last
+    /// position a pipeline committed, or at the first record delivered. Nothing below it is
+    /// waiting to settle or to commit. `None` before the first delivery.
+    resume: Option<i64>,
+    /// The offset the stream has yet to move the partition back to, after an aborted window.
+    /// Records pulled until it does belong to the position the rewind replaced.
+    rewind: Option<i64>,
+    /// Whether the partition was repositioned from outside its pipeline (a seek, a revoke)
+    /// since the pipeline last asked.
+    moved: bool,
+    /// Offsets handed back with `nack(true)` that have not settled since. A window that covers
+    /// one waits for its next try.
+    retried: Vec<i64>,
 }
 
 impl PartitionState {
@@ -199,7 +300,24 @@ impl PartitionState {
             highest: None,
             stored: None,
             generation: 0,
+            resume: None,
+            rewind: None,
+            moved: false,
+            retried: Vec::new(),
         }
+    }
+
+    /// Opens a fresh generation, forgetting every offset of the one before it.
+    fn supersede(&mut self) {
+        self.generation += 1;
+        self.outstanding.clear();
+        self.retried.clear();
+        // The partition librdkafka resolved for the old assignment may not be the one a new
+        // assignment reads, so the list resolves it again on the next store.
+        self.store_list = None;
+        self.highest = None;
+        self.stored = None;
+        self.rewind = None;
     }
 
     /// Starts the offset bookkeeping over at `offset` without touching the generation: a
@@ -207,8 +325,10 @@ impl PartitionState {
     fn replay_from(&mut self, offset: i64) {
         self.outstanding.clear();
         self.outstanding.insert(offset);
+        self.retried.clear();
         self.highest = Some(offset);
         self.stored = None;
+        self.resume = Some(offset);
     }
 }
 
@@ -216,7 +336,11 @@ impl PartitionState {
 /// `Commit::Transactional` mode.
 #[derive(Debug, Default)]
 pub(crate) struct CommitTracker {
+    id: TrackerId,
     partitions: Mutex<Assigned>,
+    /// The exactly-once pipeline that commits this subscription's positions, under
+    /// `Commit::Transactional`.
+    pub(crate) pipeline: OnceLock<Arc<PipelineLink>>,
     /// Woken whenever a stored position advances; the EOS committer waits on it for its
     /// settle condition.
     advanced: Notify,
@@ -253,9 +377,23 @@ impl CommitTracker {
             .expect("commit tracker mutex poisoned");
         let index = partitions.slot(topic, partition);
         let state = &mut partitions.states[index];
+        if state.rewind.is_some() {
+            // Pulled ahead of the seek that takes the partition back: the replay delivers this
+            // record again, so this delivery settles into nothing.
+            self.attention.call_rewind();
+            return PartitionSlot {
+                index,
+                generation: state.generation - 1,
+            };
+        }
         match state.highest {
             Some(highest) if offset <= highest => state.replay_from(offset),
-            _ => {
+            Some(_) => {
+                state.highest = Some(offset);
+                state.outstanding.insert(offset);
+            }
+            None => {
+                state.resume.get_or_insert(offset);
                 state.highest = Some(offset);
                 state.outstanding.insert(offset);
             }
@@ -282,13 +420,9 @@ impl CommitTracker {
             .expect("commit tracker mutex poisoned");
         let index = partitions.slot(topic, partition);
         let state = &mut partitions.states[index];
-        state.generation += 1;
-        state.outstanding.clear();
-        // The partition librdkafka resolved for the old assignment may not be the one a new
-        // assignment reads, so the list resolves it again on the next store.
-        state.store_list = None;
-        state.highest = None;
-        state.stored = None;
+        state.supersede();
+        state.resume = None;
+        state.moved = true;
         drop(partitions);
         self.repositioned.store(true, Ordering::Release);
         self.repositions.notify_waiters();
@@ -304,12 +438,164 @@ impl CommitTracker {
         partitions.states[slot.index].generation == slot.generation
     }
 
-    /// Whether this subscription was repositioned since the last check, clearing the flag.
+    /// The read position a delivery pulled under `slot` belongs to.
+    pub(crate) const fn read_position(&self, slot: PartitionSlot) -> ReadPosition {
+        ReadPosition {
+            tracker: self.id.0,
+            slot,
+        }
+    }
+
+    /// The current read position of every partition repositioned since the last call, which
+    /// clears them.
     ///
-    /// The EOS pipeline takes it when a window opens (to start from a clean slate) and again
-    /// when it closes (a seek during the window invalidates the offsets it would commit).
-    pub(crate) fn take_repositioned(&self) -> bool {
-        self.repositioned.swap(false, Ordering::AcqRel)
+    /// The EOS pipeline takes them when a window opens (to start from a clean slate) and again
+    /// when one aborts (a seek during the window invalidates the offsets it would commit).
+    pub(crate) fn take_repositioned(&self) -> Vec<ReadPosition> {
+        if !self.repositioned.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .states
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, state)| {
+                mem::take(&mut state.moved).then(|| {
+                    self.read_position(PartitionSlot {
+                        index,
+                        generation: state.generation,
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Takes a partition back to where an aborted window has to read it again from, returning
+    /// the read position its replay is delivered under.
+    ///
+    /// Every delivery pulled so far is superseded: it settles into nothing, and the replay
+    /// delivers its record again. The stream moves the consumer before it pulls the next record,
+    /// so no record slips in between the two.
+    ///
+    /// `None` leaves the partition alone: this subscription delivered nothing from it, or a seek
+    /// or a revoke moved it since the window opened, and rewinding would undo that.
+    pub(crate) fn rewind(&self, topic: &Str, partition: i32) -> Option<ReadPosition> {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let index = *partitions.slots.get(&(topic.clone(), partition))?;
+        let state = &mut partitions.states[index];
+        if state.moved {
+            return None;
+        }
+        let target = state.resume?;
+        state.supersede();
+        state.rewind = Some(target);
+        let generation = state.generation;
+        drop(partitions);
+        self.attention.call_rewind();
+        Some(self.read_position(PartitionSlot { index, generation }))
+    }
+
+    /// The partitions the stream has yet to move back.
+    pub(crate) fn rewinds(&self) -> Vec<Rewind> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, state)| {
+                state.rewind.map(|offset| Rewind {
+                    slot: PartitionSlot {
+                        index,
+                        generation: state.generation,
+                    },
+                    topic: state.topic.clone(),
+                    partition: state.partition,
+                    offset,
+                })
+            })
+            .collect()
+    }
+
+    /// Records that the consumer moved back as `rewind` asked: what it delivers from here is the
+    /// replay.
+    pub(crate) fn rewound(&self, rewind: &Rewind) {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[rewind.slot.index];
+        if state.generation == rewind.slot.generation {
+            state.rewind = None;
+        }
+        drop(partitions);
+    }
+
+    /// Whether the partition of a delivery was repositioned since its pipeline last asked, or
+    /// `None` when the delivery itself was pulled before that.
+    pub(crate) fn moved_before(&self, slot: PartitionSlot) -> Option<bool> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &partitions.states[slot.index];
+        let current = (state.generation == slot.generation).then_some(state.moved);
+        drop(partitions);
+        current
+    }
+
+    /// Records that a delivery was handed back and is on its way to another try.
+    pub(crate) fn retried(&self, slot: PartitionSlot, offset: i64) {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[slot.index];
+        if state.generation == slot.generation && !state.retried.contains(&offset) {
+            state.retried.push(offset);
+        }
+        drop(partitions);
+        // A closing window that covers the offset opens again for its next try.
+        self.advanced.notify_waiters();
+    }
+
+    /// Whether a delivery at or below `offset` was handed back and has not settled since.
+    pub(crate) fn awaits_retry(&self, topic: &Str, partition: i32, offset: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .slots
+            .get(&(topic.clone(), partition))
+            .is_some_and(|index| {
+                partitions.states[*index]
+                    .retried
+                    .iter()
+                    .any(|retried| *retried <= offset)
+            })
+    }
+
+    /// Records that a pipeline committed `settled`: an abort from here on resumes after it.
+    pub(crate) fn committed(&self, settled: &Settled) {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[settled.slot.index];
+        if state.generation == settled.slot.generation {
+            state.resume = Some(settled.next);
+        }
+        drop(partitions);
     }
 
     /// Whether a reposition is pending, without consuming it: the publish path reads this to
@@ -354,6 +640,9 @@ impl CommitTracker {
             // A duplicate settle, or a leftover from before a replay reset.
             return Ok(());
         }
+        if !state.retried.is_empty() {
+            state.retried.retain(|retried| *retried != offset);
+        }
         let Some(highest) = state.highest else {
             return Ok(());
         };
@@ -397,21 +686,8 @@ impl CommitTracker {
             .and_then(|index| partitions.states[*index].stored)
     }
 
-    /// Whether this tracker has delivered state for the partition (it belongs to this
-    /// subscription in the current assignment, at its current read position).
-    pub(crate) fn covers(&self, topic: &Str, partition: i32) -> bool {
-        let partitions = self
-            .partitions
-            .lock()
-            .expect("commit tracker mutex poisoned");
-        partitions
-            .slots
-            .get(&(topic.clone(), partition))
-            .is_some_and(|index| partitions.states[*index].highest.is_some())
-    }
-
-    /// Every partition with settled progress, as `((topic, partition), stored position)`.
-    pub(crate) fn stored_positions(&self) -> Vec<((Str, i32), i64)> {
+    /// Every partition with settled progress.
+    pub(crate) fn settled(&self) -> Vec<Settled> {
         let partitions = self
             .partitions
             .lock()
@@ -419,10 +695,16 @@ impl CommitTracker {
         partitions
             .states
             .iter()
-            .filter_map(|state| {
-                state
-                    .stored
-                    .map(|stored| ((state.topic.clone(), state.partition), stored))
+            .enumerate()
+            .filter_map(|(index, state)| {
+                state.stored.map(|stored| Settled {
+                    slot: PartitionSlot {
+                        index,
+                        generation: state.generation,
+                    },
+                    partition: (state.topic.clone(), state.partition),
+                    next: stored + 1,
+                })
             })
             .collect()
     }
@@ -636,6 +918,15 @@ mod tests {
         Str::from_static("t")
     }
 
+    /// Every settled position, by partition.
+    fn stored_positions(tracker: &CommitTracker) -> Vec<((Str, i32), i64)> {
+        tracker
+            .settled()
+            .into_iter()
+            .map(|settled| (settled.partition, settled.next - 1))
+            .collect()
+    }
+
     /// Runs a settle in the partition's current slot and returns the position it stored.
     fn settle(tracker: &CommitTracker, offset: i64) -> Option<i64> {
         settle_in(tracker, offset, slot(tracker, "t", 0))
@@ -736,7 +1027,7 @@ mod tests {
 
         assert_eq!(settle_in(&tracker, 300, c), Some(300));
         assert_eq!(settle_in(&tracker, 100, a), Some(100));
-        let mut stored = tracker.stored_positions();
+        let mut stored = stored_positions(&tracker);
         stored.sort();
         assert_eq!(
             stored,
@@ -757,7 +1048,7 @@ mod tests {
             "the same partition keeps one slot across a reposition",
         );
         assert_eq!(settle_in(&tracker, 9, after), Some(9));
-        assert_eq!(tracker.stored_positions(), vec![((topic(), 0), 9)]);
+        assert_eq!(stored_positions(&tracker), vec![((topic(), 0), 9)]);
     }
 
     #[test]
@@ -789,7 +1080,6 @@ mod tests {
             None,
             "the watermark of the replaced read position must not survive the seek",
         );
-        assert!(!tracker.covers(&topic(), 0), "nothing is delivered yet");
 
         // A commit may only resume from what the new position actually delivered.
         let generation = tracker.delivered(&topic(), 0, 2);
@@ -799,13 +1089,109 @@ mod tests {
     #[test]
     fn the_reposition_flag_is_taken_once() {
         let tracker = CommitTracker::default();
-        assert!(!tracker.take_repositioned());
+        assert_eq!(tracker.take_repositioned(), Vec::new());
         tracker.reposition(&topic(), 0);
-        assert!(tracker.take_repositioned());
-        assert!(
-            !tracker.take_repositioned(),
-            "the flag reports each reposition to the pipeline exactly once",
+        let moved = tracker.read_position(slot(&tracker, "t", 0));
+        assert_eq!(tracker.take_repositioned(), [moved]);
+        assert_eq!(
+            tracker.take_repositioned(),
+            Vec::new(),
+            "each reposition is reported to the pipeline exactly once",
         );
+    }
+
+    /// Answers the call to rewind as the stream does, returning where each partition went.
+    fn seek_back(tracker: &CommitTracker) -> Vec<i64> {
+        assert!(tracker.attention.take_rewind(), "the stream is called");
+        let rewinds = tracker.rewinds();
+        for rewind in &rewinds {
+            tracker.rewound(rewind);
+        }
+        rewinds.iter().map(|rewind| rewind.offset).collect()
+    }
+
+    #[test]
+    fn a_rewind_goes_back_to_the_first_delivery_then_to_the_last_commit() {
+        let tracker = CommitTracker::default();
+        for offset in 4..7 {
+            tracker.delivered(&topic(), 0, offset);
+        }
+        settle(&tracker, 5);
+        tracker.rewind(&topic(), 0).expect("the partition rewinds");
+        assert_eq!(
+            seek_back(&tracker),
+            [4],
+            "4 was delivered and never settled"
+        );
+
+        tracker.delivered(&topic(), 0, 4);
+        tracker.delivered(&topic(), 0, 5);
+        settle(&tracker, 4);
+        for settled in tracker.settled() {
+            tracker.committed(&settled);
+        }
+        tracker.rewind(&topic(), 0).expect("the partition rewinds");
+        assert_eq!(seek_back(&tracker), [5], "4 is committed, 5 is not");
+    }
+
+    #[test]
+    fn a_record_pulled_ahead_of_the_seek_back_settles_into_nothing() {
+        let tracker = CommitTracker::default();
+        tracker.delivered(&topic(), 0, 4);
+        let replay = tracker.rewind(&topic(), 0).expect("the partition rewinds");
+        assert!(tracker.attention.take_rewind());
+
+        // The stream was already past the check when the window aborted.
+        let early = tracker.delivered(&topic(), 0, 5);
+        assert!(tracker.read_position(early).generation() < replay.generation());
+        assert_eq!(settle_in(&tracker, 5, early), None);
+        assert_eq!(tracker.stored_position(&topic(), 0), None);
+        assert_eq!(seek_back(&tracker), [4], "the stream is called again");
+
+        let replayed = tracker.delivered(&topic(), 0, 4);
+        assert_eq!(tracker.read_position(replayed), replay);
+        assert_eq!(settle_in(&tracker, 4, replayed), Some(4));
+    }
+
+    #[test]
+    fn a_partition_moved_from_outside_is_not_rewound() {
+        let tracker = CommitTracker::default();
+        assert_eq!(tracker.rewind(&topic(), 0), None, "nothing was delivered");
+        tracker.delivered(&topic(), 0, 4);
+        tracker.reposition(&topic(), 0);
+        tracker.delivered(&topic(), 0, 1);
+        assert_eq!(tracker.rewind(&topic(), 0), None, "the seek stands");
+
+        tracker.take_repositioned();
+        tracker.rewind(&topic(), 0).expect("the partition rewinds");
+        tracker.reposition(&topic(), 0);
+        assert_eq!(
+            seek_back(&tracker),
+            Vec::<i64>::new(),
+            "a later seek replaces the rewind"
+        );
+    }
+
+    #[test]
+    fn a_retried_offset_is_awaited_until_it_settles() {
+        let tracker = CommitTracker::default();
+        let slot = tracker.delivered(&topic(), 0, 4);
+        tracker.delivered(&topic(), 0, 5);
+        tracker.retried(slot, 4);
+        assert!(tracker.awaits_retry(&topic(), 0, 5));
+        assert!(!tracker.awaits_retry(&topic(), 0, 3));
+        settle(&tracker, 4);
+        assert!(!tracker.awaits_retry(&topic(), 0, 5));
+    }
+
+    #[test]
+    fn a_read_position_survives_its_text() {
+        let tracker = CommitTracker::default();
+        let read = tracker.read_position(tracker.delivered(&topic(), 0, 4));
+        assert_eq!(read.to_string().parse(), Ok(read));
+        for bad in ["", "1", "1.2", "x.2.3", "1.x.3", "1.2.x"] {
+            assert_eq!(bad.parse::<ReadPosition>(), Err(ParseReadPositionError));
+        }
     }
 
     #[test]

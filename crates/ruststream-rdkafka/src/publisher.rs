@@ -1002,6 +1002,42 @@ impl KafkaTransactionalPublisher {
         }
     }
 
+    /// Publishes `msg` into the open transaction, and never outside one: the EOS pipeline's
+    /// publish, whose window may abort while the record is on its way here.
+    pub(crate) async fn publish_in_transaction<'msg>(
+        &self,
+        msg: OutgoingMessage<'msg>,
+        options: Option<&KafkaOptions>,
+    ) -> KafkaOutcome<'msg> {
+        if let Err(error) = self.inner.state.ensure_open(msg.name()) {
+            return refused(error, msg);
+        }
+        if !self.is_open() {
+            return refused(self.no_transaction(), msg);
+        }
+        self.send_transactional(msg, options).await
+    }
+
+    /// Hands `msg` to the transactional producer, whose transaction the caller saw open.
+    async fn send_transactional<'msg>(
+        &self,
+        msg: OutgoingMessage<'msg>,
+        options: Option<&KafkaOptions>,
+    ) -> KafkaOutcome<'msg> {
+        match &self.inner.producer {
+            TxProducer::Kafka(producer) => {
+                send_via(producer, self.inner.queue_timeout, msg, options).await
+            }
+            #[cfg(feature = "testing")]
+            TxProducer::InProcess { cluster, id } => {
+                match produce_in_process(cluster, &msg, options, Some(id)) {
+                    Ok(()) => Ok(()),
+                    Err(error) => refused(error, msg),
+                }
+            }
+        }
+    }
+
     /// Adds consumed source offsets (and their group's metadata) to the open transaction, so
     /// they commit atomically with the records published into it. The EOS pipeline's commit
     /// path; must run between `begin_transaction` and `commit`.
@@ -1082,19 +1118,15 @@ impl Publisher for KafkaTransactionalPublisher {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        let producer = match &self.inner.producer {
-            TxProducer::Kafka(producer) => producer,
-            #[cfg(feature = "testing")]
-            TxProducer::InProcess { cluster, id } => {
-                let transaction = self.is_open().then_some(id);
-                return match produce_in_process(cluster, &msg, options, transaction) {
-                    Ok(()) => Ok(()),
-                    Err(error) => refused(error, msg),
-                };
-            }
-        };
         if self.is_open() {
-            return send_via(producer, self.inner.queue_timeout, msg, options).await;
+            return self.send_transactional(msg, options).await;
+        }
+        #[cfg(feature = "testing")]
+        if let TxProducer::InProcess { cluster, .. } = &self.inner.producer {
+            return match produce_in_process(cluster, &msg, options, None) {
+                Ok(()) => Ok(()),
+                Err(error) => refused(error, msg),
+            };
         }
         match self.inner.state.producer() {
             Ok(shared) => send_via(shared, self.inner.queue_timeout, msg, options).await,

@@ -57,7 +57,7 @@ hold it back. librdkafka's timer commits the stored position as usual.
 |---|---|---|---|
 | `ack` | Nothing: librdkafka stored the offset when it handed the record over | The offset settles and the stored position moves up | The offset settles; the pipeline commits it with its next window |
 | `drop` | Nothing, as for `ack` | The offset settles, as for `ack` | The offset settles, as for `ack` |
-| `retry()` | Refused (`AckError::Unsupported`) and logged: nothing brings the record back | The record is delivered again ahead of what is fetched next, and the position waits for it | The open window cannot commit: it aborts and is read again |
+| `retry()` | Refused (`AckError::Unsupported`) and logged: nothing brings the record back | The record is delivered again ahead of what is fetched next, and the position waits for it | The record is delivered again at once. If it had published into the open window, that window aborts and is read again whole |
 
 A rebalance or a [seek](../components/positions/seek.md) that moves a partition discards its tracked state. A settlement of a delivery
 read before the move changes nothing, because the partition's next reader starts from the committed

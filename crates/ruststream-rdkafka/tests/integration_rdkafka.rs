@@ -1284,10 +1284,9 @@ async fn eos_aborted_window_replays_without_output_duplicates() {
     publish(&broker, &input, b"first").await;
     publish(&broker, &input, b"second").await;
 
-    // A short transaction deadline keeps the stall-abort quick; the deadline also bounds
-    // init/commit, so the transaction coordinator is warmed up by the earlier tests.
+    // The transaction deadline is left at its default, which is longer than this test waits for a
+    // delivery: the retry has to abort the window, not the deadline.
     let pipeline = KafkaEosPublish::new(&pipeline_id)
-        .transaction_timeout(Duration::from_secs(5))
         .commit_interval(Duration::from_millis(50))
         .pair(&broker)
         .await
@@ -1304,8 +1303,7 @@ async fn eos_aborted_window_replays_without_output_duplicates() {
     let mut stream = Box::pin(subscriber.stream());
 
     // First pass: both deliveries publish into the window, but the second one requeues, so
-    // the window can never satisfy its settle condition: it aborts at the deadline and seeks
-    // back. The aborted copies stay invisible to read_committed readers.
+    // the window aborts at once and seeks back. The aborted copies stay invisible to read_committed readers.
     for expected in [b"first".as_slice(), b"second"] {
         let msg = next_message(&mut stream).await;
         assert_eq!(msg.payload(), expected);

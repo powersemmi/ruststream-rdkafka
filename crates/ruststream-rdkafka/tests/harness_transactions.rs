@@ -3,17 +3,28 @@
 
 #![cfg(feature = "testing")]
 
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruststream::runtime::{AppInfo, Ctx, DefaultSlot, HandlerOutcome, Out, RustStream};
+use futures::future::join_all;
+use ruststream::nonzero;
+use ruststream::runtime::{
+    AppInfo, Ctx, DefaultSlot, HandlerOutcome, Out, RustStream, SubscriberSettings as _,
+};
 use ruststream::subscriber;
 use ruststream::testing::TestApp;
 use ruststream::{OutSlot, Outgoing, OutgoingMessage, TransactionalPublisher};
-use ruststream_rdkafka::context::keys::Partition;
+use ruststream_rdkafka::context::KafkaContext;
+use ruststream_rdkafka::context::keys::{Partition, Source};
 use ruststream_rdkafka::{
-    Commit, EosReplies, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic, PartitionLanes,
+    Commit, EosReplies, EosWindow, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic,
+    KafkaTopics, PartitionLanes,
 };
 use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, sleep};
 
 /// The broker every app here runs on, configured as a service configures it.
 fn broker() -> KafkaBroker {
@@ -268,4 +279,297 @@ async fn a_transactional_producer_librdkafka_refuses_is_refused_at_startup() {
         refused.contains("`transactional.id` requires `enable.idempotence=true`"),
         "{refused}"
     );
+}
+
+// ------------------------------------------------------------ retries in an exactly-once window
+
+/// A unit of work that says how its own handling goes: how long a try takes, how much longer the
+/// first one hangs, how many tries fail before publishing anything, how many fail after, and
+/// whether the first one also publishes a record Kafka refuses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Outgoing)]
+struct Chunk {
+    id: u64,
+    work_ms: u64,
+    hangs_ms: u64,
+    fails_before_publish: u32,
+    fails_after_publish: u32,
+    refused_record: bool,
+}
+
+impl Chunk {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Outgoing)]
+struct Converted {
+    id: u64,
+}
+
+/// How many times each chunk was tried, held in typed app state.
+#[derive(Clone, Default)]
+struct Tries(Arc<Mutex<HashMap<u64, u32>>>);
+
+impl Tries {
+    /// The number of tries this chunk had before the one starting now.
+    fn next(&self, id: u64) -> u32 {
+        let mut tries = self.0.lock().expect("tries mutex poisoned");
+        let count = tries.entry(id).or_default();
+        *count += 1;
+        let earlier = *count - 1;
+        drop(tries);
+        earlier
+    }
+}
+
+#[subscriber(
+    KafkaTopics::new(["chunks", "other-chunks"])
+        .commit(Commit::Transactional("converter-1".to_owned()))
+)]
+async fn convert(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Tries>,
+    Ctx(source): Ctx<Source>,
+    Out(window): Out<impl EosWindow>,
+) -> HandlerOutcome {
+    let earlier = ctx.state().next(chunk.id);
+    let hangs_ms = if earlier == 0 { chunk.hangs_ms } else { 0 };
+    if chunk.work_ms + hangs_ms > 0 {
+        sleep(Duration::from_millis(chunk.work_ms + hangs_ms)).await;
+    }
+    if earlier < chunk.fails_before_publish {
+        return HandlerOutcome::retry();
+    }
+    let body = format!(r#"{{"id":{}}}"#, chunk.id);
+    let record = OutgoingMessage::new("converted", body.as_bytes());
+    if window.publish_paired(&source, record, None).await.is_err() {
+        return HandlerOutcome::retry();
+    }
+    if earlier == 0 && chunk.refused_record {
+        let refused = OutgoingMessage::new("not a topic", body.as_bytes());
+        // The handler overlooks the refusal and settles as if nothing happened.
+        window.publish_paired(&source, refused, None).await.ok();
+    }
+    if earlier < chunk.fails_before_publish + chunk.fails_after_publish {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// What a run of the converter over a set of chunks came to.
+struct Run {
+    /// The ids of the committed output, sorted.
+    converted: Vec<u64>,
+    /// How many times a handler was called.
+    calls: usize,
+    /// How long the whole run took on the test's clock.
+    took: Duration,
+}
+
+/// Runs the converter over chunks published together, each to its topic, with a transaction
+/// deadline far longer than any of these runs may take.
+// A test drives the app on its own task; the app's cold path carries no Send.
+#[allow(clippy::future_not_send)]
+async fn convert_all(pool: Pool, chunks: Vec<(&str, Chunk)>) -> Run {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(|()| async { Ok::<_, Infallible>(Tries::default()) })
+        .with_broker(broker(), |b| {
+            let mounted = match pool {
+                Pool::Any(count) => convert.workers(count),
+                Pool::ByPartition(count) => convert.workers_by_key(count),
+            };
+            b.include(mounted)
+                .out(
+                    DefaultSlot,
+                    KafkaEosPublish::new("converter-1").transaction_timeout(DEADLINE),
+                )
+                // A set of topics names where a deferred copy would go; these handlers defer none.
+                .out_retry(KafkaPublish::default())
+                .to("chunks.deferred")
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    let started = Instant::now();
+    let kafka = tb.broker::<KafkaBroker>();
+    let published = join_all(
+        chunks
+            .iter()
+            .map(|(topic, chunk)| kafka.message(chunk).to(*topic).publish()),
+    )
+    .await;
+    for outcome in published {
+        outcome.expect("the publish drives the reaction to a standstill");
+    }
+    let took = started.elapsed();
+    let mut converted: Vec<u64> = kafka
+        .published::<Converted>("converted")
+        .decoded()
+        .into_iter()
+        .map(|converted| converted.id)
+        .collect();
+    converted.sort_unstable();
+    let calls = kafka
+        .subscriber("chunks,other-chunks")
+        .received::<Chunk>()
+        .len();
+    tb.shutdown().await.expect("shutdown");
+    Run {
+        converted,
+        calls,
+        took,
+    }
+}
+
+/// The transaction deadline of these runs, which nothing but a hung handler may wait out.
+const DEADLINE: Duration = Duration::from_secs(50);
+
+/// Well under the deadline, and well over a few commit intervals.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// How the subscription spreads its deliveries over workers.
+#[derive(Debug, Clone, Copy)]
+enum Pool {
+    /// Any free worker takes the next delivery.
+    Any(NonZeroUsize),
+    /// A partition stays on one worker, in order.
+    ByPartition(NonZeroUsize),
+}
+
+const ONE_WORKER: Pool = Pool::Any(nonzero!(1));
+const FOUR_WORKERS: Pool = Pool::Any(nonzero!(4));
+
+const EVERY_POOL: [Pool; 3] = [ONE_WORKER, FOUR_WORKERS, Pool::ByPartition(nonzero!(4))];
+
+/// A delivery retried before it published anything comes back at once, with nothing else on the
+/// topic to carry it.
+#[tokio::test(start_paused = true)]
+async fn a_retry_before_any_publish_comes_back_on_an_idle_topic() {
+    let failing = Chunk {
+        fails_before_publish: 2,
+        ..Chunk::new(0)
+    };
+    let run = convert_all(ONE_WORKER, vec![("chunks", failing)]).await;
+    assert_eq!(run.converted, [0]);
+    assert_eq!(run.calls, 3, "two retries and the try that succeeded");
+    assert!(run.took < PROMPT, "took {:?}", run.took);
+}
+
+/// Deliveries of the partition that publish while an earlier one is being retried do not carry
+/// the committed position past it.
+#[tokio::test(start_paused = true)]
+async fn a_retry_before_any_publish_is_not_passed_by_its_partition() {
+    for pool in EVERY_POOL {
+        let failing = Chunk {
+            fails_before_publish: 1,
+            ..Chunk::new(0)
+        };
+        let mut chunks = vec![("chunks", failing)];
+        chunks.extend((1..6).map(|id| ("chunks", Chunk::new(id))));
+        let run = convert_all(pool, chunks).await;
+        assert_eq!(run.converted, [0, 1, 2, 3, 4, 5], "{pool:?}");
+        assert_eq!(run.calls, 7, "only the retried chunk runs twice, {pool:?}");
+        assert!(run.took < PROMPT, "took {:?}, {pool:?}", run.took);
+    }
+}
+
+/// Deliveries already queued on the lane ahead of the retried one publish once the commit
+/// interval is over. The window waits for the retried delivery and takes them in meanwhile:
+/// turned away until the next window, they would keep the retried one from its turn.
+#[tokio::test(start_paused = true)]
+async fn a_window_waiting_for_a_retry_keeps_its_lanes_moving() {
+    for pool in EVERY_POOL {
+        let working = |id, work_ms| Chunk {
+            work_ms,
+            ..Chunk::new(id)
+        };
+        let failing = Chunk {
+            fails_before_publish: 1,
+            ..working(0, 250)
+        };
+        let chunks = vec![
+            ("chunks", failing),
+            ("chunks", working(1, 0)),
+            ("chunks", working(2, 150)),
+            ("chunks", working(3, 150)),
+        ];
+        let run = convert_all(pool, chunks).await;
+        assert_eq!(run.converted, [0, 1, 2, 3], "{pool:?}");
+        assert_eq!(run.calls, 5, "only the retried chunk runs twice, {pool:?}");
+        assert!(run.took < PROMPT, "took {:?}, {pool:?}", run.took);
+    }
+}
+
+/// A window one of whose participants was retried aborts at once and replays: every output is
+/// committed once, the ones of another partition in the same window among them.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_a_publish_aborts_the_window_at_once() {
+    for pool in EVERY_POOL {
+        let failing = Chunk {
+            work_ms: 10,
+            fails_after_publish: 1,
+            ..Chunk::new(2)
+        };
+        let chunks = vec![
+            ("other-chunks", Chunk::new(0)),
+            ("chunks", Chunk::new(1)),
+            ("chunks", failing),
+            ("chunks", Chunk::new(3)),
+        ];
+        let run = convert_all(pool, chunks).await;
+        assert_eq!(run.converted, [0, 1, 2, 3], "{pool:?}");
+        assert!(run.took < PROMPT, "took {:?}, {pool:?}", run.took);
+    }
+}
+
+/// A delivery still running when its window aborts is read again with the window, so what the
+/// old run publishes afterwards is refused instead of being committed beside the new run's.
+#[tokio::test(start_paused = true)]
+async fn a_run_the_abort_left_behind_publishes_nothing() {
+    let failing = Chunk {
+        fails_after_publish: 1,
+        ..Chunk::new(0)
+    };
+    let long = Chunk {
+        work_ms: 400,
+        ..Chunk::new(1)
+    };
+    let chunks = vec![("chunks", failing), ("chunks", long)];
+    let run = convert_all(FOUR_WORKERS, chunks).await;
+    assert_eq!(run.converted, [0, 1]);
+    assert_eq!(run.calls, 4, "both chunks run again after the abort");
+    assert!(run.took < PROMPT, "took {:?}", run.took);
+}
+
+/// A window whose participant hangs waits out the deadline and is read again; the hung run
+/// publishes nothing when it wakes.
+#[tokio::test(start_paused = true)]
+async fn a_hung_delivery_holds_its_window_until_the_deadline() {
+    let hung = Chunk {
+        hangs_ms: 55_000,
+        ..Chunk::new(0)
+    };
+    let chunks = vec![("chunks", hung), ("chunks", Chunk::new(1))];
+    let run = convert_all(FOUR_WORKERS, chunks).await;
+    assert_eq!(run.converted, [0, 1]);
+    assert_eq!(run.calls, 4, "both chunks run again after the abort");
+    assert!(run.took > DEADLINE, "took {:?}", run.took);
+}
+
+/// A publish that fails poisons the window whatever the handler answers: the window aborts at
+/// once and is read again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_publish_aborts_the_window_at_once() {
+    let refused = Chunk {
+        refused_record: true,
+        ..Chunk::new(0)
+    };
+    let chunks = vec![("chunks", refused), ("chunks", Chunk::new(1))];
+    let run = convert_all(ONE_WORKER, chunks).await;
+    assert_eq!(run.converted, [0, 1]);
+    assert!(run.calls > 2, "the window is read again");
+    assert!(run.took < PROMPT, "took {:?}", run.took);
 }
