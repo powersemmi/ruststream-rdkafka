@@ -1039,7 +1039,10 @@ async fn abort_window(inner: &PipelineInner) {
         .lock()
         .expect("window mutex poisoned")
         .supersede(reads);
-    if let Err(err) = inner.publisher.abort().await {
+    // A commit that failed has already closed its transaction.
+    if let Err(err) = inner.publisher.abort().await
+        && !matches!(err, KafkaError::NoTransaction { .. })
+    {
         error!(
             target: "ruststream_rdkafka",
             error = %err,
