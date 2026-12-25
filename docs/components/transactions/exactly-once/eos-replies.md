@@ -22,6 +22,10 @@ A delivery is acknowledged although its reply was not published, so where one of
   The replies of a batch take `.batch_transform(EosReplies)`; `for_batch(EosReplies)` builds, but names no source.
 - A subscription in another commit mode fails the same way, and the error names the commit mode.
 
+Which subscription such a reply came from is unknown to the pipeline, so from that failure until the service restarts no pipeline of the `KafkaBroker` commits without a publish.
+The offsets of records that publish nothing wait for a window of their pipeline that publishes, which carries them, or for the restart, which delivers them again.
+None of those records is lost.
+
 The two ids have to agree as well.
 A reply from a subscription whose `Commit::Transactional` names another pipeline id is refused at its first record.
 That delivery is held: the subscription's committed offset does not pass it, and nothing behind it in its partition is published.

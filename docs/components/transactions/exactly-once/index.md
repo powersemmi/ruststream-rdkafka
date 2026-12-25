@@ -13,6 +13,7 @@ import TabItem from '@theme/TabItem';
 It is the consume-transform-produce shape of Kafka (KIP-447), named `EosPublish` in the prelude.
 [`KafkaEosPublish::new`](api:ruststream_rdkafka::KafkaEosPublish::new) takes the pipeline id, which is also the producer's [transactional id](../index.md).
 Each source subscription names the same id in [`Commit::Transactional`](api:ruststream_rdkafka::Commit::Transactional): its consumer stops committing on its own, and the pipeline commits its offsets.
+The id needs a publisher that names it: without one the offsets are not committed, and the records are read again after a restart.
 One pipeline serves every lane of a `workers(n, by_key)` pool: publishes join the open transaction concurrently, and only the commit is exclusive.
 Naming one id in several places of a service, on several handlers, slots or replies, shares one pipeline: one producer and one window.
 Every such place gives the same commit interval, transaction timeout and queue timeout, or the start refuses them with `KafkaError::InvalidOptions`.

@@ -26,7 +26,7 @@ use crate::batch::Arm;
 use crate::batch::Refill;
 use crate::broker::ConnState;
 use crate::convert;
-use crate::eos::{EOS_SOURCE_HEADER, encode_source};
+use crate::eos::{self, EOS_SOURCE_HEADER, encode_source};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
@@ -432,6 +432,8 @@ impl Drop for KafkaSubscriber {
     /// holds the consumer open, and the group hands their records to the partition's next owner.
     fn drop(&mut self) {
         self.tracker.attention.close();
+        // Ahead of the consumer's release below: the commit needs it in the group.
+        eos::farewell(&self.tracker, &self.commit, &self.topic);
         // A subscription closed before its stream started leaves the group rather than being
         // kept in it.
         match &self.source {
