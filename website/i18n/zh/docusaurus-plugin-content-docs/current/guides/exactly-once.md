@@ -127,6 +127,8 @@ Kafka 事务让一组记录同时变得可见。
 [`per_partition`](../components/transactions/per-partition.md) 让这个 id 成为基础名：`invoice` 的发布者使用 `invoicing-1-p0`、`invoicing-1-p1` 等 id。
 
 [`EosPublish::new("enrichment-1")`](api:ruststream_rdkafka::KafkaEosPublish::new) 就是流水线，它的 id 正是订阅的提交模式所指定的那个。
+服务中在多处使用同一个 id（多个槽位或回复）时，它们共用一条流水线：同一个生产者、同一个窗口。
+这些地方的设置必须一致，否则服务启动时会拒绝。
 [`EosReplies`](../components/transactions/exactly-once/eos-replies.md) 把每次投递的来源位置带到它的回复上，流水线靠它把两者配对。
 没有它，第一个回复会失败，而不是在事务之外发出。
 

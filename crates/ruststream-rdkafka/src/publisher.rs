@@ -699,6 +699,20 @@ pub struct KafkaTransactionalPublish {
 }
 
 impl KafkaTransactionalPublish {
+    /// The configuration of this policy's producer on the connection `state`.
+    pub(crate) fn producer_config(&self, state: &ConnState) -> ClientConfig {
+        let mut config = state.producer_config().clone();
+        config.set("transactional.id", &self.id);
+        if let Some(timeout) = self.transaction_timeout {
+            config.set("transaction.timeout.ms", timeout.as_millis().to_string());
+        }
+        config
+    }
+
+    pub(crate) const fn queue_timeout_setting(&self) -> Option<Duration> {
+        self.queue_timeout
+    }
+
     /// See [`KafkaPublish::queue_timeout`].
     pub const fn queue_timeout(mut self, timeout: Duration) -> Self {
         self.queue_timeout = Some(timeout);
@@ -886,11 +900,7 @@ pub(crate) async fn open_transactional(
     policy: &KafkaTransactionalPublish,
 ) -> Result<KafkaTransactionalPublisher, KafkaError> {
     state.ensure_open(policy.id())?;
-    let mut config = state.producer_config().clone();
-    config.set("transactional.id", policy.id());
-    if let Some(timeout) = policy.transaction_timeout {
-        config.set("transaction.timeout.ms", timeout.as_millis().to_string());
-    }
+    let config = policy.producer_config(state);
     #[cfg(feature = "testing")]
     if let Some(cluster) = state.in_process() {
         // The configuration is validated as the live producer's creation would validate it, and
@@ -1556,6 +1566,10 @@ impl KafkaTransactionalPublisher {
     }
 
     /// The transaction's own time, the native `transaction.timeout.ms`.
+    pub(crate) fn queue_timeout(&self) -> Option<Duration> {
+        self.inner.queue_timeout
+    }
+
     pub(crate) fn transaction_time(&self) -> Duration {
         self.inner.transaction_time
     }
