@@ -825,7 +825,7 @@ impl TrackingContext {
             &self.tracker,
             partitions,
             &position,
-            self.startup.repeat_deadline(),
+            self.startup.repeat_deadlines().any,
         ) {
             // A callback can return nothing, so the failure travels to the subscriber instead:
             // reading from the group's committed position when the mount site named another one

@@ -59,6 +59,26 @@ fn notice(watch: &TopicWatch, partitions: &TopicPartitionList) {
 )]
 const fn notice(_watch: &TopicWatch, _partitions: &TopicPartitionList) {}
 
+/// Until when an opening subscription repeats the reads of its start positions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartDeadlines {
+    /// For every request the cluster answered with a retriable error.
+    pub(crate) any: Instant,
+    /// For the group's committed offsets when they go unanswered, which an open transaction
+    /// holding them does: never earlier than `any`.
+    pub(crate) unanswered_offsets: Instant,
+}
+
+impl StartDeadlines {
+    /// One limit for every request.
+    pub(crate) const fn single(until: Instant) -> Self {
+        Self {
+            any: until,
+            unanswered_offsets: until,
+        }
+    }
+}
+
 /// How long one request resolving start positions waits for the cluster.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -105,7 +125,7 @@ pub(crate) fn resolve_starts<C>(
     list: &mut TopicPartitionList,
     remembered: &HashMap<PartitionKey, Offset>,
     reset: Reset,
-    deadline: Instant,
+    deadlines: StartDeadlines,
 ) -> Result<(), RdKafkaError>
 where
     C: Consumer<TrackingContext>,
@@ -116,10 +136,28 @@ where
             unresolved.add_partition(element.topic(), element.partition());
         }
     }
+    // The log ends are repeated until `any`, unless the offsets were waited for past it.
+    let mut ends_until = deadlines.any;
     if unresolved.count() > 0 {
-        let committed = retrying(deadline, || {
-            consumer.committed_offsets(unresolved.clone(), RESOLVE_TIMEOUT)
-        })?;
+        let committed = retrying_until(
+            |err| {
+                if is_unanswered(err) {
+                    deadlines.unanswered_offsets
+                } else {
+                    deadlines.any
+                }
+            },
+            || {
+                let answered = consumer.committed_offsets(unresolved.clone(), RESOLVE_TIMEOUT);
+                if answered.as_ref().is_err_and(is_unanswered) {
+                    consumer.context().startup.lock().offsets_unanswered = true;
+                }
+                answered
+            },
+        )?;
+        if Instant::now() >= deadlines.any {
+            ends_until = deadlines.unanswered_offsets;
+        }
         for element in committed.elements() {
             let key = (element.topic().to_owned(), element.partition());
             let start = match element.offset() {
@@ -144,7 +182,7 @@ where
         }
     }
     if ends.count() > 0 {
-        let resolved = retrying(deadline, || {
+        let resolved = retrying(ends_until, || {
             let resolved = consumer.offsets_for_times(ends.clone(), RESOLVE_TIMEOUT)?;
             for element in resolved.elements() {
                 element.error()?;
@@ -168,18 +206,32 @@ where
 /// pausing between repeats with a backoff that doubles up to [`MAX_BACKOFF`].
 pub(crate) fn retrying<Answer>(
     deadline: Instant,
+    request: impl FnMut() -> Result<Answer, RdKafkaError>,
+) -> Result<Answer, RdKafkaError> {
+    retrying_until(|_| deadline, request)
+}
+
+/// [`retrying`], with a deadline that depends on the error `request` failed with.
+fn retrying_until<Answer>(
+    deadline: impl Fn(&RdKafkaError) -> Instant,
     mut request: impl FnMut() -> Result<Answer, RdKafkaError>,
 ) -> Result<Answer, RdKafkaError> {
     let mut backoff = FIRST_BACKOFF;
     loop {
         match request() {
-            Err(err) if is_retriable(&err) && Instant::now() + backoff < deadline => {
+            Err(err) if is_retriable(&err) && Instant::now() + backoff < deadline(&err) => {
                 thread::sleep(backoff);
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
             answered => return answered,
         }
     }
+}
+
+/// Whether the client gave up on an answer, which is all it says of offsets an open transaction
+/// holds.
+fn is_unanswered(err: &RdKafkaError) -> bool {
+    err.rdkafka_error_code() == Some(RDKafkaErrorCode::OperationTimedOut)
 }
 
 /// Whether `err` is one the cluster answers while it moves partition leaders or group
@@ -230,6 +282,9 @@ struct Kept {
     /// What the consumer last reported while the subscription waited, for the error a wait that
     /// runs out names.
     last_error: Option<String>,
+    /// Set once a read of the group's committed offsets ran out of time, which is all the client
+    /// says while a transaction holds them.
+    offsets_unanswered: bool,
 }
 
 /// A group subscription's state before its stream starts; see the module documentation.
@@ -250,7 +305,7 @@ pub(crate) struct Startup {
     watch: TopicWatch,
     /// Until when the wait in `subscribe` lasts, which also bounds the repeats of a start-position
     /// read the cluster answered with a retriable error while the subscription opens.
-    deadline: Instant,
+    deadlines: StartDeadlines,
 }
 
 impl std::fmt::Debug for Startup {
@@ -264,12 +319,12 @@ impl std::fmt::Debug for Startup {
 
 impl Startup {
     /// A group subscription to `names`, kept until its stream starts, and the wait for its first
-    /// assignment, which lasts until `deadline`.
+    /// assignment, which lasts until `deadlines`.
     pub(crate) fn kept(
         names: &[String],
         reset: Reset,
         watch: TopicWatch,
-        deadline: Instant,
+        deadlines: StartDeadlines,
     ) -> (Self, oneshot::Receiver<Opened>) {
         let (opened, wait) = oneshot::channel();
         let startup = Self {
@@ -281,6 +336,7 @@ impl Startup {
                 starts: HashMap::new(),
                 waker: None,
                 last_error: None,
+                offsets_unanswered: false,
             }),
             reset,
             literals: names
@@ -290,7 +346,7 @@ impl Startup {
                 .collect(),
             patterns: names.iter().any(|name| name.starts_with('^')),
             watch,
-            deadline,
+            deadlines,
         };
         (startup, wait)
     }
@@ -306,12 +362,13 @@ impl Startup {
                 starts: HashMap::new(),
                 waker: None,
                 last_error: None,
+                offsets_unanswered: false,
             }),
             reset: Reset::Latest,
             literals: Vec::new(),
             patterns: false,
             watch: TopicWatch::default(),
-            deadline: Instant::now(),
+            deadlines: StartDeadlines::single(Instant::now()),
         }
     }
 
@@ -326,12 +383,17 @@ impl Startup {
     /// Until when a read of start positions the cluster answered with a retriable error is
     /// repeated: the end of the wait in `subscribe` while the subscription opens, and no repeat
     /// once it has started, since a started one reads inside the poll of its stream.
-    pub(crate) fn repeat_deadline(&self) -> Instant {
+    pub(crate) fn repeat_deadlines(&self) -> StartDeadlines {
         if self.lock().opened.is_some() {
-            self.deadline
+            self.deadlines
         } else {
-            Instant::now()
+            StartDeadlines::single(Instant::now())
         }
+    }
+
+    /// Whether a read of the group's committed offsets ran out of time.
+    pub(crate) fn offsets_unanswered(&self) -> bool {
+        self.lock().offsets_unanswered
     }
 
     /// What the consumer last reported while the subscription waited.
@@ -361,8 +423,8 @@ impl Startup {
             (kept.released, kept.starts.clone())
         };
         // A started subscription leaves to librdkafka what a refused read leaves unresolved.
-        let deadline = self.repeat_deadline();
-        if let Err(err) = resolve_starts(consumer, partitions, &remembered, self.reset, deadline) {
+        let deadlines = self.repeat_deadlines();
+        if let Err(err) = resolve_starts(consumer, partitions, &remembered, self.reset, deadlines) {
             let reason = format!("the start positions of its partitions could not be read: {err}");
             let opened = self.lock().opened.take();
             if let Some(opened) = opened {
@@ -616,7 +678,55 @@ pub(crate) fn keep(cart: &Cart) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use rdkafka::consumer::BaseConsumer;
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
     use super::*;
+    use crate::tracker::CommitTracker;
+
+    /// The committed offsets are answered only after `any` has passed, and the first reads of the
+    /// log's ends meet a leader that moved: they are repeated until the later deadline.
+    #[test]
+    fn ends_are_repeated_when_the_offsets_were_waited_for_beyond_any() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("waited", 1, 1).expect("topic");
+        let consumer: BaseConsumer<TrackingContext> = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", "waited-group")
+            .create_with_context(TrackingContext::new(
+                Arc::new(CommitTracker::default()),
+                "waited",
+                Startup::released(),
+            ))
+            .expect("consumer");
+        cluster.request_errors(
+            RDKafkaApiKey::ListOffsets,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION; 3],
+        );
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(1))
+            .expect("delay");
+        let mut list = TopicPartitionList::new();
+        list.add_partition("waited", 0);
+        let now = Instant::now();
+
+        resolve_starts(
+            &consumer,
+            &mut list,
+            &HashMap::new(),
+            Reset::Latest,
+            StartDeadlines {
+                any: now + Duration::from_millis(500),
+                unanswered_offsets: now + Duration::from_secs(60),
+            },
+        )
+        .expect("the ends are read once the leader settles");
+
+        assert_eq!(list.elements()[0].offset(), Offset::Offset(0));
+    }
 
     fn refused(code: RDKafkaErrorCode) -> RdKafkaError {
         RdKafkaError::MetadataFetch(code)

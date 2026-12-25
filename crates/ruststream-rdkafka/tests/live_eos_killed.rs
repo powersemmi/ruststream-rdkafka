@@ -14,12 +14,19 @@ use std::num::NonZeroUsize;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use rdkafka::consumer::BaseConsumer;
-use rdkafka::{Message as _, Offset};
+use rdkafka::consumer::{BaseConsumer, Consumer as _};
+use rdkafka::producer::{BaseProducer, Producer as _};
+use rdkafka::{ClientConfig, Message as _, Offset, TopicPartitionList};
 use ruststream::runtime::{App, AppInfo, RustStream, SubscriberSettings as _};
-use ruststream_rdkafka::{Commit, KafkaBroker, KafkaEosPublish, KafkaTopic, StartOffset};
+use ruststream::{
+    Broker as _, ConnectedBroker as _, OutgoingMessage, Publisher as _, TransactionalPublisher as _,
+};
+use ruststream_rdkafka::{
+    Commit, KafkaBroker, KafkaEosPublish, KafkaPublish as Publish, KafkaTopic, StartOffset,
+};
 use tokio::task;
 use tokio::time::timeout;
 
@@ -33,13 +40,13 @@ use crate::live_eos_commit::{
 const VICTIM: &str = "RUSTSTREAM_KILLED_SERVICE";
 /// How long the output is watched after the last input's result came.
 const SETTLED: Duration = Duration::from_secs(3);
-/// The transactions' own time, `transaction.timeout.ms`.
-const TRANSACTION_TIME: &str = "10000";
-/// How long a successor may take to start. Its subscription is assigned once the offsets the
-/// killed service sent into its transaction are settled, and it opens ahead of the pipeline that
-/// would fence that transaction, so the coordinator aborts it: after its time, at the next pass of
-/// the cluster's cleanup, which the stand runs once a minute.
-const TAKEOVER: Duration = Duration::from_secs(100);
+/// How long a successor may take to start and answer the last input. Both instances run with the
+/// client's and the broker's default times: the killed service leaves a transaction of a minute
+/// behind it, and the successor does not sit it out.
+const TAKEOVER: Duration = Duration::from_secs(20);
+/// How long the run of a successor is left to report its own failure to start, past which it is
+/// taken for hung.
+const HUNG: Duration = Duration::from_secs(90);
 
 /// What one instance of the service is told.
 struct Names {
@@ -65,9 +72,7 @@ fn service(names: Names) -> impl App {
         seeker: Arc::default(),
         refusals: Arc::default(),
     };
-    let broker = KafkaBroker::new([names.address])
-        .assignment_timeout(TAKEOVER)
-        .producer_config("transaction.timeout.ms", TRANSACTION_TIME);
+    let broker = KafkaBroker::new([names.address]);
     RustStream::new(AppInfo::new("forwarder", "0.0.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(state))
         .with_broker(broker, |b| {
@@ -210,7 +215,7 @@ async fn kill_and_replace(url: &str, test: &str, applied: bool) -> (Vec<u64>, Of
         .await
         .expect("reader task");
     };
-    timeout(TAKEOVER + LIMIT, App::run_until(service(names(url)), watch))
+    timeout(HUNG, App::run_until(service(names(url)), watch))
         .await
         .expect("the successor stops within the limit")
         .expect("run");
@@ -247,4 +252,180 @@ async fn a_kill_before_the_commit_reached_the_broker_loses_and_doubles_nothing()
     let (ids, committed) = kill_and_replace(&url, test, false).await;
     assert_eq!(ids, [0, 1, 2, 3]);
     assert_eq!(committed, Offset::Offset(4));
+}
+
+/// How long the subscription of the test below is given to open: longer than one unanswered read
+/// of the group's offsets, shorter than the transaction that holds them.
+const HELD_START: Duration = Duration::from_secs(15);
+
+/// A transaction left under an id the service does not know keeps the group's offsets unread, and
+/// the start that waits for them says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_held_by_a_transaction_of_another_id_names_the_reason() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, group) = (unique("held-in"), unique("held-group"));
+    create_topic(&url, &input).await;
+    let (holder, consumer) = holding_transaction(&url, &input, &group);
+
+    let connected = KafkaBroker::new([url.as_str()])
+        .assignment_timeout(HELD_START)
+        .connect()
+        .await
+        .expect("connect");
+    let refused = connected
+        .subscribe_with(
+            KafkaTopic::new(input)
+                .group(group)
+                .commit(Commit::Transactional(unique("held-pipeline"))),
+        )
+        .await
+        .expect_err("the group's offsets are held")
+        .to_string();
+    holder.abort_transaction(LIMIT).expect("abort");
+    drop(consumer);
+    connected.shutdown().await.expect("shutdown");
+
+    for said in [
+        "within 15s",
+        "an open transaction holds offsets of the group",
+        "raise `assignment_timeout` above that transaction's time",
+        "start again once the cluster has ended it",
+    ] {
+        assert!(refused.contains(said), "{said:?} is missing: {refused}");
+    }
+}
+
+/// How long the transaction of the test below stays open: past the default limit of a start, and
+/// within the longer one an exactly-once subscription gives offsets that go unanswered under the
+/// default transaction time.
+const HELD_PAST_DEFAULT: Duration = Duration::from_secs(65);
+
+/// A transaction left under an id the service does not know, which ends after the default limit of
+/// a start has passed, is waited for by a service that set no limit of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_outlasts_a_transaction_of_another_id() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, group) = (unique("outlasted-in"), unique("outlasted-group"));
+    create_topic(&url, &input).await;
+    let (holder, consumer) = holding_transaction(&url, &input, &group);
+
+    let connected = KafkaBroker::new([url.as_str()])
+        .connect()
+        .await
+        .expect("connect");
+    // Stands for the coordinator, whose own pass may come a minute after the transaction's time.
+    let ends = task::spawn_blocking(move || {
+        thread::sleep(HELD_PAST_DEFAULT);
+        holder.abort_transaction(LIMIT).expect("abort");
+        drop(consumer);
+    });
+    let subscriber = connected
+        .subscribe_with(
+            KafkaTopic::new(input)
+                .group(group)
+                .commit(Commit::Transactional(unique("outlasted-pipeline"))),
+        )
+        .await;
+    ends.await.expect("the transaction ends");
+    let subscriber = subscriber.expect("the start outlasts the transaction");
+    drop(subscriber);
+    connected.shutdown().await.expect("shutdown");
+}
+
+/// A producer whose open transaction holds offsets of `group` on `input`, with the consumer whose
+/// membership it sent them as.
+fn holding_transaction(url: &str, input: &str, group: &str) -> (BaseProducer, BaseConsumer) {
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .set("group.id", group)
+        .create()
+        .expect("consumer");
+    let holder: BaseProducer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .set("transactional.id", unique("held-by"))
+        // The coordinator leaves it open for as long as the tests hold it.
+        .set("transaction.timeout.ms", "300000")
+        .create()
+        .expect("producer");
+    holder.init_transactions(LIMIT).expect("init");
+    holder.begin_transaction().expect("begin");
+    let mut offsets = TopicPartitionList::new();
+    offsets
+        .add_partition_offset(input, 0, Offset::Offset(0))
+        .expect("offset");
+    let metadata = consumer.group_metadata().expect("group metadata");
+    holder
+        .send_offsets_to_transaction(&offsets, &metadata, LIMIT)
+        .expect("offsets sent");
+    (holder, consumer)
+}
+
+/// A subscription of a pipeline whose producer is already at work ends nothing: the producer's
+/// open transaction commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_does_not_fence_its_pipelines_producer() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, output) = (unique("beside-in"), unique("beside-out"));
+    create_topic(&url, &input).await;
+    create_topic(&url, &output).await;
+    let pipeline = unique("beside-pipeline");
+
+    let connected = KafkaBroker::new([url.as_str()])
+        .connect()
+        .await
+        .expect("connect");
+    let publisher = connected
+        .transactional_publisher(Publish::default().transactional_id(&*pipeline))
+        .await
+        .expect("publisher");
+    publisher.begin_transaction().await.expect("begin");
+    publisher
+        .publish(OutgoingMessage::new(&output, b"one".as_slice()), None)
+        .await
+        .expect("publish");
+    let subscriber = connected
+        .subscribe_with(
+            KafkaTopic::new(input)
+                .group(unique("beside-group"))
+                .commit(Commit::Transactional(pipeline)),
+        )
+        .await
+        .expect("subscribe");
+    publisher.commit().await.expect("commit");
+    drop(subscriber);
+    connected.shutdown().await.expect("shutdown");
+}
+
+/// A message or socket time longer than the default transaction time is legal where the pipeline's
+/// policy gives its transactions a longer one, and the subscription opens under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_opens_under_a_message_time_longer_than_a_transaction() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let input = unique("long-message-in");
+    create_topic(&url, &input).await;
+
+    let connected = KafkaBroker::new([url.as_str()])
+        .producer_config("message.timeout.ms", "120000")
+        .producer_config("socket.timeout.ms", "70000")
+        .connect()
+        .await
+        .expect("connect");
+    let subscriber = connected
+        .subscribe_with(
+            KafkaTopic::new(input)
+                .group(unique("long-message-group"))
+                .commit(Commit::Transactional(unique("long-message-pipeline"))),
+        )
+        .await
+        .expect("subscribe");
+    drop(subscriber);
+    connected.shutdown().await.expect("shutdown");
 }

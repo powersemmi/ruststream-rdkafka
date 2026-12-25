@@ -12,13 +12,13 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::ConsumerGroupMetadata;
 use rdkafka::error::KafkaError as ClientError;
-use rdkafka::producer::{FutureProducer, FutureRecord, Producer as _};
+use rdkafka::producer::{BaseProducer, FutureProducer, FutureRecord, Producer as _};
 use rdkafka::util::Timeout;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -858,13 +858,21 @@ pub(crate) async fn open_transactional(
     }
     let producer: FutureProducer = config.create().map_err(KafkaError::publish)?;
     let transaction_time = transaction_time(&config)?;
+    // Held until the producer is initialized: a subscription of this id's pipeline that opens now
+    // waits, and then leaves the id alone. The blocking call owns the guard, so that a caller
+    // that goes away leaves the id locked until the call has ended.
+    let mut taken = state.taken_id(policy.id()).lock_owned().await;
     // init_transactions blocks (it fences earlier producers with this id), so it runs on the
     // blocking pool. librdkafka documents twice the transaction's time as its own limit for it.
     let init = producer.clone();
-    task::spawn_blocking(move || init.init_transactions(transaction_time.saturating_mul(2)))
-        .await
-        .map_err(|err| KafkaError::Publish(Box::new(err)))?
-        .map_err(KafkaError::publish)?;
+    task::spawn_blocking(move || {
+        init.init_transactions(transaction_time.saturating_mul(2))?;
+        *taken = true;
+        Ok::<_, ClientError>(())
+    })
+    .await
+    .map_err(|err| KafkaError::Publish(Box::new(err)))?
+    .map_err(KafkaError::publish)?;
     Ok(KafkaTransactionalPublisher::with(
         state,
         TxProducer::Kafka(producer),
@@ -873,9 +881,43 @@ pub(crate) async fn open_transactional(
     ))
 }
 
+/// Ends what earlier producers of the transactional `id` left behind, once per connection: a
+/// producer of the id is initialized, which aborts their open transaction, and dropped. It is
+/// not the pipeline's: that one's configuration carries its policy's transaction time, which has
+/// to be set when it is created and is not known here.
+// The guard is not dropped early: the blocking call takes it over.
+#[allow(clippy::significant_drop_tightening)]
+pub(crate) async fn end_left_behind(
+    state: &ConnState,
+    id: &str,
+    deadline: StdInstant,
+) -> Result<(), KafkaError> {
+    let mut taken = state.taken_id(id).lock_owned().await;
+    if *taken {
+        return Ok(());
+    }
+    let mut config = state.producer_config().clone();
+    config.set("transactional.id", id);
+    // It sends nothing, and a message or socket time the pipeline's own transaction time allows
+    // would be refused beside the default one.
+    config.remove("message.timeout.ms");
+    config.remove("delivery.timeout.ms");
+    config.remove("socket.timeout.ms");
+    let left = deadline.saturating_duration_since(StdInstant::now());
+    task::spawn_blocking(move || {
+        let producer: BaseProducer = config.create()?;
+        producer.init_transactions(left)?;
+        *taken = true;
+        Ok::<_, ClientError>(())
+    })
+    .await
+    .map_err(|err| KafkaError::Publish(Box::new(err)))?
+    .map_err(KafkaError::publish)
+}
+
 /// How long the cluster lets one transaction of a producer built from `config` live: its
 /// `transaction.timeout.ms`, the client's default when unset.
-fn transaction_time(config: &ClientConfig) -> Result<Duration, KafkaError> {
+pub(crate) fn transaction_time(config: &ClientConfig) -> Result<Duration, KafkaError> {
     let native = config.create_native_config().map_err(KafkaError::publish)?;
     let millis = native
         .get("transaction.timeout.ms")

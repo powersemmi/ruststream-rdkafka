@@ -562,6 +562,14 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
 ///    that publishes through a slot names the delivery with the
 ///    [`source`](EosPublishSteps::source) step.
 ///
+/// A subscription of the pipeline ends the transaction a killed instance left open under the same
+/// id before it waits for its offsets; one left under another id holds the start until the cluster
+/// ends it. Its start then waits for the cluster: by default for the transaction time of the
+/// broker's configuration and 15 seconds more, and at least for a minute. A start that runs out of
+/// it fails, and so does one under a shorter
+/// [`assignment_timeout`](crate::KafkaBroker::assignment_timeout): raise that above the
+/// transaction's time, or start again once the transaction has ended.
+///
 /// # Examples
 ///
 /// ```
