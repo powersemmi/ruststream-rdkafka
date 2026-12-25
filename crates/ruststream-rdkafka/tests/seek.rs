@@ -1,7 +1,8 @@
 //! Where a subscription is moved to, against librdkafka's mock cluster: a position held for a
-//! member that has no partition yet.
+//! member that has no partition yet, and a seek the cluster takes for some partitions only.
 //!
-//! The same scenarios run against a real Kafka too, from `live_subscription_start`.
+//! The scenarios about a held position run against a real Kafka too, from
+//! `live_subscription_start`.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -209,4 +210,60 @@ async fn a_seek_survives_an_empty_assignment() {
 async fn start_at_survives_an_empty_assignment() {
     let cluster = cluster("waiting-start-at", 1);
     start_at_waits_for_a_partition(&cluster.bootstrap_servers(), "waiting-start-at").await;
+}
+
+/// One partition of two is stopped (its position is out of range and `auto.offset.reset` is
+/// `error`), so a seek moves the other one only. The error names the one that stayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_seek_names_the_partition_that_stayed() {
+    const TOPIC: &str = "partly-moved";
+    const OUT_OF_RANGE: i64 = 100_000;
+
+    let cluster = cluster(TOPIC, 2);
+    let bootstrap = cluster.bootstrap_servers();
+    let broker = connected(&bootstrap, HOLDER).await;
+    publish(&broker, TOPIC, 40).await;
+    commit(&bootstrap, TOPIC, 2, 0);
+
+    let mut subscriber = broker
+        .subscribe_with(member_of(TOPIC).config("auto.offset.reset", "error"))
+        .await
+        .expect("subscribe");
+    let seeker = subscriber.seeker();
+    {
+        let mut stream = std::pin::pin!(subscriber.stream());
+        let held = timeout(WAIT, stream.next())
+            .await
+            .expect("a record")
+            .expect("the stream is open")
+            .expect("a record");
+        let stopped = 1 - held.partition();
+        seeker
+            .seek(KafkaPosition::offset(stopped, OUT_OF_RANGE))
+            .await
+            .expect("an offset past the log is taken");
+        while timeout(WAIT, stream.next())
+            .await
+            .expect("the partition stops")
+            .expect("the stream is open")
+            .is_ok()
+        {}
+
+        let refused = seeker
+            .seek(KafkaPosition::earliest())
+            .await
+            .expect_err("a stopped partition does not move")
+            .to_string();
+        assert!(
+            refused.contains(&format!("{TOPIC}[{stopped}]")),
+            "{refused}",
+        );
+        assert!(
+            !refused.contains(&format!("{TOPIC}[{}]", held.partition())),
+            "{refused}",
+        );
+        assert!(refused.contains("may have moved already"), "{refused}");
+    }
+    drop(subscriber);
+    broker.shutdown().await.expect("shutdown");
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::error::RDKafkaErrorCode;
+use rdkafka::error::{KafkaError as RdKafkaError, RDKafkaErrorCode};
 use rdkafka::{Offset, TopicPartitionList};
 use ruststream::{Seeker, Str};
 use tokio::task;
@@ -405,7 +405,8 @@ impl Seeker for KafkaSeeker {
     /// Returns [`KafkaError::Closed`] once the broker the subscription was opened on has shut
     /// down, [`KafkaError::InvalidOptions`] when the position names no partition among the ones
     /// this consumer holds and [`KafkaError::Consume`] when librdkafka rejects the reposition or
-    /// the timestamp lookup fails.
+    /// the timestamp lookup fails. When librdkafka refuses some partitions, the error names them,
+    /// and the others may have moved already. A seek that ran out of time may still take effect.
     ///
     /// # Cancel safety
     ///
@@ -479,10 +480,39 @@ where
     let outcome = consumer
         .seek_partitions(targets.clone(), SEEK_TIMEOUT)
         .map_err(KafkaError::consume)?;
-    for element in outcome.elements() {
-        element.error().map_err(KafkaError::consume)?;
-    }
+    refused_of(&outcome)?;
     Ok(targets)
+}
+
+/// Some partitions of a seek did not move, each named with what librdkafka answered for it.
+#[derive(Debug, thiserror::Error)]
+#[error("seek refused for {refused}; the other partitions may have moved already")]
+struct SeekRefused {
+    refused: String,
+    #[source]
+    first: RdKafkaError,
+}
+
+/// Fails with every partition of a seek's `outcome` that librdkafka refused to move.
+fn refused_of(outcome: &TopicPartitionList) -> Result<(), KafkaError> {
+    let mut refused = Vec::new();
+    let mut first = None;
+    for element in outcome.elements() {
+        if let Err(err) = element.error() {
+            refused.push(format!(
+                "{}[{}]: {err}",
+                element.topic(),
+                element.partition()
+            ));
+            first.get_or_insert(err);
+        }
+    }
+    first.map_or(Ok(()), |first| {
+        Err(KafkaError::Consume(Box::new(SeekRefused {
+            refused: refused.join(", "),
+            first,
+        })))
+    })
 }
 
 /// Writes `to` into an assignment the group has just handed over, before librdkafka takes it, so
