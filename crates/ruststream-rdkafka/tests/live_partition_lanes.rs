@@ -9,7 +9,6 @@
 
 use std::fmt::{Debug, Display};
 use std::process;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
@@ -22,11 +21,9 @@ use ruststream::{OutgoingMessage, PublishMessageError};
 use ruststream_rdkafka::PARTITION_KEY_HEADER;
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
 
 use crate::live;
+use crate::live_eos_replies::global_log;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -36,67 +33,16 @@ const KEYS: [&str; 2] = ["invoice-4", "invoice-1"];
 /// The order whose handler leaves its lane's transaction open, so that lane stays broken.
 const HELD_OPEN: u64 = 14;
 
-/// The ids named by every replacement of a dead producer logged so far.
-static REPLACED: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
-
-/// Keeps the old id of each logged replacement; everything else is dropped.
-struct Replacements(Arc<Mutex<Vec<String>>>);
-
-#[derive(Default)]
-struct OldId(Option<String>);
-
-impl Visit for OldId {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if field.name() == "old_transactional_id" {
-            self.0 = Some(format!("{value:?}"));
-        }
-    }
-}
-
-impl Subscriber for Replacements {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target() == "ruststream_rdkafka"
-    }
-
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-
-    fn record(&self, _: &Id, _: &Record<'_>) {}
-
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let mut old = OldId::default();
-        event.record(&mut old);
-        if let Some(old) = old.0 {
-            self.0.lock().expect("replacements").push(old);
-        }
-    }
-
-    fn enter(&self, _: &Id) {}
-
-    fn exit(&self, _: &Id) {}
-}
-
-/// The log of replacements, installed on first use. The producer is replaced on the blocking
-/// pool, so the subscriber is the process's and not a thread's.
-fn replacements() -> Arc<Mutex<Vec<String>>> {
-    Arc::clone(REPLACED.get_or_init(|| {
-        let seen = Arc::default();
-        tracing::subscriber::set_global_default(Replacements(Arc::clone(&seen)))
-            .expect("no other subscriber in this binary");
-        seen
-    }))
-}
-
-/// How many times a producer under an id starting with `base` was replaced.
+/// How many times a producer under an id starting with `base` was replaced. The producer is
+/// replaced on the blocking pool, so this reads the process's log and not a thread's.
 fn replaced(base: &str) -> usize {
-    replacements()
+    let replaced = format!("old_transactional_id={base}");
+    global_log()
+        .0
         .lock()
-        .expect("replacements")
+        .expect("log mutex poisoned")
         .iter()
-        .filter(|id| id.starts_with(base))
+        .filter(|line| line.contains(&replaced))
         .count()
 }
 
@@ -315,7 +261,8 @@ async fn two_subscriptions_sharing_a_policy_go_on_through_a_restart() {
         create_topic(&url, input, 1).await;
     }
     create_topic(&url, &output, 1).await;
-    replacements();
+    // Installed ahead of the first replacement.
+    global_log();
 
     for (start, orders) in [[21, 22, 23, 24, 25, 26], [31, 32, 33, 34, 35, 36]]
         .into_iter()

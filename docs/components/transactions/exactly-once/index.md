@@ -54,6 +54,8 @@ One left under a derived id holds the start until the cluster ends it, and [star
 The transactional commit needs consumer group membership.
 So `Commit::Transactional` is a [`KafkaTopic`](../../subscriptions/kafka-topic.md) or [`KafkaTopics`](../../subscriptions/kafka-topics.md) mode; [`KafkaPartitions`](../../subscriptions/kafka-partitions.md), which joins no group, works with `Commit::Auto` and `Commit::Tracked`.
 A replying handler reaches the window through [`EosReplies`](./eos-replies.md), and a handler that publishes through a slot with the [`source`](./eos-pipeline.md) step.
+A reply needs the transform, and its subscription has to commit by the id its mount publishes through; where either is missing there is no reply, and [the input can be lost](./eos-replies.md).
+A `TestApp` test that checks the reply catches this at once.
 
 ## Example
 

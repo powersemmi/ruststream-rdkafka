@@ -21,6 +21,7 @@ mod live_delivery_cost;
 mod live_eos_batch;
 mod live_eos_commit;
 mod live_eos_killed;
+mod live_eos_replies;
 mod live_eos_retry;
 mod live_eos_shared;
 mod live_held_delivery;
