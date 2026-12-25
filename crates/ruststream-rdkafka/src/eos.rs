@@ -55,6 +55,9 @@ use crate::tracker::{
     CommitTracker, PartitionSlot, ReadPosition, Settled, TrackedConsumer, TrackingContext,
 };
 
+/// The destinations a refusal for a missing source is reported for as an error.
+const MAX_UNSOURCED_NAMES: usize = 32;
+
 /// The Kafka Streams default for exactly-once commit intervals.
 const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a window waits before it asks for the group's committed offsets again.
@@ -497,6 +500,8 @@ pub(crate) struct PipelineInner {
     /// The subscriptions of other pipelines this one has reported: the error comes once for
     /// each, however many of their records it refuses.
     reported: Mutex<HashSet<u64>>,
+    /// The destinations of records that named no source and have been logged.
+    unsourced: Mutex<HashSet<String>>,
 }
 
 impl PipelineInner {
@@ -718,6 +723,10 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
 
 /// The publish policy of [`EosPipeline`]: the pipeline id (the producer's transactional id)
 /// plus the commit interval, declared anywhere and paired with the connected broker at startup.
+///
+/// A replying handler also names the [`EosReplies`] transform on its mount. Without it, or where
+/// the ids below differ, there is no reply and the input can be lost; a `TestApp` test that checks
+/// the reply catches this at once.
 ///
 /// Wiring, all three naming the same id:
 ///
@@ -1010,6 +1019,7 @@ impl EosPipeline {
             interrupted: Notify::new(),
             sources: Mutex::new(Vec::new()),
             reported: Mutex::new(HashSet::new()),
+            unsourced: Mutex::new(HashSet::new()),
         });
         link.set(&inner);
         // The subscriptions that came up first: a position built by hand is resolved among them
@@ -1107,29 +1117,100 @@ impl EosPipeline {
         }
     }
 
+    /// Refuses a record that names no source delivery. The first one for a destination is logged:
+    /// the core acknowledges a delivery whose reply was refused.
+    fn refuse_unsourced(&self, name: &str, uncommitted: bool) -> KafkaError {
+        let id = &self.inner.id;
+        let fix = if uncommitted {
+            format!(
+                "the delivery it answers carries no source: set \
+                 `.commit(Commit::Transactional(\"{id}\".into()))` on its subscription; where \
+                 that is set, the reply is a batch's mounted with `for_batch(EosReplies)`, so \
+                 mount `.batch_transform(EosReplies)`"
+            )
+        } else {
+            "mount a reply with `.transform(EosReplies)` (`.batch_transform(EosReplies)` for a \
+             batch's replies), and give a slot's publish `.source(position)`, read with \
+             `Ctx(position): Ctx<Position>` (in a batch body, `ctx.context(Position)`)"
+                .to_owned()
+        };
+        let message = format!(
+            "a record for {name} names no source delivery, so the exactly-once pipeline {id} has \
+             no offset to commit it with: it is not published, and its input can be committed \
+             without it; {fix}"
+        );
+        let mut reported = self
+            .inner
+            .unsourced
+            .lock()
+            .expect("unsourced mutex poisoned");
+        let known = reported.contains(name);
+        // A slot may publish to names built per record, so only so many are remembered.
+        let full = reported.len() >= MAX_UNSOURCED_NAMES;
+        if !known && !full {
+            reported.insert(name.to_owned());
+        }
+        drop(reported);
+        if !known && !full {
+            error!(target: "ruststream_rdkafka", "{message}");
+        } else if !known {
+            debug!(target: "ruststream_rdkafka", "{message}");
+        }
+        KafkaError::InvalidOptions(message)
+    }
+
     /// Refuses a delivery of a subscription the pipeline does not commit, and holds its offset:
     /// the core acknowledges a delivery whose reply was refused, and the next window of its own
     /// pipeline would commit it without a result.
     fn refuse_foreign(&self, source: &RecordPosition, participant: Participant) -> KafkaError {
-        let owner = self.inner.publisher.state().eos_owner(participant.0);
-        if let Some((owner, subscription)) = &owner
-            && let Some((tracker, origin)) = subscription.subscription()
-        {
-            self.hold(&tracker, &origin, owner, source, participant);
+        let Some((owner, subscription)) = self.inner.publisher.state().eos_owner(participant.0)
+        else {
+            return self.refuse_uncommitted(source, participant);
+        };
+        if let Some((tracker, origin)) = subscription.subscription() {
+            self.hold(&tracker, &origin, &owner, source, participant);
         }
         if source.batch().is_some() {
-            return foreign_batch(source, &self.inner.id);
+            return foreign_batch(source, &self.inner.id, &owner);
         }
-        let owner = owner.map_or_else(String::new, |(owner, _)| format!("; it commits by {owner}"));
         KafkaError::InvalidOptions(format!(
             "the record {}[{}] offset {} is of a subscription that does not belong to the \
-             exactly-once pipeline {}{owner}: publish its results through the pipeline its \
-             `Commit::Transactional` names",
+             exactly-once pipeline {}; it commits by {owner}: publish its results through the \
+             pipeline its `Commit::Transactional` names",
             source.topic(),
             source.partition(),
             source.offset(),
             self.inner.id,
         ))
+    }
+
+    /// Refuses a delivery of a subscription no pipeline of this connection commits.
+    fn refuse_uncommitted(&self, source: &RecordPosition, participant: Participant) -> KafkaError {
+        let id = &self.inner.id;
+        let message = format!(
+            "the {} {}[{}] offset {} is of a subscription the exactly-once pipeline {id} does not \
+             commit: the record is not published, and its input can be committed without it; set \
+             `.commit(Commit::Transactional(\"{id}\".into()))` on the subscription (one of \
+             another `KafkaBroker` publishes through a pipeline of its own broker)",
+            if source.batch().is_some() {
+                "batch headed by"
+            } else {
+                "record"
+            },
+            source.topic(),
+            source.partition(),
+            source.offset(),
+        );
+        let first = self
+            .inner
+            .reported
+            .lock()
+            .expect("reported mutex poisoned")
+            .insert(participant.0);
+        if first {
+            error!(target: "ruststream_rdkafka", "{message}");
+        }
+        KafkaError::InvalidOptions(message)
     }
 
     /// Holds what `source` stands for in `tracker`, the subscription that commits by `owner`,
@@ -1443,11 +1524,11 @@ impl Drop for Admitted<'_> {
 }
 
 /// A batch of a subscription the pipeline does not commit.
-fn foreign_batch(source: &RecordPosition, pipeline: &str) -> KafkaError {
+fn foreign_batch(source: &RecordPosition, pipeline: &str, owner: &str) -> KafkaError {
     KafkaError::InvalidOptions(format!(
         "the batch headed by {}[{}] offset {} is of a subscription that does not belong to the \
-         exactly-once pipeline {pipeline}: publish its results through the pipeline its \
-         `Commit::Transactional` names",
+         exactly-once pipeline {pipeline}; it commits by {owner}: publish its results through the \
+         pipeline its `Commit::Transactional` names",
         source.topic(),
         source.partition(),
         source.offset(),
@@ -1983,9 +2064,19 @@ fn decode_source(value: &str) -> Option<RecordPosition> {
 /// making the publishing-handler form exactly-once end to end - the handler just returns the
 /// value. The chain takes the codec the same way, with a `.codec(..)` step.
 ///
-/// This works only for subscriptions in `Commit::Transactional` mode naming that pipeline's id
-/// (their deliveries carry the source coordinates); a reply from any other subscription fails with
-/// a clear error. It mounts over an exactly-once pipeline alone, whose per-record settings are the
+/// Write both: the transform on the mount, and
+/// [`Commit::Transactional`](crate::Commit::Transactional) with the pipeline's id on the
+/// subscription. A delivery is acknowledged although its reply was not published, so where one
+/// of the two is missing there is no reply and the input can be lost. Without the transform
+/// (`for_batch(EosReplies)` names no batch position either) or from a subscription in another
+/// commit mode, the publish fails and the first failure for a destination is logged as an error.
+/// Where the two ids differ, the delivery is refused and held: the committed offset does not pass
+/// it. A pipeline of another `KafkaBroker` cannot hold it, and the copy `retry_after` or
+/// `max_attempts` publishes is refused again. A
+/// [`TestApp`](ruststream::testing::TestApp) test that checks the reply catches all of this at
+/// once.
+///
+/// It mounts over an exactly-once pipeline alone, whose per-record settings are the
 /// [`EosOptions`] it writes. The `retry_after` deferred-republish fallback does not
 /// apply to these replies either: a delayed copy would break the offset-record pairing.
 ///
@@ -2040,8 +2131,9 @@ impl<C> PublishTransform<ForReply<C>, EosOptions> for EosReplies {
             .headers()
             .get_str(EOS_SOURCE_HEADER)
             .and_then(decode_source);
-        if let Some(source) = source {
-            *options = Some(options.take().unwrap_or_default().source(source));
+        match source {
+            Some(source) => *options = Some(options.take().unwrap_or_default().source(source)),
+            None => options.get_or_insert_default().mark_uncommitted(),
         }
     }
 }
@@ -2071,7 +2163,13 @@ impl<C: NamesBatch> BatchPublishTransform<C, EosOptions> for EosReplies {
         options: &mut Option<EosOptions>,
         cx: &PublishContext<'_, C>,
     ) {
-        *options = Some(options.take().unwrap_or_default().source(C::position(cx)));
+        let position = C::position(cx);
+        // Only a transactional subscription's positions carry where their record was read.
+        if position.read().is_some() {
+            *options = Some(options.take().unwrap_or_default().source(position));
+        } else {
+            options.get_or_insert_default().mark_uncommitted();
+        }
     }
 }
 
@@ -2120,19 +2218,8 @@ impl Publisher for EosPipeline {
         let Some((options, source)) =
             options.and_then(|options| Some((options, options.source_setting()?)))
         else {
-            return refused(
-                KafkaError::InvalidOptions(format!(
-                    "a record for {} names no source delivery, so the exactly-once pipeline {} \
-                     has no offset to commit it with: name it on the publish, \
-                     `.message(..).source(position).publish()` with `Ctx(position): Ctx<Position>` (a \
-                     batch body reads it with `ctx.context(Position)`); a reply names it through \
-                     `.transform(EosReplies)` (`.batch_transform(EosReplies)` for a batch's \
-                     replies), and has none when its subscription is not `Commit::Transactional`",
-                    msg.name(),
-                    self.inner.id,
-                )),
-                msg,
-            );
+            let uncommitted = options.is_some_and(EosOptions::answers_uncommitted);
+            return refused(self.refuse_unsourced(msg.name(), uncommitted), msg);
         };
         let mut admitted = match self.admit(source).await {
             Ok(admitted) => admitted,
@@ -2430,6 +2517,31 @@ mod tests {
             .subscribe(broker)
             .await
             .expect("subscribe")
+    }
+
+    /// A pipeline of another connection has no way to the subscription, so it cannot hold the
+    /// delivery: the publish is refused.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_of_another_connection_is_refused_as_uncommitted() {
+        let connect = || KafkaBroker::new(["localhost:9092"]).connect_in_process();
+        let (read, published) = (
+            connect().await.expect("connect in process"),
+            connect().await.expect("connect in process"),
+        );
+        let pipeline = KafkaEosPublish::new("elsewhere")
+            .pair(&published)
+            .await
+            .expect("pair");
+        let (_subscriber, position) = subscribed_position(&read, "elsewhere").await;
+
+        let refused = pipeline
+            .admit(&position)
+            .await
+            .map(drop)
+            .expect_err("not committed here");
+
+        assert!(refused.to_string().contains("does not commit"), "{refused}");
     }
 
     /// A hold that lands while the window's transaction is still being opened fails the window
@@ -3041,7 +3153,7 @@ mod tests {
     /// transform had nothing to read.
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn a_record_without_a_source_names_both_causes() {
+    async fn a_record_without_a_source_names_how_to_give_it_one() {
         let broker = KafkaBroker::new(["localhost:9092"])
             .connect_in_process()
             .await
@@ -3064,7 +3176,7 @@ mod tests {
         for part in [
             "`.transform(EosReplies)`",
             "`.batch_transform(EosReplies)`",
-            "not `Commit::Transactional`",
+            "`.source(position)`",
         ] {
             assert!(refused.contains(part), "{refused}");
         }
@@ -3568,6 +3680,21 @@ mod tests {
             committed_after_the_windows(&broker).await,
             [Some(1), Some(1)]
         );
+    }
+
+    /// Destinations built per record do not grow what the pipeline remembers.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_unsourced_destinations_are_remembered() {
+        let (_broker, owner, _foreign, _subscriber, _deliveries) = two_pipelines().await;
+        for record in 0..40 {
+            let name = format!("out-{record}");
+            owner
+                .publish(OutgoingMessage::new(name.as_str(), b"output"), None)
+                .await
+                .expect_err("no source");
+        }
+        assert_eq!(owner.inner.unsourced.lock().expect("unsourced").len(), 32);
     }
 
     /// A window that holds a record behind the refused one could never commit: it aborts at

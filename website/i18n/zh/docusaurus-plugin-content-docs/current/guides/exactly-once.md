@@ -130,7 +130,9 @@ Kafka 事务让一组记录同时变得可见。
 服务中在多处使用同一个 id（多个槽位或回复）时，它们共用一条流水线：同一个生产者、同一个窗口。
 这些地方的设置必须一致，否则服务启动时会拒绝。
 [`EosReplies`](../components/transactions/exactly-once/eos-replies.md) 把每次投递的来源位置带到它的回复上，流水线靠它把两者配对。
-没有它，第一个回复会失败，而不是在事务之外发出。
+每个回复的挂载点都要写上它，挂载点与订阅的提交模式要指定同一个 id。
+缺少任何一项，回复都不会发布，[输入可能因此丢失](../components/transactions/exactly-once/eos-replies.md)。
+用 `TestApp` 写一个检查回复的测试，就能立即发现这类问题。
 
 ## 提交窗口 {/* #the-commit-window */}
 

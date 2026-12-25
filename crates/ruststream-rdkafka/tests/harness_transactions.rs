@@ -32,6 +32,11 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
+use crate::live_eos_replies::{
+    Calls, INPUTS, Input as ReplyInput, Mount, Names, Output as ReplyOutput, Replies, Warnings,
+    app as mounted_app, named_by_the_error, one_error,
+};
+
 /// The broker every app here runs on, configured as a service configures it.
 fn broker() -> KafkaBroker {
     KafkaBroker::new(["kafka:9092"]).default_group("svc")
@@ -1469,4 +1474,159 @@ impl Subscriber for Log {
     fn enter(&self, _: &Id) {}
 
     fn exit(&self, _: &Id) {}
+}
+
+// ----------------------------------------------------------------- replies, mount by mount
+
+/// What a run of a mount left in process.
+#[derive(Debug)]
+struct Mounted {
+    refused: Option<String>,
+    /// Whether every publish came to rest within [`PROMPT`].
+    settled: bool,
+    total_calls: usize,
+    calls: Vec<Vec<u64>>,
+    results: Vec<u64>,
+    warnings: Vec<(usize, String)>,
+    names: Names,
+}
+
+// The future stays on the thread of the test that drives it.
+#[allow(clippy::future_not_send)]
+async fn mounted(mount: Mount) -> Mounted {
+    let log = Warnings::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let names = Names::new();
+    let calls = Calls::default();
+    let neighbour = Some(names.pipeline.clone());
+    let app = mounted_app(broker(), mount, &names, Arc::clone(&calls), neighbour);
+    let mut run = Mounted {
+        refused: None,
+        settled: true,
+        total_calls: 0,
+        calls: Vec::new(),
+        results: Vec::new(),
+        warnings: Vec::new(),
+        names: names.clone(),
+    };
+    match TestApp::start(app).await {
+        Ok(tb) => {
+            let kafka = tb.broker::<KafkaBroker>();
+            let published = join_all(INPUTS.map(|id| {
+                let kafka = &kafka;
+                let input = names.input.clone();
+                async move { kafka.message(&ReplyInput { id }).to(input).publish().await }
+            }));
+            run.settled = timeout(PROMPT, published).await.is_ok();
+            if !run.settled {
+                // Past the work time of a transaction, where a window that cannot commit gives
+                // up, and before the cluster ends the transaction itself.
+                tb.advance(Duration::from_secs(55)).await.expect("advance");
+            }
+            run.results = kafka
+                .published::<ReplyOutput>(&names.output)
+                .decoded()
+                .into_iter()
+                .flat_map(|reply| reply.ids)
+                .collect();
+            run.results.sort_unstable();
+        }
+        Err(refused) => run.refused = Some(refused.to_string()),
+    }
+    let calls = calls.lock().expect("calls mutex poisoned").clone();
+    // A mount that never settles calls its handler without end: the first calls show it.
+    run.total_calls = calls.len();
+    run.calls = calls.into_iter().take(8).collect();
+    run.warnings = log.counted();
+    eprintln!("{mount:?}: {run:#?}");
+    run
+}
+
+// The future stays on the thread of the test that drives it.
+#[allow(clippy::future_not_send)]
+async fn every_input_has_its_result(mount: Mount) {
+    let run = mounted(mount).await;
+    assert_eq!(run.results, INPUTS, "{run:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_reply_through_eos_replies_loses_no_input() {
+    every_input_has_its_result(Mount::BatchEosReplies(Replies::PerInput)).await;
+}
+
+/// No result, and one error that says what to put right.
+// The future stays on the thread of the test that drives it.
+#[allow(clippy::future_not_send)]
+async fn has_no_result_and_says_why(mount: Mount) -> Mounted {
+    let run = mounted(mount).await;
+    assert_eq!(run.results, [0; 0], "{run:#?}");
+    let pieces = named_by_the_error(mount, &run.names);
+    let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+    assert!(one_error(&run.warnings, &pieces), "{pieces:?}: {run:#?}");
+    run
+}
+
+/// Refused and held: each record is handled once, none is delivered again.
+// The future stays on the thread of the test that drives it.
+#[allow(clippy::future_not_send)]
+async fn is_refused_and_held(mount: Mount) {
+    let run = has_no_result_and_says_why(mount).await;
+    assert!(run.settled, "{run:#?}");
+    assert_eq!(run.total_calls, INPUTS.len(), "{run:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_reply_through_for_batch_names_no_source() {
+    has_no_result_and_says_why(Mount::BatchForEach).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn b_batch_reply_without_a_transform_has_no_result() {
+    has_no_result_and_says_why(Mount::BatchBare).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn c_single_reply_without_a_transform_has_no_result() {
+    has_no_result_and_says_why(Mount::SingleBare).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn d_a_subscription_without_transactional_commit_has_no_result() {
+    has_no_result_and_says_why(Mount::NotTransactional).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn d_a_batch_without_transactional_commit_has_no_result() {
+    has_no_result_and_says_why(Mount::NotTransactionalBatch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn e_a_subscription_of_another_pipeline_is_refused_and_held() {
+    is_refused_and_held(Mount::OtherPipeline).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn h_a_retrying_slot_of_another_pipeline_is_refused_and_held() {
+    is_refused_and_held(Mount::SlotRetries).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn h2_an_acking_slot_of_another_pipeline_is_refused_and_held() {
+    is_refused_and_held(Mount::SlotAcks).await;
+}
+
+/// Committed offsets are not visible in process: what shows here is that nothing is published and
+/// the batch is settled once.
+#[tokio::test(start_paused = true)]
+async fn g_a_batch_that_publishes_nothing_is_handled_once() {
+    let run = mounted(Mount::BatchEosReplies(Replies::Nothing)).await;
+    assert_eq!(run.calls.concat().len(), INPUTS.len(), "{run:#?}");
+    assert_eq!(run.results, [0; 0], "{run:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_publish_of_a_batch_reply_brings_the_batch_back() {
+    let run = mounted(Mount::BatchNamed(Replies::TooLargeOnce)).await;
+    assert_eq!(run.total_calls, 2, "the batch comes back: {run:#?}");
+    assert_eq!(run.results, INPUTS, "{run:#?}");
 }

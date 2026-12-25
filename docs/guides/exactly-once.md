@@ -129,7 +129,9 @@ Give every running instance of the service its own id, for example from the pod'
 Naming one id in several places of the service, on several slots or replies, shares one pipeline: one producer and one window.
 Give every such place the same settings, or the start refuses them.
 [`EosReplies`](../components/transactions/exactly-once/eos-replies.md) carries each delivery's source position onto its reply, which is how the pipeline pairs the two.
-Without it the first reply fails instead of leaving outside the transaction.
+Write it on every reply mount, and name the same id on the mount and in the subscription's commit mode.
+Where either is missing the reply is not published, and [the input can be lost](../components/transactions/exactly-once/eos-replies.md).
+A `TestApp` test that checks the reply catches this at once.
 
 ## The commit window
 
