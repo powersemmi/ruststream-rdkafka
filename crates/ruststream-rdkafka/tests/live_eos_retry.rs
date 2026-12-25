@@ -16,8 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
@@ -36,7 +34,7 @@ use ruststream_rdkafka::{
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
 
-use crate::live;
+use crate::live::{self, create_topic};
 
 /// How long a run may take, start of the group included. The transaction deadline is longer, so
 /// a run that waits one out fails.
@@ -122,26 +120,6 @@ async fn convert(
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()
-}
-
-async fn create_topic(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    admin
-        .create_topics(
-            [&NewTopic::new(
-                topic,
-                partitions,
-                TopicReplication::Fixed(1),
-            )],
-            &AdminOptions::new(),
-        )
-        .await
-        .expect("create_topics call")[0]
-        .as_ref()
-        .expect("the topic is created");
 }
 
 /// Asserts that `group` committed every partition of `topic` to its end.

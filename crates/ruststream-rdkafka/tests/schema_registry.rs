@@ -506,6 +506,10 @@ async fn live_json_frame_and_transcode_end_to_end() {
         .await
         .expect("register");
 
+    // The scan below can subscribe before the first reply: a topic that appears only with that
+    // reply is noticed by a later metadata refresh, which can outlast the scan's deadline.
+    live::create_topic(&kafka, FRAMED_TOPIC, 1).await;
+
     // Seed the trigger before the app starts (its handler reads from the earliest offset).
     let seed_broker = KafkaBroker::new([kafka.clone()])
         .connect()

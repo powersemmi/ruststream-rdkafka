@@ -4,13 +4,15 @@
 //! A live test skips when `KAFKA_TEST_URL` is unset; `RUSTSTREAM_REQUIRE_LIVE` turns that skip
 //! into a failure, so a run that stood a cluster up cannot pass without reaching it.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::error::RDKafkaErrorCode;
+
+#[path = "../../tests/live/mod.rs"]
+mod gate;
+
+pub(crate) use gate::recreate_topic;
 
 /// The stand's address, or `None` to skip the test.
 ///
@@ -28,48 +30,6 @@ pub(crate) fn url() -> Option<String> {
             );
             None
         }
-    }
-}
-
-/// Deletes `topic` and creates it again with `partitions` partitions, so the run reads only what
-/// it publishes and the topic has the shape the test needs.
-pub(crate) async fn recreate_topic(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let _ = admin
-        .delete_topics(&[topic], &AdminOptions::new())
-        .await
-        .expect("delete_topics call");
-    // Deletion completes asynchronously; each metadata fetch waits for the cluster's answer, so
-    // the loop is paced by the condition it waits for.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let metadata = admin
-            .inner()
-            .fetch_metadata(None, Duration::from_millis(500))
-            .expect("fetch_metadata call");
-        let present = metadata
-            .topics()
-            .iter()
-            .any(|known| known.name() == topic && known.error().is_none());
-        if !present {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "topic {topic} outlived its delete request"
-        );
-    }
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    match &results[0] {
-        Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-        Err((name, code)) => panic!("recreating {name} failed: {code}"),
     }
 }
 

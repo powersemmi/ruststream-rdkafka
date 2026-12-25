@@ -20,10 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::AdminClient;
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer as _};
-use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
     App, AppInfo, ContextKind, Ctx, DefaultSlot, HandlerOutcome, Out, Outgoing as OutgoingRecord,
@@ -48,7 +47,7 @@ use tokio::sync::Notify;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-use crate::live;
+use crate::live::{self, create_topic};
 
 fn kafka_url() -> Option<String> {
     live::url("KAFKA_TEST_URL")
@@ -62,60 +61,6 @@ fn unique(base: &str) -> String {
         process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-/// Recreates a fixed-name topic from scratch: deleting it drops prior runs' segments and
-/// transaction markers, so an aborted or still-open transaction from a dead test process
-/// cannot hold the new run's last-stable-offset (`read_committed` readers would see nothing
-/// until the old transaction times out).
-async fn recreate_topic(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let _ = admin
-        .delete_topics(&[topic], &AdminOptions::new())
-        .await
-        .expect("delete_topics call");
-    // Deletion completes asynchronously. Waiting on the cluster's own answer is what makes this
-    // deterministic: a metadata fetch blocks until the broker replies, so the loop is paced by
-    // the condition it is waiting for rather than by a guessed delay.
-    await_topic_absent(&admin, topic);
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    match &results[0] {
-        Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-        Err((name, code)) => panic!("recreate {name}: {code}"),
-    }
-}
-
-/// Polls cluster metadata until `topic` is gone, bounded by [`WAIT`].
-///
-/// Each fetch is a round trip to the broker with its own timeout, so the loop advances only when
-/// the cluster has answered. The fetch asks for the whole cluster rather than for this one topic:
-/// the stand has topic auto-creation on, and a metadata request naming a single topic is itself
-/// what creates it - with the broker default of one partition, which then swallows the partition
-/// count the caller asked for.
-fn await_topic_absent(admin: &AdminClient<DefaultClientContext>, topic: &str) {
-    let probe = Duration::from_millis(500);
-    let deadline = std::time::Instant::now() + WAIT;
-    while std::time::Instant::now() < deadline {
-        let metadata = admin
-            .inner()
-            .fetch_metadata(None, probe)
-            .expect("fetch_metadata call");
-        let present = metadata
-            .topics()
-            .iter()
-            .any(|known| known.name() == topic && known.error().is_none());
-        if !present {
-            return;
-        }
-    }
-    panic!("topic {topic} was still present {WAIT:?} after the delete request");
 }
 
 /// Asserts the cluster really holds `topic` with `partitions` partitions.
@@ -141,25 +86,6 @@ fn assert_partition_count(url: &str, topic: &str, partitions: i32) {
         partitions,
         "topic {topic} must hold the partitions the test asked for",
     );
-}
-
-/// Creates `topic` up front so the first subscribe does not race topic auto-creation.
-async fn create_topic(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    for result in results {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
 }
 
 async fn connected_broker(url: &str) -> ConnectedKafkaBroker {
@@ -1277,8 +1203,10 @@ async fn eos_aborted_window_replays_without_output_duplicates() {
 
     // The transaction deadline is left at its default, which is longer than this test waits for a
     // delivery: the retry has to abort the window, not the deadline.
+    // The window has to stay open until both deliveries have published into it, on any machine.
+    // The abort does not wait it out; only the replayed window does.
     let pipeline = KafkaEosPublish::new(&pipeline_id)
-        .commit_interval(Duration::from_millis(50))
+        .commit_interval(Duration::from_secs(5))
         .pair(&broker)
         .await
         .expect("pair the pipeline");
@@ -1644,7 +1572,7 @@ async fn seeking_inside_an_eos_window_replays_without_committing_past_the_target
 
     // A window long enough to still be open when the reposition lands.
     let pipeline = KafkaEosPublish::new(&pipeline_id)
-        .commit_interval(Duration::from_millis(500))
+        .commit_interval(Duration::from_secs(5))
         .pair(&broker)
         .await
         .expect("pair the pipeline");
@@ -2191,7 +2119,7 @@ async fn eos_publishing_handler_replies_ride_the_window() {
     create_topic(&url, &input, 1).await;
     // The reply topic is a macro literal, so it is fixed across runs: recreate it, or a dead
     // previous run's open transaction pins the LSO and hides this run's replies.
-    recreate_topic(&url, "eos-sugar-replies-placeholder", 1).await;
+    live::recreate_topic(&url, "eos-sugar-replies-placeholder", 1).await;
 
     let producer = connected_broker(&url).await;
     for seq in 0..COUNT {
@@ -2312,7 +2240,7 @@ async fn round_robin_walks_the_partitions_of_the_reply_topic() {
     create_topic(&url, &input, 1).await;
     // The reply topic is a macro literal, so it is fixed across runs; recreating it gives this
     // run an empty log with the partition count the cycle is asserted against.
-    recreate_topic(&url, "round-robin-replies-placeholder", PARTITIONS).await;
+    live::recreate_topic(&url, "round-robin-replies-placeholder", PARTITIONS).await;
     assert_partition_count(&url, "round-robin-replies-placeholder", PARTITIONS);
 
     let seeder = connected_broker(&url).await;
@@ -2386,7 +2314,7 @@ async fn round_robin_leaves_a_keyed_reply_where_its_key_sends_it() {
     let Some(url) = kafka_url() else { return };
     let input = unique("keyed-spread-in");
     create_topic(&url, &input, 1).await;
-    recreate_topic(&url, "round-robin-keyed-replies-placeholder", PARTITIONS).await;
+    live::recreate_topic(&url, "round-robin-keyed-replies-placeholder", PARTITIONS).await;
     assert_partition_count(&url, "round-robin-keyed-replies-placeholder", PARTITIONS);
 
     let seeder = connected_broker(&url).await;

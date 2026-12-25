@@ -526,6 +526,10 @@ message Confirmation {
             .await
             .expect("register confirmations");
 
+        // The scan below can subscribe before the first reply: a topic that appears only with that
+        // reply is noticed by a later metadata refresh, which can outlast the scan's deadline.
+        crate::live::create_topic(&kafka, REPLY_TOPIC, 1).await;
+
         let seed_broker = KafkaBroker::new([kafka.clone()])
             .connect()
             .await

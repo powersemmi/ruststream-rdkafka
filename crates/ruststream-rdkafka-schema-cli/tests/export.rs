@@ -31,6 +31,13 @@ fn the_derive_exports_the_runtime_schema() {
          #[derive(Serialize, Deserialize, AvroSchema, Schema)]\n\
          #[avro(namespace = \"com.acme.orders\")]\npub struct Order {\n    /// Its id.\n    pub id: i64,\n}\n",
     );
+    // The tool builds the fixture unlocked. The workspace's lock file keeps it on the versions
+    // this repository is tested with, not on whatever was released since.
+    let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    krate.write(
+        "Cargo.lock",
+        &std::fs::read_to_string(lock).expect("the workspace lock file"),
+    );
     krate
         .tool(&[
             "migrate",

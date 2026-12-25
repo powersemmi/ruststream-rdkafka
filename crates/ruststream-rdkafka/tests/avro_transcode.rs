@@ -114,6 +114,10 @@ async fn live_avro_middleware_end_to_end() {
         .await
         .expect("register");
 
+    // The consuming subscription starts with the app: a topic that appears only with the first
+    // reply is noticed by a later metadata refresh, which can outlast the deadline below.
+    live::create_topic(&kafka, FRAMED_TOPIC, 1).await;
+
     // Seed the trigger topic with plain JSON before the app starts.
     let seed_broker = KafkaBroker::new([kafka.clone()])
         .connect()
