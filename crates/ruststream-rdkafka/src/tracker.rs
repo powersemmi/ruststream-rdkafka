@@ -1111,8 +1111,9 @@ impl TrackingContext {
         *self.start.lock().expect("start position mutex poisoned") = Some(position);
     }
 
-    /// Takes the held start position, if any. It applies to one assignment: a later rebalance
-    /// discards a reposition like any other, and the group's committed offsets take over.
+    /// Takes the held start position, if any. It applies to one assignment, the first that holds
+    /// partitions: a later rebalance discards a reposition like any other, and the group's
+    /// committed offsets take over.
     fn take_start(&self) -> Option<KafkaPosition> {
         self.start
             .lock()
@@ -1122,6 +1123,11 @@ impl TrackingContext {
 
     /// Writes the held start position, if any, into the assignment the group just handed over.
     fn open_at_start(&self, consumer: &BaseConsumer<Self>, partitions: &mut TopicPartitionList) {
+        // A group hands a member an empty assignment while others hold every partition, and an
+        // empty increment under the cooperative protocol: the position waits past both.
+        if partitions.count() == 0 {
+            return;
+        }
         let Some(position) = self.take_start() else {
             return;
         };

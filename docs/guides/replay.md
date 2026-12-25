@@ -152,6 +152,7 @@ It moves the partitions this member holds and commits nothing for anyone.
 Other members of the group keep reading where they are.
 The next rebalance discards the seek: whoever gets a partition then resumes from the group's committed offset.
 A `start_at` position applies again at every start.
+A standby member that takes over a partition of a failed one starts there too, although the group has handled the partition; without `start_at` it goes on from the group's committed offsets.
 
 ## Seeking under Commit::Tracked
 
