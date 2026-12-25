@@ -26,7 +26,7 @@ use ruststream::{
     SubscriptionSource,
 };
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task;
 
 use crate::eos::{EosSource, PipelineLink};
@@ -34,10 +34,10 @@ use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, MemberSpec, ProducerSettings};
 use crate::properties::Properties;
-use crate::publisher::{KafkaPublish, KafkaPublisher};
+use crate::publisher::{self, KafkaPublish, KafkaPublisher};
 #[cfg(feature = "schema-registry")]
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
-use crate::startup::{self, Opened, Reset, Startup, TopicWatch};
+use crate::startup::{self, Opened, Reset, StartDeadlines, Startup, TopicWatch};
 use crate::subscriber::{DeliveredTopic, KafkaSubscriber};
 use crate::subscription::{
     Commit, GroupSettings, KafkaTopic, Reader, StartOffset, SubscriptionPlan, refuse_illegal_topics,
@@ -56,12 +56,16 @@ pub(crate) struct ConnState {
     base_config: ClientConfig,
     default_group: Option<String>,
     flush_timeout: Duration,
-    assignment_timeout: Duration,
+    /// The user's limit on the start of a subscription, `None` for the default.
+    assignment_timeout: Option<Duration>,
     /// Subscriptions in `Commit::Transactional` mode, keyed by their pipeline id (the
     /// transactional id of the `EosPipeline` that commits their offsets).
     eos_sources: Mutex<HashMap<String, Vec<EosSource>>>,
     /// Where each pipeline id's subscriptions find their pipeline once it pairs.
     eos_pipelines: Mutex<HashMap<String, Arc<PipelineLink>>>,
+    /// The transactional ids this connection has taken over from their earlier producers, each
+    /// behind the lock its takeover runs under.
+    taken_ids: Mutex<HashMap<String, Arc<AsyncMutex<bool>>>>,
     /// Flipped by `shutdown`. The ladder makes owner-side misuse a compile error, but handles
     /// that alias the connection (publishers paired earlier, clones of the connected form) are
     /// still reachable, so their liveness is the one part of the contract that stays dynamic.
@@ -185,6 +189,31 @@ impl ConnState {
         Arc::clone(links.entry(pipeline.to_owned()).or_default())
     }
 
+    /// How long the start of a subscription may take.
+    fn assignment_timeout(&self) -> Duration {
+        self.assignment_timeout
+            .unwrap_or(DEFAULT_ASSIGNMENT_TIMEOUT)
+    }
+
+    /// The deadlines of a subscription in `commit` mode that starts now.
+    fn start_deadlines(&self, commit: &Commit) -> Result<StartDeadlines, KafkaError> {
+        let started = Instant::now();
+        let offsets =
+            unanswered_offsets_limit(self.assignment_timeout, commit, &self.producer_config)?;
+        Ok(StartDeadlines {
+            any: started + self.assignment_timeout(),
+            unanswered_offsets: started + offsets,
+        })
+    }
+
+    /// Whether this connection has taken the transactional `id` over. The lock is held while a
+    /// producer of the id is initialized, so a second takeover never fences the first one's
+    /// producer.
+    pub(crate) fn taken_id(&self, id: &str) -> Arc<AsyncMutex<bool>> {
+        let mut ids = self.taken_ids.lock().expect("taken ids mutex poisoned");
+        Arc::clone(ids.entry(id.to_owned()).or_default())
+    }
+
     fn register_eos(&self, pipeline: &str, tracker: &CommitTracker, source: EosSource) {
         let mut sources = self
             .eos_sources
@@ -233,6 +262,24 @@ const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// rebalances, and a new group waits the coordinator's initial rebalance delay (three seconds
 /// by default) before its first one.
 const DEFAULT_ASSIGNMENT_TIMEOUT: Duration = Duration::from_mins(1);
+/// What the cluster is given past a transaction's time to end it, the stock interval of its
+/// cleanup (10 seconds) included.
+const ENDS_PAST_ITS_TIME: Duration = Duration::from_secs(15);
+
+/// The default limit on waiting for offsets an open transaction may hold: a pipeline's earlier
+/// producer under an id this process does not know leaves one until `transaction_time` has passed.
+fn unanswered_offsets_limit(
+    set: Option<Duration>,
+    commit: &Commit,
+    producer_config: &ClientConfig,
+) -> Result<Duration, KafkaError> {
+    Ok(match (set, commit) {
+        (Some(timeout), _) => timeout,
+        (None, Commit::Transactional(_)) => DEFAULT_ASSIGNMENT_TIMEOUT
+            .max(publisher::transaction_time(producer_config)?.saturating_add(ENDS_PAST_ITS_TIME)),
+        (None, _) => DEFAULT_ASSIGNMENT_TIMEOUT,
+    })
+}
 
 /// An Apache Kafka broker backed by [`rdkafka`](https://docs.rs/rdkafka) / librdkafka.
 ///
@@ -341,7 +388,7 @@ pub struct KafkaBroker {
     producer_config: Properties,
     connect_timeout: Duration,
     flush_timeout: Duration,
-    assignment_timeout: Duration,
+    assignment_timeout: Option<Duration>,
     #[cfg(feature = "schema-registry")]
     schema_registry: Option<SchemaRegistry>,
     #[cfg(feature = "schema-registry")]
@@ -365,7 +412,7 @@ impl KafkaBroker {
             producer_config: Properties::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
-            assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
+            assignment_timeout: None,
             #[cfg(feature = "schema-registry")]
             schema_registry: None,
             #[cfg(feature = "schema-registry")]
@@ -438,6 +485,17 @@ impl KafkaBroker {
     /// Opening a subscription, of either kind, repeats that read until the leader answers, within
     /// this same bound.
     ///
+    /// The group's committed offsets stay unread while an open transaction holds some of them.
+    /// A [`Commit::Transactional`] subscription of a broker with no timeout set here therefore
+    /// waits for them for the transaction's time and 15 seconds more, when that is longer than
+    /// the default: the time is the `transaction.timeout.ms` of the broker's producer
+    /// configuration, a minute unless set. A timeout set here is kept as it is, so a short one
+    /// fails early, and a later start reads the offsets once the cluster has ended the
+    /// transaction. A transaction given a longer time than the broker's by
+    /// [`transaction_timeout`](crate::KafkaEosPublish::transaction_timeout), or a cluster that
+    /// looks for transactions past their time less often than every 10 seconds, needs a timeout
+    /// set here.
+    ///
     /// # Examples
     ///
     /// ```
@@ -468,7 +526,7 @@ impl KafkaBroker {
     /// ```
     #[must_use]
     pub fn assignment_timeout(mut self, timeout: Duration) -> Self {
-        self.assignment_timeout = timeout;
+        self.assignment_timeout = Some(timeout);
         self
     }
 
@@ -575,6 +633,7 @@ impl Broker for KafkaBroker {
             assignment_timeout: self.assignment_timeout,
             eos_sources: Mutex::new(HashMap::new()),
             eos_pipelines: Mutex::new(HashMap::new()),
+            taken_ids: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             closing: Notify::new(),
             runtime: Handle::current(),
@@ -640,6 +699,7 @@ impl KafkaBroker {
             assignment_timeout: self.assignment_timeout,
             eos_sources: Mutex::new(HashMap::new()),
             eos_pipelines: Mutex::new(HashMap::new()),
+            taken_ids: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             closing: Notify::new(),
             // Taken when the transition is called, which is on the runtime that awaits it.
@@ -839,7 +899,7 @@ impl ConnectedKafkaBroker {
             return Ok(cluster.topic_names());
         }
         let cart = subscriber.cart();
-        let bound = self.state.assignment_timeout;
+        let bound = self.state.assignment_timeout();
         task::spawn_blocking(move || {
             cart.consumer.fetch_metadata(None, bound).map(|metadata| {
                 metadata
@@ -952,12 +1012,17 @@ impl ConnectedKafkaBroker {
             return self.open_in_process(cluster, plan, group, &config);
         }
 
+        // Everything from here on, the takeover of a pipeline's id included, is bounded as one
+        // start.
+        let deadlines = self.state.start_deadlines(&plan.settings.commit)?;
+        let deadline = deadlines.any;
+        self.take_pipeline_id(&plan, deadline).await?;
+
         let reset = Reset::of(&config);
         let tracker = Arc::new(CommitTracker::default());
         let (startup, opened) = match &plan.reader {
             Reader::Subscribed(names) => {
-                let deadline = Instant::now() + self.state.assignment_timeout;
-                let (startup, opened) = Startup::kept(names, reset, watch, deadline);
+                let (startup, opened) = Startup::kept(names, reset, watch, deadlines);
                 (startup, Some(opened))
             }
             Reader::Assigned { .. } => (Startup::released(), None),
@@ -974,7 +1039,6 @@ impl ConnectedKafkaBroker {
                 let assigning = Arc::clone(&consumer);
                 let (topic_name, partitions) = (topic.clone(), partitions.clone());
                 let start = plan.settings.start;
-                let deadline = Instant::now() + self.state.assignment_timeout;
                 // Resolving the starts asks the cluster, so it runs on the blocking pool.
                 task::spawn_blocking(move || {
                     assign_partitions(&assigning, &topic_name, &partitions, start, reset, deadline)
@@ -1017,10 +1081,37 @@ impl ConnectedKafkaBroker {
             .with_schema_registry(self.state.schema_registry.clone())
             .with_schema_prefetch(self.state.schema_prefetch.clone());
         if let Some(opened) = opened {
-            self.await_assignment(&subscriber, opened, group.as_deref())
+            self.await_assignment(&subscriber, opened, group.as_deref(), deadlines)
                 .await?;
         }
         Ok(subscriber)
+    }
+
+    /// Takes over the id of the pipeline that commits for `plan`, when one does. A producer
+    /// killed between sending its offsets and committing them leaves the group's offsets unread
+    /// until its transaction ends, and the pipeline whose start would end it pairs only after its
+    /// subscriptions have opened. A running instance under the same id is fenced by this start,
+    /// as it is when the pipeline pairs.
+    async fn take_pipeline_id(
+        &self,
+        plan: &SubscriptionPlan,
+        deadline: Instant,
+    ) -> Result<(), KafkaError> {
+        let Commit::Transactional(pipeline) = &plan.settings.commit else {
+            return Ok(());
+        };
+        publisher::end_left_behind(&self.state, pipeline, deadline)
+            .await
+            .map_err(|err| {
+                KafkaError::Subscribe(
+                    format!(
+                        "subscription {:?} could not end the transaction its pipeline \
+                         {pipeline:?} left behind: {err}",
+                        plan.name,
+                    )
+                    .into(),
+                )
+            })
     }
 
     /// Keeps a group subscription's consumer polled and waits for its first assignment: the
@@ -1030,6 +1121,7 @@ impl ConnectedKafkaBroker {
         subscriber: &KafkaSubscriber,
         opened: oneshot::Receiver<Opened>,
         group: Option<&str>,
+        deadlines: StartDeadlines,
     ) -> Result<(), KafkaError> {
         let cart = subscriber.cart();
         let consumer = &cart.consumer;
@@ -1038,9 +1130,21 @@ impl ConnectedKafkaBroker {
         self.state
             .runtime()
             .spawn_blocking(move || startup::keep(&keeper));
-        let bound = self.state.assignment_timeout;
+        let mut bound = self.state.assignment_timeout();
         let group = group.unwrap_or_default();
-        let outcome = match tokio::time::timeout(bound, opened).await {
+        let mut opened = opened;
+        let mut waited = tokio::time::timeout_at(deadlines.any.into(), &mut opened).await;
+        // Offsets that go unanswered may be held by a transaction that has not ended yet, so
+        // they are waited for until their own deadline.
+        if waited.is_err()
+            && deadlines.unanswered_offsets > deadlines.any
+            && consumer.context().startup.offsets_unanswered()
+        {
+            bound += deadlines.unanswered_offsets - deadlines.any;
+            waited =
+                tokio::time::timeout_at(deadlines.unanswered_offsets.into(), &mut opened).await;
+        }
+        let outcome = match waited {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(reason))) => Err(format!(
                 "subscription {subscription:?} in consumer group {group:?} could not be opened: \
@@ -1063,7 +1167,16 @@ impl ConnectedKafkaBroker {
         };
         // A failed or dropped wait drops the subscriber too, which stops the keeper: the member
         // leaves the group instead of staying in it with nobody reading.
-        outcome.map_err(|message| KafkaError::Subscribe(message.into()))
+        outcome.map_err(|mut message| {
+            if consumer.context().startup.offsets_unanswered() {
+                message.push_str(
+                    "; the group's committed offsets went unanswered, as they do while an open \
+                     transaction holds offsets of the group: raise `assignment_timeout` above that \
+                     transaction's time, or start again once the cluster has ended it",
+                );
+            }
+            KafkaError::Subscribe(message.into())
+        })
     }
 
     /// The consumer configuration a subscription with `def` settings in `group` reads with: the
@@ -1310,7 +1423,7 @@ fn assign_partitions(
         &mut assignment,
         &HashMap::new(),
         reset,
-        deadline,
+        StartDeadlines::single(deadline),
     )
     .map_err(KafkaError::subscribe)?;
     consumer.assign(&assignment).map_err(KafkaError::subscribe)
@@ -1330,6 +1443,28 @@ mod tests {
     use ruststream::{OutgoingMessage, Publisher as _};
 
     use super::*;
+
+    #[test]
+    fn only_the_default_limit_of_an_exactly_once_start_grows_with_the_transaction_time() {
+        let limits = |set: Option<u64>, transaction_millis: &str| {
+            let mut config = ClientConfig::new();
+            config.set("transaction.timeout.ms", transaction_millis);
+            let of = |commit: Commit| {
+                unanswered_offsets_limit(set.map(Duration::from_secs), &commit, &config)
+                    .expect("a limit")
+                    .as_secs()
+            };
+            (
+                of(Commit::Transactional("p".to_owned())),
+                of(Commit::Tracked),
+            )
+        };
+
+        assert_eq!(limits(None, "60000"), (75, 60));
+        assert_eq!(limits(None, "300000"), (315, 60));
+        assert_eq!(limits(None, "10000"), (60, 60));
+        assert_eq!(limits(Some(5), "300000"), (5, 5));
+    }
 
     #[test]
     fn construction_is_synchronous_and_io_free() {
