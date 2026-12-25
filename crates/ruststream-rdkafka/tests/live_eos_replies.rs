@@ -467,7 +467,7 @@ pub(crate) fn named_by_the_error(mount: Mount, names: &Names) -> Vec<String> {
     let pipeline = names.pipeline.clone();
     // What a refused source-less record stops, and for whom.
     let stopped =
-        "no exactly-once pipeline of this `KafkaBroker` commits offsets of records".to_owned();
+        "no exactly-once pipeline of this `KafkaBroker` commits without a publish".to_owned();
     match mount {
         Mount::BatchForEach => vec![
             stopped,
@@ -496,6 +496,11 @@ pub(crate) fn named_by_the_error(mount: Mount, names: &Names) -> Vec<String> {
 }
 
 impl Warnings {
+    /// Forgets what came before.
+    pub(crate) fn clear(&self) {
+        self.0.lock().expect("log mutex poisoned").clear();
+    }
+
     /// The warnings without repeats, each with how often it came.
     pub(crate) fn counted(&self) -> Vec<(usize, String)> {
         let mut counted: Vec<(usize, String)> = Vec::new();
@@ -594,7 +599,7 @@ pub(crate) fn global_log() -> Warnings {
 /// The global log, emptied for one run.
 fn warnings() -> Warnings {
     let log = global_log();
-    log.0.lock().expect("log mutex poisoned").clear();
+    log.clear();
     log
 }
 

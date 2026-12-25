@@ -145,6 +145,11 @@ A commit that was sent and not yet answered has not failed: the window waits for
 The consumers then seek back to the last committed offsets, and the whole window is handled again in a fresh transaction.
 The committed output still holds each reply once.
 
+A publish can also fail before it gets into a window, when the window cannot be opened or the commit before it has no answer.
+Its record is then read again once no window is open, even though its handler has settled it.
+While windows do not open, the next try comes no sooner than a second later.
+A handler that gives up a publish, under a timeout of its own or in `select!`, answers `retry()` if it still wants the result.
+
 A process killed before it asked for its commit leaves the transaction to the cluster: the replies stay invisible, the offsets do not move, and the orders are read again.
 At shutdown a handler may wait behind an unanswered commit for up to the transaction's time, which [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) shortens.
 Kubernetes kills a pod 30 seconds after `SIGTERM` by default, and under this pipeline nothing is lost or doubled by that.

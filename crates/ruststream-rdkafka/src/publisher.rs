@@ -1883,6 +1883,12 @@ impl KafkaTransactionalPublisher {
         }
     }
 
+    /// Holds back a publish whose window did not open, whatever stopped it: its record is read
+    /// again, and no sooner than this. Ends early when the broker closes.
+    pub(crate) async fn pause_after_failed_begin(&self) {
+        pause(&self.inner.state).await;
+    }
+
     /// Opens a transaction if nothing stands in the way, or names what does.
     // The guard spans the begin call on purpose, so clippy's earlier drop would be a race.
     #[allow(clippy::significant_drop_tightening)]
