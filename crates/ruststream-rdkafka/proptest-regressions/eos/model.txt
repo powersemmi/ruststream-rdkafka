@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 81730d441c6c05ce6ca0ff60a345dd796a6635d7d84a4ed25365d1798e679f43 # shrinks to [BeginFails, Handle(0, Publish), Handle(1, Publish), Seek { subscription: 1, partition: 0, offset: 0 }]
+cc de9227e17c10e218fbbf2f50221805883b4097d7a28cf42685f95ea76f28eb57 # shrinks to [KeepAnswer { done: false }, Handle(1, Publish), Wait(150), Seek { subscription: 1, partition: 0, offset: 0 }, Handle(1, Foreign)]

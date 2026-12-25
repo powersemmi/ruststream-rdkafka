@@ -537,6 +537,9 @@ pub(crate) struct PipelineInner {
     /// Set while some partition waits to be read again for a publish that never got into a
     /// window.
     lost: AtomicBool,
+    /// The answer the next commit is to wait for, where the model test keeps one back.
+    #[cfg(all(test, feature = "testing"))]
+    answer: Mutex<Option<model::Answer>>,
 }
 
 impl PipelineInner {
@@ -1093,6 +1096,8 @@ impl EosPipeline {
             reported: Mutex::new(HashSet::new()),
             unsourced: Mutex::new(HashSet::new()),
             lost: AtomicBool::new(false),
+            #[cfg(all(test, feature = "testing"))]
+            answer: Mutex::new(None),
         });
         link.set(&inner);
         inner
@@ -2284,6 +2289,10 @@ async fn went_through(
 /// Commits, asking again for as long as the commit is sent and not answered: the window neither
 /// rewinds nor aborts before it knows how the transaction ended.
 async fn commit_answered(inner: &PipelineInner) -> Result<(), KafkaError> {
+    #[cfg(all(test, feature = "testing"))]
+    if let Some(answer) = model::kept_answer(inner).await {
+        return answer;
+    }
     let mut reported = false;
     loop {
         match inner.publisher.commit().await {
@@ -2597,6 +2606,9 @@ impl Publisher for EosPipeline {
         sent
     }
 }
+
+#[cfg(all(test, feature = "testing"))]
+mod model;
 
 #[cfg(test)]
 mod tests {

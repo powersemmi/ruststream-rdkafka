@@ -35,6 +35,7 @@ bytes = "1"
 # The cart a delivery carries its record on (see `record`).
 yoke = { version = "0.8", features = ["derive"] }
 futures = "0.3"
+proptest = "1.12.0"
 # The batch stream's pinned step (see `batch`): a projection, no runtime cost.
 pin-project-lite = "0.2"
 thiserror = "2"
