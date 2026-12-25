@@ -40,5 +40,6 @@ mod schema_descriptor_live;
 mod schema_registry;
 mod schema_registry_frame;
 mod secrets;
+mod seek;
 mod startup;
 mod transaction_commit;

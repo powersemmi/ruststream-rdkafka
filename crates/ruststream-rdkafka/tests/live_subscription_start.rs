@@ -31,6 +31,7 @@ use ruststream_rdkafka::{
 use serde::{Deserialize, Serialize};
 
 use crate::live::{self, create_topic};
+use crate::seek;
 
 /// Well inside the group's rebalance timeout (`max.poll.interval.ms`, five minutes), which is how
 /// long a group waits for a member nobody polls: a stalled join fails the test at this bound.
@@ -68,6 +69,26 @@ async fn publish_to(broker: &ConnectedKafkaBroker, topic: &str, partition: i32, 
         )
         .await
         .expect("publish");
+}
+
+/// A group with more members than partitions: a `seek` before the first read, on a member that
+/// has nothing, is still there when a partition comes to it, although the group handed it an
+/// empty assignment in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_survives_an_empty_assignment() {
+    let Some(url) = kafka_url() else { return };
+    let topic = unique("waiting-seek");
+    create_topic(&url, &topic, 1).await;
+    seek::a_seek_waits_for_a_partition(&url, &topic).await;
+}
+
+/// The same for `start_at(..)` at the mount.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_at_survives_an_empty_assignment() {
+    let Some(url) = kafka_url() else { return };
+    let topic = unique("waiting-start-at");
+    create_topic(&url, &topic, 1).await;
+    seek::start_at_waits_for_a_partition(&url, &topic).await;
 }
 
 /// Two members of a fresh group join one after the other, and neither stream is polled before
