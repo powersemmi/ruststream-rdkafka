@@ -14,6 +14,8 @@ It is the consume-transform-produce shape of Kafka (KIP-447), named `EosPublish`
 [`KafkaEosPublish::new`](api:ruststream_rdkafka::KafkaEosPublish::new) takes the pipeline id, which is also the producer's [transactional id](../index.md).
 Each source subscription names the same id in [`Commit::Transactional`](api:ruststream_rdkafka::Commit::Transactional): its consumer stops committing on its own, and the pipeline commits its offsets.
 One pipeline serves every lane of a `workers(n, by_key)` pool: publishes join the open transaction concurrently, and only the commit is exclusive.
+Naming one id in several places of a service, on several handlers, slots or replies, shares one pipeline: one producer and one window.
+Every such place gives the same commit interval, transaction timeout and queue timeout, or the start refuses them with `KafkaError::InvalidOptions`.
 [Choosing the kind of transaction](../index.md#choosing-the-kind-of-transaction) compares it with a transaction per partition.
 
 The pipeline works in windows.

@@ -30,21 +30,21 @@ use ruststream::runtime::{ForReply, Outgoing, PublishContext, PublishTransform, 
 use ruststream::{
     Lend, OutgoingMessage, PairError, PublishPolicy, Publisher, Str, TransactionalPublisher as _,
 };
-use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tracing::{debug, error, warn};
 
 pub use self::options::{EosOptions, EosPublishSteps};
-use crate::broker::ConnectedKafkaBroker;
+use crate::broker::{ConnState, ConnectedKafkaBroker};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
 use crate::message::KafkaMessage;
 use crate::publisher::{
     CALL_SLICE, KafkaOutcome, KafkaPublish, KafkaTransactionalPublish, KafkaTransactionalPublisher,
-    refused,
+    refused, transaction_time,
 };
 use crate::seek::RecordPosition;
 use crate::tracker::{
@@ -491,7 +491,12 @@ impl From<KafkaError> for Abort {
 /// How a subscription reaches the pipeline that commits its positions, whichever of the two
 /// comes up first: the pipeline registers itself here when it pairs.
 #[derive(Default)]
-pub(crate) struct PipelineLink(Mutex<Weak<PipelineInner>>);
+pub(crate) struct PipelineLink {
+    live: Mutex<Weak<PipelineInner>>,
+    /// Held while a pairing looks the live pipeline up and builds one, so that two pairings of
+    /// one id at the same time end with one.
+    pairing: AsyncMutex<()>,
+}
 
 impl std::fmt::Debug for PipelineLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -501,7 +506,7 @@ impl std::fmt::Debug for PipelineLink {
 
 impl PipelineLink {
     fn set(&self, pipeline: &Arc<PipelineInner>) {
-        *self.0.lock().expect("pipeline link mutex poisoned") = Arc::downgrade(pipeline);
+        *self.live.lock().expect("pipeline link mutex poisoned") = Arc::downgrade(pipeline);
     }
 
     /// Shows a new subscription to the pipeline, which may have a window open: a reposition of
@@ -517,7 +522,7 @@ impl PipelineLink {
     }
 
     fn get(&self) -> Option<Arc<PipelineInner>> {
-        self.0
+        self.live
             .lock()
             .expect("pipeline link mutex poisoned")
             .upgrade()
@@ -561,6 +566,16 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
 /// 3. The records: a reply joins the window through the [`EosReplies`] transform, and a handler
 ///    that publishes through a slot names the delivery with the
 ///    [`source`](EosPublishSteps::source) step.
+///
+/// One connection has one live pipeline per id. Every place that names the id, a reply or a slot
+/// of any handler, shares it: one producer and one window, so the handlers commit and abort
+/// together. Those places give the same [`commit_interval`](KafkaEosPublish::commit_interval),
+/// [`transaction_timeout`](KafkaEosPublish::transaction_timeout) and
+/// [`queue_timeout`](KafkaEosPublish::queue_timeout); pairing a different value is refused with
+/// [`KafkaError::InvalidOptions`], which names the id and the setting. Once every handle of the
+/// pipeline is dropped and its last window has ended, the next pairing builds a new one. Two
+/// connections of one process are two instances, as two processes are: they replace each other's
+/// producer under one id.
 ///
 /// A subscription of the pipeline ends the transaction a killed instance left open under the same
 /// id before it waits for its offsets; one left under another id holds the start until the cluster
@@ -662,12 +677,49 @@ impl KafkaEosPublish {
     pub fn id(&self) -> &str {
         self.transactional.id()
     }
+
+    /// Whether this policy asks for what the live pipeline of its id was built with; the error
+    /// names the first setting that differs.
+    fn agrees_with(&self, live: &PipelineInner, state: &ConnState) -> Result<(), KafkaError> {
+        let publisher = &live.publisher;
+        let asked_time = transaction_time(&self.transactional.producer_config(state))?;
+        let differs = |setting: &str, live: &dyn std::fmt::Debug, asked: &dyn std::fmt::Debug| {
+            Err(KafkaError::InvalidOptions(format!(
+                "the exactly-once pipeline `{}` is named twice with a different {setting}: \
+                 {live:?} and {asked:?}; give every place that names the id the same settings",
+                self.id(),
+            )))
+        };
+        if live.interval != self.interval {
+            return differs("commit_interval", &live.interval, &self.interval);
+        }
+        if publisher.transaction_time() != asked_time {
+            return differs(
+                "transaction_timeout",
+                &publisher.transaction_time(),
+                &asked_time,
+            );
+        }
+        let asked_queue = self.transactional.queue_timeout_setting();
+        if publisher.queue_timeout() != asked_queue {
+            return differs("queue_timeout", &publisher.queue_timeout(), &asked_queue);
+        }
+        Ok(())
+    }
 }
 
 impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
     type Live = EosPipeline;
 
     async fn pair(self, connected: &ConnectedKafkaBroker) -> Result<Self::Live, PairError> {
+        let state = connected.state();
+        state.ensure_open(self.id()).map_err(PairError::new)?;
+        let link = state.pipeline_link(self.id());
+        let _pairing = link.pairing.lock().await;
+        if let Some(inner) = link.get() {
+            self.agrees_with(&inner, state).map_err(PairError::new)?;
+            return Ok(EosPipeline { inner });
+        }
         let interval = self.interval;
         let publisher = self.transactional.pair(connected).await?;
         Ok(EosPipeline::new(publisher, interval))
@@ -1603,6 +1655,52 @@ mod tests {
     #[cfg(feature = "testing")]
     use crate::{Commit, KafkaTopic, StartOffset};
     use crate::{KafkaBroker, KafkaPublish};
+
+    /// Two pairings of one id at the same time end with one pipeline, and once no handle of it is
+    /// left and its window has ended the next pairing builds a new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pairings_of_one_id_share_a_pipeline_while_it_has_a_handle() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let policy = KafkaEosPublish::new("paired-twice");
+        let (first, second) =
+            tokio::join!(policy.clone().pair(&broker), policy.clone().pair(&broker));
+        let (first, second) = (first.expect("pair"), second.expect("pair"));
+        assert!(Arc::ptr_eq(&first.inner, &second.inner), "one pipeline");
+
+        let read = "1.0.0".parse().expect("a read position");
+        let source = RecordPosition::new("in", 0, 0).read_in(Some(read));
+        first
+            .publish(
+                OutgoingMessage::new("paired-out", b"output"),
+                Some(&EosOptions::default().source(source)),
+            )
+            .await
+            .expect("publish into a window");
+        let pipeline = Arc::downgrade(&first.inner);
+        drop((first, second));
+        // The window's task holds the pipeline until its window has ended.
+        let other = policy.commit_interval(Duration::from_millis(5));
+        other
+            .clone()
+            .pair(&broker)
+            .await
+            .map(drop)
+            .expect_err("the window of the first pipeline is open");
+        timeout(Duration::from_secs(10), async {
+            while pipeline.upgrade().is_some() {
+                task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the window ends");
+        // Settings of a pipeline that is gone bind nobody.
+        other.pair(&broker).await.expect("a new pipeline");
+        broker.shutdown().await.expect("shutdown");
+    }
 
     /// A publish dropped while its window's transaction opens leaves the window openable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

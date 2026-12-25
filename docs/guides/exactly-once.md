@@ -126,6 +126,8 @@ Give every running instance of the service its own id, for example from the pod'
 [`per_partition`](../components/transactions/per-partition.md) makes the id a base: the publishers of `invoice` take the ids `invoicing-1-p0`, `invoicing-1-p1` and so on.
 
 [`EosPublish::new("enrichment-1")`](api:ruststream_rdkafka::KafkaEosPublish::new) is the pipeline, and its id is the one the subscription's commit mode names.
+Naming one id in several places of the service, on several slots or replies, shares one pipeline: one producer and one window.
+Give every such place the same settings, or the start refuses them.
 [`EosReplies`](../components/transactions/exactly-once/eos-replies.md) carries each delivery's source position onto its reply, which is how the pipeline pairs the two.
 Without it the first reply fails instead of leaving outside the transaction.
 
