@@ -17,6 +17,7 @@ use std::future::pending;
 use std::hash::{BuildHasher as _, RandomState};
 use std::mem;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -416,47 +417,65 @@ impl Window {
     /// Why a publish on behalf of `source` is refused, if it is: its record is being read
     /// again, it names a batch any of whose records has gone back (to be read again, or to
     /// the partition's next owner), or it stands for a record at or behind a held offset, whose
-    /// output could never commit with its input. A batch refused for that holds every partition
-    /// it came from, so that none of its records commits without a result.
+    /// output could never commit with its input. A batch with a held record holds every
+    /// partition it came from, whatever else is wrong with it, so that none of its records
+    /// commits without a result.
     fn refusal(
         &mut self,
         tracker: Option<&CommitTracker>,
         participant: Participant,
         source: &RecordPosition,
     ) -> Option<KafkaError> {
+        if let Some(parts) = source.batch()
+            && let Some(tracker) = tracker.filter(|tracker| tracker.holds_back())
+            && let Some(held) = parts
+                .iter()
+                .find_map(|part| tracker.held(part.index(), part.highest))
+        {
+            for part in parts {
+                tracker.hold(
+                    part.index(),
+                    part.lowest,
+                    part.highest,
+                    Some(part.generation()),
+                );
+            }
+            self.fail_if_held(tracker);
+            return Some(behind_held(source, held));
+        }
         if self.superseded(source) {
             return Some(superseded(source));
         }
         let Some(parts) = source.batch() else {
             let tracker = tracker.filter(|tracker| tracker.holds_back())?;
-            let held = tracker.held(participant.1, source.offset())?;
-            return Some(behind_held(source, held));
+            if let Some(held) = tracker.held(participant.1, source.offset()) {
+                return Some(behind_held(source, held));
+            }
+            return tracker
+                .lost(participant.1, source.offset())
+                .then(|| superseded(source));
         };
         let tracker = tracker?;
         if let Some((topic, partition)) = tracker.stale(parts) {
             return Some(batch_superseded(source, &topic, partition));
         }
-        if !tracker.holds_back() {
-            return None;
-        }
-        let held = parts
-            .iter()
-            .find_map(|part| tracker.held(part.index(), part.highest))?;
-        for part in parts {
-            tracker.hold(part.index(), part.lowest, part.highest, None);
-        }
-        self.fail_if_held(tracker);
-        Some(behind_held(source, held))
+        // `lost` locks the tracker for each part, so it is asked only where something is.
+        (tracker.holds_back()
+            && parts
+                .iter()
+                .any(|part| tracker.lost(part.index(), part.highest)))
+        .then(|| superseded(source))
     }
 
-    /// Fails the window when it holds a record of `tracker` at or behind a held offset: it
-    /// could never commit, so it aborts at once and the replay is refused at its publish.
+    /// Fails the window when it holds a record of `tracker` at or behind an offset nothing may
+    /// be committed past, held or to be read again: it could never commit, so it aborts at
+    /// once.
     fn fail_if_held(&mut self, tracker: &CommitTracker) -> bool {
         if !tracker.holds_back() {
             return false;
         }
         let held = self.enrolled.iter().any(|(participant, enrolled)| {
-            participant.0 == tracker.id() && tracker.held(participant.1, enrolled.highest).is_some()
+            participant.0 == tracker.id() && tracker.stopped(participant.1, enrolled.highest)
         });
         if held {
             self.failed.get_or_insert(Failure::Retried);
@@ -479,6 +498,16 @@ impl Window {
                     .get(&read.partition())
                     .is_some_and(|current| read.generation() < *current)
             })
+    }
+
+    /// Whether the window holds a record of `tracker` that has not settled.
+    fn waits_for(&self, tracker: &CommitTracker) -> bool {
+        self.enrolled.iter().any(|(participant, enrolled)| {
+            participant.0 == tracker.id()
+                && tracker
+                    .stored_position(&enrolled.topic, enrolled.partition)
+                    .is_none_or(|stored| stored < enrolled.highest)
+        })
     }
 }
 
@@ -505,6 +534,9 @@ pub(crate) struct PipelineInner {
     reported: Mutex<HashSet<u64>>,
     /// The destinations of records that named no source and have been logged.
     unsourced: Mutex<HashSet<String>>,
+    /// Set while some partition waits to be read again for a publish that never got into a
+    /// window.
+    lost: AtomicBool,
 }
 
 impl PipelineInner {
@@ -532,6 +564,33 @@ impl PipelineInner {
             .iter()
             .filter_map(EosSource::upgrade)
             .collect()
+    }
+
+    /// Takes every partition marked by a publish that never got into a window back to where an
+    /// aborted one is read again from. Only with no window open: an open one may hold the
+    /// partition, and nothing is rewound under a commit that has no answer.
+    fn reread_lost(&self) {
+        if !self.lost.load(Ordering::Acquire) {
+            return;
+        }
+        let sources = self.live_sources();
+        let mut window = self.window.lock().expect("window mutex poisoned");
+        if window.phase != Phase::Idle {
+            return;
+        }
+        self.lost.store(false, Ordering::Release);
+        for source in &sources {
+            // As a window's opening does: a reposition nobody took since would keep the
+            // partition from being rewound.
+            window.supersede(source.tracker.take_repositioned());
+            for (topic, partition) in source.tracker.lost_partitions() {
+                match source.rewind(&topic, partition) {
+                    Some(read) => window.supersede([read]),
+                    // Still marked: tried again the next time the pipeline is idle.
+                    None => self.lost.store(true, Ordering::Release),
+                }
+            }
+        }
     }
 
     fn has_failed(&self) -> bool {
@@ -707,15 +766,14 @@ impl PipelineLink {
 /// - A delivery its partition has moved on from is already on its way back.
 /// - A delivery at or behind a held offset is not delivered again: its publish would be refused
 ///   the same way. Its record comes back after a restart, a seek or a rebalance.
+/// - A delivery at or behind one to be read again is not requeued: the rewind brings it back.
 pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
     let tracker = Arc::clone(delivery.tracker());
     let Some(moved) = tracker.moved_before(slot) else {
         return;
     };
     if tracker.holds_back()
-        && tracker
-            .held(tracker.read_position(slot).partition().1, delivery.offset())
-            .is_some()
+        && tracker.stopped(tracker.read_position(slot).partition().1, delivery.offset())
     {
         // The position stays behind the held offset, so settling it commits nothing.
         let _ = delivery.settle();
@@ -756,7 +814,8 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
 /// [`transaction_timeout`](KafkaEosPublish::transaction_timeout) and
 /// [`queue_timeout`](KafkaEosPublish::queue_timeout); pairing a different value is refused with
 /// [`KafkaError::InvalidOptions`], which names the id and the setting. Once every handle of the
-/// pipeline is dropped and its last window has ended, the next pairing builds a new one. Two
+/// pipeline and every subscription that commits by it is dropped, and its last window has ended,
+/// the next pairing builds a new one. Two
 /// connections of one process are two instances, as two processes are: they replace each other's
 /// producer under one id.
 ///
@@ -1033,6 +1092,7 @@ impl EosPipeline {
             sources: Mutex::new(Vec::new()),
             reported: Mutex::new(HashSet::new()),
             unsourced: Mutex::new(HashSet::new()),
+            lost: AtomicBool::new(false),
         });
         link.set(&inner);
         inner
@@ -1093,6 +1153,9 @@ impl EosPipeline {
                     if failed {
                         self.inner.interrupted.notify_one();
                     }
+                    // The core acknowledges a refused publish: what of the record or batch is
+                    // still of its generation comes back.
+                    self.read_again(source, participant);
                     return Err(refused);
                 }
                 let action = match window.phase {
@@ -1132,7 +1195,8 @@ impl EosPipeline {
                 Admission::Admitted(epoch) => return Ok(Admitted::new(&self.inner, epoch)),
                 Admission::Wait => {
                     self.wait_turn(phase_changed, unanswered, &mut give_up)
-                        .await?;
+                        .await
+                        .inspect_err(|_| self.read_again(source, participant))?;
                 }
                 Admission::Opener => return self.open_window(source, participant).await,
             }
@@ -1162,7 +1226,9 @@ impl EosPipeline {
             "a record for {name} names no source delivery, so the exactly-once pipeline {id} has \
              no offset to commit it with: it is not published, and its input can be committed \
              without it. Until the service restarts, no exactly-once pipeline of this \
-             `KafkaBroker` commits offsets of records that publish nothing; {fix}"
+             `KafkaBroker` commits without a publish: the offsets of records that publish \
+             nothing wait for a window with a publish, which carries them, or for the restart; \
+             {fix}"
         );
         let mut reported = self
             .inner
@@ -1248,25 +1314,29 @@ impl EosPipeline {
         source: &RecordPosition,
         participant: Participant,
     ) {
-        let held = match source.batch() {
-            // A part read again since belongs to the replay.
-            Some(parts) if tracker.stale(parts).is_none() => {
+        // A part read again since belongs to the replay; the others are held all the same.
+        let held = source.batch().map_or_else(
+            || {
+                tracker
+                    .hold(
+                        participant.1,
+                        source.offset(),
+                        source.offset(),
+                        source.read().map(ReadPosition::generation),
+                    )
+                    .is_some()
+            },
+            |parts| {
                 parts
                     .iter()
-                    .filter_map(|part| tracker.hold(part.index(), part.lowest, part.highest, None))
+                    .filter_map(|part| {
+                        let generation = Some(part.generation());
+                        tracker.hold(part.index(), part.lowest, part.highest, generation)
+                    })
                     .count()
                     > 0
-            }
-            Some(_) => false,
-            None => tracker
-                .hold(
-                    participant.1,
-                    source.offset(),
-                    source.offset(),
-                    source.read().map(ReadPosition::generation),
-                )
-                .is_some(),
-        };
+            },
+        );
         if !held {
             return;
         }
@@ -1303,6 +1373,58 @@ impl EosPipeline {
                 "{origin} is held at {topic}[{partition}] offset {offset} too",
             );
         }
+    }
+
+    /// Has what `source` stands for read again, after a publish for it failed with no window
+    /// to abort: the core acknowledges a delivery whose reply was not published.
+    fn read_again(&self, source: &RecordPosition, participant: Participant) {
+        let Some(tracker) = self
+            .inner
+            .sources
+            .lock()
+            .expect("sources mutex poisoned")
+            .iter()
+            .filter_map(|source| source.tracker.upgrade())
+            .find(|tracker| tracker.id() == participant.0)
+        else {
+            return;
+        };
+        // A part read again since belongs to the replay; the others are marked all the same.
+        let marked = source.batch().map_or_else(
+            || {
+                tracker.lose(
+                    participant.1,
+                    source.offset(),
+                    source.offset(),
+                    source.read().map(ReadPosition::generation),
+                )
+            },
+            |parts| {
+                parts
+                    .iter()
+                    .filter(|part| {
+                        let generation = Some(part.generation());
+                        tracker.lose(part.index(), part.lowest, part.highest, generation)
+                    })
+                    .count()
+                    > 0
+            },
+        );
+        if !marked {
+            return;
+        }
+        // Another publisher may have opened a window over the partition since.
+        let failed = self
+            .inner
+            .window
+            .lock()
+            .expect("window mutex poisoned")
+            .fail_if_held(&tracker);
+        if failed {
+            self.inner.interrupted.notify_one();
+        }
+        self.inner.lost.store(true, Ordering::Release);
+        self.inner.reread_lost();
     }
 
     /// Whose partition a publish on behalf of `source` settles in. A position taken from a
@@ -1395,19 +1517,11 @@ impl EosPipeline {
             window.supersede(repositioned);
             window.refusal(consulted.as_deref(), participant, source)
         };
+        let refusing = refused.is_some();
         let begun = match refused {
             Some(refused) => Err(refused),
             None => self.inner.publisher.begin().await,
         };
-        // Looked up whatever its flags said before the begin: a hold may have landed since.
-        let tracker = self
-            .inner
-            .sources
-            .lock()
-            .expect("sources mutex poisoned")
-            .iter()
-            .filter_map(|source| source.tracker.upgrade())
-            .find(|tracker| tracker.id() == participant.0);
         // A reposition landing from here on voids the window whatever it holds.
         let mut window = self.inner.window.lock().expect("window mutex poisoned");
         match begun {
@@ -1418,7 +1532,7 @@ impl EosPipeline {
                 window.publishing = 0;
                 window.enroll(consulted.as_deref(), participant, source);
                 // A partition held while the transaction was beginning.
-                if let Some(tracker) = tracker.as_deref() {
+                if let Some(tracker) = consulted.as_deref() {
                     window.fail_if_held(tracker);
                 }
                 let epoch = window.epoch;
@@ -1437,19 +1551,28 @@ impl EosPipeline {
             Err(err) => {
                 // Ahead of `opening`, which takes the lock again.
                 drop(window);
+                if refusing {
+                    self.read_again(source, participant);
+                }
                 // And ahead of the pause, which the next publish does not wait behind.
                 drop(opening);
-                self.inner.publisher.pause_if_dead().await;
+                if refusing {
+                    self.inner.publisher.pause_if_dead().await;
+                } else {
+                    // Marked as the guard goes: after the pause, so the next try of the record
+                    // is at least that far off, and also when the publish is dropped in it.
+                    let _lost = ReadAgain(self, source, participant);
+                    self.inner.publisher.pause_after_failed_begin().await;
+                }
                 Err(err)
             }
         }
     }
 
-    /// Whether any source of the open window has a pending reposition; `participant`'s tracker
-    /// where admitting has to consult it, which is where its subscription hands out batches or
-    /// has a held partition; and whether this pipeline commits it at all.
-    /// Reads the cached source list (refreshed once per window) and an atomic or two per source,
-    /// so it stays cheap enough for the publish path.
+    /// Whether any source of the open window has a pending reposition; `participant`'s tracker,
+    /// whatever it holds back now, because a hold may land before the caller takes the window's
+    /// lock; and whether this pipeline commits it at all. Reads the cached source list (refreshed
+    /// once per window) and an atomic per source, so it stays cheap enough for the publish path.
     fn survey(&self, participant: Participant) -> (bool, Option<Arc<CommitTracker>>, bool) {
         let mut voided = false;
         let mut consulted = None;
@@ -1465,9 +1588,7 @@ impl EosPipeline {
             voided = voided || tracker.is_repositioned();
             if tracker.id() == participant.0 {
                 committed = true;
-                if tracker.hands_batches() || tracker.holds_back() {
-                    consulted = Some(tracker);
-                }
+                consulted = Some(tracker);
             }
         }
         drop(sources);
@@ -1487,6 +1608,15 @@ fn reread_sources(
     cached
 }
 
+/// Has the record of a publish whose window did not open read again, once dropped.
+struct ReadAgain<'a>(&'a EosPipeline, &'a RecordPosition, Participant);
+
+impl Drop for ReadAgain<'_> {
+    fn drop(&mut self) {
+        self.0.read_again(self.1, self.2);
+    }
+}
+
 /// The window a publish is opening. Dropped before the window is open, it returns the window to
 /// idle for the next publish.
 struct Opening<'a>(&'a PipelineInner);
@@ -1498,6 +1628,7 @@ impl Drop for Opening<'_> {
         };
         window.phase = Phase::Idle;
         drop(window);
+        self.0.reread_lost();
         self.0.phase_changed.notify_waiters();
     }
 }
@@ -1576,8 +1707,8 @@ fn behind_held(source: &RecordPosition, held: i64) -> KafkaError {
 fn superseded(source: &RecordPosition) -> KafkaError {
     KafkaError::Publish(
         format!(
-            "{}[{}] is being read again from offset {} or below, after an aborted EOS window or a \
-             reposition; this delivery is superseded by its replay",
+            "{}[{}] is being read again from offset {} or below, after an aborted EOS window, a failed \
+             publish or a reposition; this delivery is superseded by its replay",
             source.topic(),
             source.partition(),
             source.offset(),
@@ -1618,7 +1749,7 @@ async fn commit_idle_positions(pipeline: Weak<PipelineInner>, interval: Duration
             return;
         }
         match commit_idle(&inner).await {
-            Ok(()) => failing = false,
+            Ok(_) => failing = false,
             Err(err) => {
                 if !mem::replace(&mut failing, true) {
                     warn!(
@@ -1635,13 +1766,14 @@ async fn commit_idle_positions(pipeline: Weak<PipelineInner>, interval: Duration
 }
 
 /// Runs a window with no publishes where a settled position is past the last committed one.
-/// Nothing is rewound when it fails: it produced nothing.
-async fn commit_idle(inner: &PipelineInner) -> Result<(), KafkaError> {
+/// Nothing is rewound when it fails: it produced nothing. `false` where a window holds the
+/// pipeline, so nothing was looked at.
+async fn commit_idle(inner: &PipelineInner) -> Result<bool, KafkaError> {
     let state = inner.publisher.state();
     // A record refused for naming no source is acknowledged all the same, and committing it
     // would lose it.
     if state.refused_unsourced() {
-        return Ok(());
+        return Ok(true);
     }
     drop(reread_sources(&inner.sources, || {
         state.eos_sources(&inner.id)
@@ -1651,12 +1783,12 @@ async fn commit_idle(inner: &PipelineInner) -> Result<(), KafkaError> {
         .iter()
         .any(|source| source.tracker.has_uncommitted())
     {
-        return Ok(());
+        return Ok(true);
     }
     {
         let mut window = inner.window.lock().expect("window mutex poisoned");
         if window.phase != Phase::Idle {
-            return Ok(());
+            return Ok(false);
         }
         window.phase = Phase::Opening;
     }
@@ -1686,7 +1818,7 @@ async fn commit_idle(inner: &PipelineInner) -> Result<(), KafkaError> {
     }
     end_window(inner);
     match outcome {
-        Ok(()) | Err(Abort::Retried) => Ok(()),
+        Ok(()) | Err(Abort::Retried) => Ok(true),
         Err(Abort::Commit(err) | Abort::Failed(err)) => Err(err),
         Err(Abort::Stalled(stall)) => Err(KafkaError::Publish(stall.into())),
     }
@@ -1703,6 +1835,7 @@ fn end_window(inner: &PipelineInner) {
         window.failed = None;
         window.epoch += 1;
     }
+    inner.reread_lost();
     inner.phase_changed.notify_waiters();
 }
 
@@ -1762,29 +1895,36 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
     }
     let pipeline = Arc::clone(&inner);
     let farewell = state.runtime().spawn(async move {
-        loop {
+        // A window that commits takes these positions along, and another publish may take the
+        // pipeline each time it is free.
+        while source.tracker.has_uncommitted() {
             let phase_changed = pipeline.phase_changed.notified();
-            {
-                let mut window = pipeline.window.lock().expect("window mutex poisoned");
-                if window.phase == Phase::Idle {
+            match commit_idle(&pipeline).await {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(
+                        target: "ruststream_rdkafka",
+                        pipeline = %pipeline.id,
+                        error = %err,
+                        "the last offsets of a closing subscription are not committed",
+                    );
                     break;
                 }
-                window.hurried = true;
             }
+            let stuck = {
+                let mut window = pipeline.window.lock().expect("window mutex poisoned");
+                if window.phase != Phase::Idle {
+                    window.hurried = true;
+                }
+                window.waits_for(&source.tracker)
+            };
             pipeline.interrupted.notify_one();
             // A window waiting for a delivery nobody will settle now is left to its deadline.
-            if source.tracker.has_outstanding() {
+            if stuck {
                 return;
             }
             phase_changed.await;
-        }
-        if let Err(err) = commit_idle(&pipeline).await {
-            warn!(
-                target: "ruststream_rdkafka",
-                pipeline = %pipeline.id,
-                error = %err,
-                "the last offsets of a closing subscription are not committed",
-            );
         }
         drop(source);
     });
@@ -2414,7 +2554,11 @@ impl Publisher for EosPipeline {
     /// [`KafkaError::Closed`] once the broker has shut down, and [`KafkaError::Publish`] when
     /// opening the transaction or producing the record fails, or when the delivery's window
     /// aborted and its record is being delivered again. The right response to a failed publish is
-    /// to fail the handler (`retry()`): the record comes back either way.
+    /// to fail the handler (`retry()`): the record comes back either way. Three
+    /// [`KafkaError::InvalidOptions`] refusals are the exception, and mark nothing to be read
+    /// again: of a position built by hand, of a record that names no source, and of a delivery of a
+    /// subscription that no pipeline commits. There the handler has to answer `retry()`, or the
+    /// mount has to be put right.
     /// [`KafkaError::TransactionOutcomeUnknown`] when the window before has not had its commit
     /// answered within the transaction's time.
     ///
@@ -2458,16 +2602,18 @@ impl Publisher for EosPipeline {
 mod tests {
     use std::pin::pin;
     #[cfg(feature = "testing")]
-    use std::{error::Error, future::poll_fn, iter::successors};
+    use std::{error::Error, future::poll_fn, iter::successors, thread};
 
     use futures::StreamExt as _;
+    #[cfg(feature = "testing")]
+    use futures::executor::block_on;
     use rdkafka::mocking::MockCluster;
     #[cfg(feature = "testing")]
     use ruststream::testing::InProcess as _;
     #[cfg(feature = "testing")]
     use ruststream::{
         BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, IncomingMessage as _,
-        Settle as _,
+        Seekable as _, Seeker as _, Settle as _,
     };
     use ruststream::{
         Broker as _, ConnectedBroker as _, OutgoingMessage, Subscriber as _,
@@ -2483,7 +2629,7 @@ mod tests {
     use crate::context::KafkaBatchContext;
     use crate::{Commit, KafkaBroker, KafkaPublish, KafkaSubscriber, KafkaTopic, StartOffset};
     #[cfg(feature = "testing")]
-    use crate::{KafkaMessage, KafkaTopics};
+    use crate::{KafkaMessage, KafkaOptions, KafkaPosition, KafkaTopics};
 
     /// Two pairings of one id at the same time end with one pipeline, and once no handle of it is
     /// left and its window has ended the next pairing builds a new one.
@@ -3901,6 +4047,38 @@ mod tests {
         );
     }
 
+    /// A hold that lands while a later record of its partition is on its way into an open window
+    /// keeps that record out: with it the window could not commit, and nothing would end it before
+    /// its transaction's time.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_taken_while_a_later_record_is_admitted_refuses_it() {
+        let (_broker, owner, _foreign, _subscriber, deliveries) = two_pipelines().await;
+        let [first, second, _third, other] = <[_; 4]>::try_from(deliveries).expect("four");
+        publish_for(&owner, other.record_position())
+            .await
+            .expect("the window opens");
+        let tracker = tracker_of(&owner, 0);
+        let (held, later) = (first.record_position(), second.record_position());
+        let (_, index) = owner.participant(&held).expect("delivered");
+        let admitted = thread::scope(|scope| {
+            let mut window = owner.inner.window.lock().expect("window mutex poisoned");
+            let admitting = scope.spawn(|| {
+                block_on(owner.admit(&later))
+                    .map(drop)
+                    .map_err(|err| err.to_string())
+            });
+            // The other thread gets as far as the window's lock, which is held here.
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(tracker.hold(index, 0, 0, None), Some(0));
+            assert!(!window.fail_if_held(&tracker), "nothing of it is in yet");
+            drop(window);
+            admitting.join().expect("no panic")
+        });
+        let refused = admitted.expect_err("the window could never commit with it");
+        assert!(refused.contains("held at offset 0"), "{refused}");
+    }
+
     /// A service drops its handlers, and their publishers with them, before its subscriptions,
     /// whichever of the two came up first.
     #[cfg(feature = "testing")]
@@ -4107,6 +4285,43 @@ mod tests {
         }
     }
 
+    /// After a record refused for naming no source, settled positions begin no transaction.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_source_less_record_stops_a_commit_before_its_transaction() {
+        let (_broker, pipeline, _subscriber, delivery) = one_delivery("unbegun").await;
+        pipeline
+            .publish(OutgoingMessage::new("out", b"output"), None)
+            .await
+            .expect_err("no source");
+        delivery.ack().await.expect("settle");
+        // A begin would fail: the producer's transaction is taken.
+        pipeline.inner.publisher.begin().await.expect("taken");
+        assert!(matches!(commit_idle(&pipeline.inner).await, Ok(true)));
+    }
+
+    /// A record refused for naming no source while a window without publishes commits stops
+    /// that commit too: its input may be among the positions the window took.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_source_less_record_refused_under_a_commit_without_a_publish_aborts_it() {
+        let (broker, pipeline, _subscriber, delivery) = one_delivery("midway").await;
+        pipeline.inner.publisher.begin().await.expect("begin");
+        leave_a_commit_unanswered(&pipeline);
+        pipeline
+            .publish(OutgoingMessage::new("out", b"output"), None)
+            .await
+            .expect_err("no source");
+        delivery.ack().await.expect("settle");
+        let sources = pipeline.inner.live_sources();
+        assert!(matches!(
+            try_commit(&pipeline.inner, &sources).await,
+            Err(Abort::Retried)
+        ));
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(cluster.committed("lost", "in", 0), None);
+    }
+
     /// A subscriber dropped and a broker shut down within the commit interval leave nothing
     /// that settled uncommitted, with a window open or without one.
     #[cfg(feature = "testing")]
@@ -4132,6 +4347,47 @@ mod tests {
                 "published: {published}"
             );
         }
+    }
+
+    /// A delivery of one partition that its closing subscription never settles does not cost
+    /// another partition the open window that carries its result.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_outlasts_a_delivery_the_window_does_not_wait_for() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let cluster = broker.state().in_process().expect("in process");
+        cluster.create_partitioned("in", 2);
+        let pipeline = KafkaEosPublish::new("dropped")
+            .commit_interval(Duration::from_millis(100))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        for partition in 0..2 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(
+                    OutgoingMessage::new("in", b"input"),
+                    Some(&KafkaOptions::default().partition(partition)),
+                )
+                .await
+                .expect("publish an input");
+        }
+        let mut subscriber = reading(&broker, "dropped", "dropped").await;
+        let mut deliveries = read(&mut subscriber, 2).await;
+        deliveries.sort_by_key(KafkaMessage::partition);
+        let [published, retried] = <[_; 2]>::try_from(deliveries).expect("two");
+        publish_for(&pipeline, published.record_position())
+            .await
+            .expect("publish the result");
+        published.ack().await.expect("settle");
+        retried.nack(true).await.expect("retry");
+        drop(subscriber);
+        sleep(Duration::from_secs(10)).await;
+        assert_eq!(cluster.committed("dropped", "in", 0), Some(1));
+        assert_eq!(cluster.published("out").len(), 1);
     }
 
     /// A window that holds a record behind the refused one could never commit: it aborts at
@@ -4244,5 +4500,325 @@ mod tests {
                 "held already: {held_already}"
             );
         }
+    }
+
+    /// One subscription of `id` and its first delivery, not settled.
+    #[cfg(feature = "testing")]
+    async fn one_delivery(
+        id: &str,
+    ) -> (
+        ConnectedKafkaBroker,
+        EosPipeline,
+        KafkaSubscriber,
+        KafkaMessage,
+    ) {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new(id)
+            .commit_interval(Duration::from_millis(100))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut subscriber = reading(&broker, "lost", id).await;
+        let delivery = read(&mut subscriber, 1).await.pop().expect("one");
+        (broker, pipeline, subscriber, delivery)
+    }
+
+    /// The core acknowledges a delivery whose reply was not published; its record has to come
+    /// back all the same, and its offset has to stay.
+    #[cfg(feature = "testing")]
+    async fn assert_read_again(broker: &ConnectedKafkaBroker, subscriber: &mut KafkaSubscriber) {
+        sleep(Duration::from_secs(2)).await;
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(
+            cluster.committed("lost", "in", 0),
+            None,
+            "the offset is committed without a result"
+        );
+        assert_eq!(read(subscriber, 1).await[0].offset(), 0);
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_whose_transaction_did_not_begin_is_read_again() {
+        let (broker, pipeline, mut subscriber, delivery) = one_delivery("busy").await;
+        pipeline.inner.publisher.begin().await.expect("taken");
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect_err("no transaction for the window");
+        pipeline.inner.publisher.abort().await.expect("free again");
+        delivery.ack().await.expect("settle");
+        assert_read_again(&broker, &mut subscriber).await;
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_of_a_dead_producer_is_read_again() {
+        let (broker, pipeline, mut subscriber, delivery) = one_delivery("fenced").await;
+        let _fencer = KafkaPublish::default()
+            .transactional_id("fenced")
+            .pair(&broker)
+            .await
+            .expect("pair");
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect_err("fenced");
+        delivery.ack().await.expect("settle");
+        assert_read_again(&broker, &mut subscriber).await;
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_that_gave_up_behind_an_unanswered_commit_is_read_again() {
+        let (broker, pipeline, mut subscriber, delivery) = one_delivery("slow").await;
+        {
+            let mut window = pipeline.inner.window.lock().expect("window mutex poisoned");
+            window.phase = Phase::Committing;
+            window.commit_sent = true;
+        }
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect_err("the wait ran out");
+        delivery.ack().await.expect("settle");
+        end_window(&pipeline.inner);
+        assert_read_again(&broker, &mut subscriber).await;
+    }
+
+    /// A replay of a seek publishes behind an unanswered commit and gives up, and the commit is
+    /// answered: nobody has taken the reposition by then, and the record still has to come back.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_record_lost_under_a_reposition_nobody_took_is_read_again() {
+        let (broker, pipeline, mut subscriber, delivery) = one_delivery("repositioned").await;
+        leave_a_commit_unanswered(&pipeline);
+        subscriber
+            .seeker()
+            .seek(KafkaPosition::topic_offset("in", 0, 0))
+            .await
+            .expect("seek");
+        delivery.ack().await.expect("settle");
+        let replayed = read(&mut subscriber, 1).await.pop().expect("one");
+        publish_for(&pipeline, replayed.record_position())
+            .await
+            .expect_err("the wait ran out");
+        replayed.ack().await.expect("settle");
+        end_window(&pipeline.inner);
+        assert_read_again(&broker, &mut subscriber).await;
+    }
+
+    /// A batch with a record that has gone back publishes nothing, and its other records are
+    /// read again: the core acknowledges them all.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_batch_refused_for_a_record_gone_back_is_read_again() {
+        for gone in [0, 1] {
+            let (pipeline, _side, mut subscriber, source) = batch_of_two_partitions("rest").await;
+            let topics = [source.topic(), other_topic(&source)];
+            let tracker = tracker_of(&pipeline, 1);
+            tracker.reposition(&topics[gone].into(), 0);
+            publish_for(&pipeline, source.clone())
+                .await
+                .expect_err("a record has gone back");
+            let again = read(&mut subscriber, 1).await;
+            assert_eq!(
+                (again[0].topic().to_owned(), again[0].offset()),
+                (topics[1 - gone].to_owned(), 0),
+                "the other record can be committed without a result"
+            );
+        }
+    }
+
+    /// A window that commits takes the settled positions of a closing subscription along, so
+    /// its farewell ends there, however soon another publish takes the window.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_ends_with_the_window_that_commits_for_it() {
+        let (broker, pipeline, subscriber, delivery) = one_delivery("farewell").await;
+        let closing = Arc::downgrade(delivery.tracker());
+        delivery.ack().await.expect("settle");
+        // A window of the neighbours, committing.
+        pipeline.inner.publisher.begin().await.expect("begin");
+        leave_a_commit_unanswered(&pipeline);
+        drop(subscriber);
+        yield_now().await;
+        let sources = pipeline.inner.live_sources();
+        assert!(try_commit(&pipeline.inner, &sources).await.is_ok());
+        drop(sources);
+        end_window(&pipeline.inner);
+        // The next publish takes the window before the farewell runs.
+        leave_a_commit_unanswered(&pipeline);
+        for _ in 0..10 {
+            yield_now().await;
+        }
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(cluster.committed("lost", "in", 0), Some(1));
+        assert!(
+            closing.upgrade().is_none(),
+            "the farewell still holds the closed subscription"
+        );
+    }
+
+    /// Nothing arrives for a second of the paused clock.
+    #[cfg(feature = "testing")]
+    async fn assert_nothing_delivered(subscriber: &mut KafkaSubscriber) {
+        let mut stream = pin!(subscriber.stream());
+        let next = timeout(Duration::from_secs(1), stream.next()).await;
+        assert!(next.is_err(), "a delivery nobody asked for");
+    }
+
+    /// A window that waits for the answer of its commit, for as long as the test keeps it.
+    #[cfg(feature = "testing")]
+    fn leave_a_commit_unanswered(pipeline: &EosPipeline) {
+        let mut window = pipeline.inner.window.lock().expect("window mutex poisoned");
+        window.phase = Phase::Committing;
+        window.commit_sent = true;
+    }
+
+    /// While no transaction begins, each try of the record is a pause apart from the last.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_record_is_tried_no_sooner_than_a_pause_after_a_failed_begin() {
+        let (_broker, pipeline, mut subscriber, mut delivery) = one_delivery("away").await;
+        pipeline.inner.publisher.begin().await.expect("taken");
+        for _ in 0..3 {
+            let tried = Instant::now();
+            publish_for(&pipeline, delivery.record_position())
+                .await
+                .expect_err("no transaction for the window");
+            delivery.ack().await.expect("settle");
+            delivery = read(&mut subscriber, 1).await.pop().expect("one");
+            assert_eq!(delivery.offset(), 0);
+            assert!(
+                tried.elapsed() >= Duration::from_secs(1),
+                "{:?}",
+                tried.elapsed()
+            );
+        }
+    }
+
+    /// A handler that answers `retry()` gets the record once for each try, whether the partition
+    /// is taken back at once or only when the window before it has ended.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_record_of_a_failed_publish_comes_back_once() {
+        for unanswered in [false, true] {
+            let (_broker, pipeline, mut subscriber, delivery) = one_delivery("again").await;
+            if unanswered {
+                leave_a_commit_unanswered(&pipeline);
+            } else {
+                pipeline.inner.publisher.begin().await.expect("taken");
+            }
+            publish_for(&pipeline, delivery.record_position())
+                .await
+                .expect_err("no window");
+            delivery.nack(true).await.expect("retry");
+            if unanswered {
+                assert_nothing_delivered(&mut subscriber).await;
+                end_window(&pipeline.inner);
+            }
+            assert_eq!(read(&mut subscriber, 1).await[0].offset(), 0);
+            assert_nothing_delivered(&mut subscriber).await;
+        }
+    }
+
+    /// Nothing behind a record to be read again is published: its replay brings it too.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_record_behind_one_to_be_read_again_is_refused_at_once() {
+        let (broker, pipeline, mut subscriber, first) = one_delivery("behind").await;
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let second = read(&mut subscriber, 1).await.pop().expect("one");
+        leave_a_commit_unanswered(&pipeline);
+        publish_for(&pipeline, first.record_position())
+            .await
+            .expect_err("the wait ran out");
+        let asked = Instant::now();
+        let refused = publish_for(&pipeline, second.record_position())
+            .await
+            .expect_err("behind the first");
+        assert!(refused.contains("superseded by its replay"), "{refused}");
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        first.ack().await.expect("settle");
+        second.ack().await.expect("settle");
+        end_window(&pipeline.inner);
+        let again = read(&mut subscriber, 2).await;
+        assert_eq!([again[0].offset(), again[1].offset()], [0, 1]);
+    }
+
+    /// A window another publisher opened over the partition during the pause could never commit.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_window_over_a_record_to_be_read_again_aborts() {
+        let (broker, pipeline, mut subscriber, first) = one_delivery("over").await;
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let second = read(&mut subscriber, 1).await.pop().expect("one");
+        pipeline.inner.publisher.begin().await.expect("taken");
+        let later = async {
+            sleep(Duration::from_millis(10)).await;
+            pipeline.inner.publisher.abort().await.expect("free again");
+            publish_for(&pipeline, second.record_position()).await
+        };
+        let (lost, published) =
+            tokio::join!(publish_for(&pipeline, first.record_position()), later);
+        lost.expect_err("no transaction for the window");
+        published.expect("a window of its own");
+        first.ack().await.expect("settle");
+        second.ack().await.expect("settle");
+        let again = read(&mut subscriber, 2).await;
+        assert_eq!([again[0].offset(), again[1].offset()], [0, 1]);
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(cluster.committed("lost", "in", 0), None);
+    }
+
+    /// A batch any of whose partitions waits to be read again publishes nothing more.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_to_be_read_again_is_refused() {
+        let (pipeline, _side, _subscriber, source) = batch_of_two_partitions("batch-again").await;
+        leave_a_commit_unanswered(&pipeline);
+        publish_for(&pipeline, source.clone())
+            .await
+            .expect_err("the wait ran out");
+        let refused = publish_for(&pipeline, source)
+            .await
+            .expect_err("to be read again");
+        assert!(refused.contains("superseded by its replay"), "{refused}");
+    }
+
+    /// A record marked while another publisher opens a window is taken back when that opening
+    /// comes to nothing.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_record_marked_while_a_window_opens_is_read_again_when_it_does_not() {
+        let (_broker, pipeline, mut subscriber, delivery) = one_delivery("opening").await;
+        let source = delivery.record_position();
+        let participant = pipeline.participant(&source).expect("delivered");
+        pipeline
+            .inner
+            .window
+            .lock()
+            .expect("window mutex poisoned")
+            .phase = Phase::Opening;
+        let opening = Opening(&pipeline.inner);
+        pipeline.read_again(&source, participant);
+        delivery.ack().await.expect("settle");
+        assert_nothing_delivered(&mut subscriber).await;
+        drop(opening);
+        assert_eq!(read(&mut subscriber, 1).await[0].offset(), 0);
     }
 }

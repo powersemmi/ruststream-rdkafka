@@ -12,7 +12,7 @@ use ruststream::nonzero;
 use ruststream::runtime::{AppInfo, Ctx, HandlerOutcome, Out, RustStream, SubscriberSettings as _};
 use ruststream::subscriber;
 use ruststream::testing::TestApp;
-use ruststream::{OutSlot, Outgoing, Publisher};
+use ruststream::{OutSlot, Outgoing, Publisher, TransactionalPublisher};
 use ruststream_rdkafka::context::keys::Position;
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
@@ -20,7 +20,7 @@ use ruststream_rdkafka::{
     KafkaPublish, KafkaTopic, KafkaTopics,
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep, timeout};
 
 fn broker() -> KafkaBroker {
     KafkaBroker::new(["kafka:9092"]).default_group("svc")
@@ -285,5 +285,201 @@ async fn a_handler_publishes_through_its_pipeline_and_outside_it() {
         .settled(HandlerOutcome::ack());
     kafka.published::<Order>("audit").assert_called_once();
     kafka.published::<Order>("audited-out").assert_called_once();
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[subscriber(
+    KafkaTopic::new("orders-in").commit(Commit::Transactional("fenced-1".to_owned())),
+    reply
+)]
+async fn bill(order: &Order) -> Billed {
+    Billed {
+        id: order.id,
+        pad: String::new(),
+    }
+}
+
+#[subscriber(
+    KafkaTopic::new("orders-in").commit(Commit::Transactional("fenced-1".to_owned())),
+    reply
+)]
+async fn bill_in_batches(
+    orders: &[Order],
+    _ctx: &mut Context<'_, KafkaBatchContext>,
+) -> Vec<Billed> {
+    orders
+        .iter()
+        .map(|order| Billed {
+            id: order.id,
+            pad: String::new(),
+        })
+        .collect()
+}
+
+#[derive(OutSlot)]
+#[publishes(Order)]
+struct Fencer;
+
+/// Its publisher takes the pipeline's transactional id, so the pipeline's producer is dead.
+#[subscriber("never-published")]
+async fn fence(
+    order: &Order,
+    Out(fencer): Out<impl TransactionalPublisher, Fencer>,
+) -> HandlerOutcome {
+    let _ = fencer.message(order).to("never").publish().await;
+    HandlerOutcome::ack()
+}
+
+async fn billed_after_two_orders<State: Send + Sync + 'static>(tb: &TestApp<State>) -> Vec<u64> {
+    let kafka = tb.broker::<KafkaBroker>();
+    for id in [1, 2] {
+        kafka
+            .message(&Order { id })
+            .to("orders-in")
+            .publish()
+            .await
+            .expect("publish");
+        tb.advance(Duration::from_secs(2)).await.expect("advance");
+    }
+    let mut billed: Vec<u64> = kafka
+        .published::<Billed>("billed")
+        .decoded()
+        .into_iter()
+        .map(|billed| billed.id)
+        .collect();
+    billed.sort_unstable();
+    billed
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_whose_window_did_not_open_is_read_again() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(bill)
+            .out_reply(KafkaEosPublish::new("fenced-1"))
+            .transform(EosReplies)
+            .build()
+            .include(fence)
+            .out(Fencer, KafkaPublish::default().transactional_id("fenced-1"))
+            .build()
+    });
+    let tb = TestApp::start(app).await.expect("start");
+
+    let billed = billed_after_two_orders(&tb).await;
+    assert_eq!(billed, [1, 2], "every input has its result once");
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_reply_whose_window_did_not_open_is_read_again() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(bill_in_batches.batch(nonzero!(16)))
+            .out_reply(KafkaEosPublish::new("fenced-1"))
+            .batch_transform(EosReplies)
+            .build()
+            .include(fence)
+            .out(Fencer, KafkaPublish::default().transactional_id("fenced-1"))
+            .build()
+    });
+    let tb = TestApp::start(app).await.expect("start");
+
+    let billed = billed_after_two_orders(&tb).await;
+    assert_eq!(billed, [1, 2], "every input has its result once");
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[derive(OutSlot)]
+#[publishes(Order)]
+struct Sent;
+
+/// Holds the window it published into until it returns.
+#[subscriber(KafkaTopic::new("slow-in").commit(Commit::Transactional("giving-up-1".to_owned())))]
+async fn slow(
+    order: &Order,
+    Ctx(position): Ctx<Position>,
+    Out(sent): Out<impl Publisher<Options = EosOptions>, Sent>,
+) -> HandlerOutcome {
+    let publish = sent
+        .message(order)
+        .to("slow-out")
+        .source(position)
+        .publish();
+    publish.await.expect("publish into the window");
+    sleep(Duration::from_secs(5)).await;
+    HandlerOutcome::ack()
+}
+
+/// Gives up a publish that waits for the window, and is done with the record all the same.
+#[subscriber(KafkaTopic::new("acking-in").commit(Commit::Transactional("giving-up-1".to_owned())))]
+async fn give_up_and_ack(
+    order: &Order,
+    Ctx(position): Ctx<Position>,
+    Out(sent): Out<impl Publisher<Options = EosOptions>, Sent>,
+) -> HandlerOutcome {
+    let publish = sent
+        .message(order)
+        .to("acking-out")
+        .source(position)
+        .publish();
+    let _ = timeout(Duration::from_millis(500), publish).await;
+    HandlerOutcome::ack()
+}
+
+/// Gives up the same way, and asks for the record again.
+#[subscriber(KafkaTopic::new("retrying-in").commit(Commit::Transactional("giving-up-1".to_owned())))]
+async fn give_up_and_retry(
+    order: &Order,
+    Ctx(position): Ctx<Position>,
+    Out(sent): Out<impl Publisher<Options = EosOptions>, Sent>,
+) -> HandlerOutcome {
+    let publish = sent
+        .message(order)
+        .to("retrying-out")
+        .source(position)
+        .publish();
+    match timeout(Duration::from_millis(500), publish).await {
+        Ok(Ok(())) => HandlerOutcome::ack(),
+        _ => HandlerOutcome::retry(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_publish_the_handler_gave_up_comes_again_only_with_a_retry() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(slow)
+            .out(Sent, KafkaEosPublish::new("giving-up-1"))
+            .build()
+            .include(give_up_and_ack)
+            .out(Sent, KafkaEosPublish::new("giving-up-1"))
+            .build()
+            .include(give_up_and_retry)
+            .out(Sent, KafkaEosPublish::new("giving-up-1"))
+            .build()
+    });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+
+    // A publish returns once its handler is done, so the three are sent side by side: the window
+    // is committing, and waits for the slow handler, when the others publish.
+    let send = async |after: u64, id: u64, topic: &'static str| {
+        sleep(Duration::from_millis(after)).await;
+        kafka
+            .message(&Order { id })
+            .to(topic)
+            .publish()
+            .await
+            .expect("publish");
+    };
+    tokio::join!(
+        send(0, 1, "slow-in"),
+        send(200, 2, "acking-in"),
+        send(400, 3, "retrying-in"),
+    );
+    tb.advance(Duration::from_secs(10)).await.expect("advance");
+
+    kafka.subscriber("acking-in").assert_called_once();
+    kafka.published::<Order>("acking-out").assert_not_called();
+    kafka
+        .published::<Order>("retrying-out")
+        .assert_called_once();
     tb.shutdown().await.expect("shutdown");
 }

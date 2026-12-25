@@ -311,6 +311,14 @@ impl Cluster {
         Ok(())
     }
 
+    /// A topic of more partitions than one that comes into being by itself has.
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn create_partitioned(&self, topic: &str, partitions: usize) {
+        self.lock()
+            .topics
+            .insert(topic.to_owned(), Topic::new(partitions));
+    }
+
     /// The offset `group` has committed for a partition.
     #[cfg(test)]
     pub(crate) fn committed(&self, group: &str, topic: &str, partition: i32) -> Option<i64> {

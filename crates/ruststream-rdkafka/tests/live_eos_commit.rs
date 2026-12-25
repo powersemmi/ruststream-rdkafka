@@ -72,6 +72,9 @@ pub(crate) enum Fault {
     /// Keeps the produce requests carrying this payload from the leader until the test releases
     /// them, while every other request goes on.
     Delay { payload: &'static str },
+    /// Keeps the initializations of the pipeline's replacement from the coordinator until the
+    /// test releases them.
+    GateReplacement,
 }
 
 /// A TCP proxy in front of the cluster: it advertises itself in place of the broker's port and
@@ -227,6 +230,9 @@ impl Proxy {
         let carries = |bytes: &[u8]| request.windows(bytes.len()).any(|at| at == bytes);
         if api == INIT_PRODUCER_ID && carries(format!("{}.r", self.pipeline).as_bytes()) {
             self.replacing.notify_one();
+            if matches!(self.fault, Fault::GateReplacement) && !*self.gate.0.lock().expect("gate") {
+                return Verdict::Later;
+            }
         }
         if api == PRODUCE
             && let Fault::Delay { payload } = self.fault
@@ -292,6 +298,7 @@ impl Proxy {
             }
             Fault::Abandon { .. } => Verdict::Swallow,
             Fault::Delay { .. }
+            | Fault::GateReplacement
             | Fault::Gate { .. }
             | Fault::Refuse
             | Fault::Lose { .. }
