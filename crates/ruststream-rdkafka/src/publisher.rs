@@ -2456,6 +2456,7 @@ mod tests {
     use rdkafka::producer::DefaultProducerContext;
     use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
     use ruststream::{Broker as _, ConnectedBroker as _};
+    use tokio::time;
 
     use super::*;
     use crate::KafkaBroker;
@@ -2644,6 +2645,36 @@ mod tests {
             .expect_err("the id is refused");
         assert!(asked.elapsed() >= DEAD_PAUSE, "{:?}", asked.elapsed());
         lanes.for_partition(0).await.expect("the next try");
+    }
+
+    /// A dead publisher's pause and a lane's: it lasts [`DEAD_PAUSE`], and closing the broker ends
+    /// it at once. The clock is paused, so the time it takes is the pause's own.
+    #[tokio::test]
+    async fn a_pause_ends_after_its_time_or_with_the_broker() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let state = Arc::clone(broker.state());
+        time::pause();
+
+        let asked = Instant::now();
+        pause(&state).await;
+        assert_eq!(asked.elapsed().as_secs(), DEAD_PAUSE.as_secs());
+
+        let mut waiting = pin!(pause(&state));
+        timeout(Duration::ZERO, waiting.as_mut())
+            .await
+            .expect_err("the broker is open");
+        let closed = Instant::now();
+        broker.shutdown().await.expect("shutdown");
+        waiting.await;
+        assert_eq!(closed.elapsed(), Duration::ZERO, "a caller in the pause");
+
+        let asked = Instant::now();
+        pause(&state).await;
+        assert_eq!(asked.elapsed(), Duration::ZERO, "a caller after the close");
     }
 
     /// The producer can be replaced while a record is in flight: the publish keeps no handle on it.
