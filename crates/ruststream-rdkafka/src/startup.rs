@@ -148,10 +148,13 @@ where
                 }
             },
             || {
+                let startup = &consumer.context().startup;
+                startup.lock().reading_offsets = true;
                 let answered = consumer.committed_offsets(unresolved.clone(), RESOLVE_TIMEOUT);
-                if answered.as_ref().is_err_and(is_unanswered) {
-                    consumer.context().startup.lock().offsets_unanswered = true;
-                }
+                let mut kept = startup.lock();
+                kept.reading_offsets = false;
+                kept.offsets_unanswered |= answered.as_ref().is_err_and(is_unanswered);
+                drop(kept);
                 answered
             },
         )?;
@@ -285,6 +288,8 @@ struct Kept {
     /// Set once a read of the group's committed offsets ran out of time, which is all the client
     /// says while a transaction holds them.
     offsets_unanswered: bool,
+    /// Whether such a read is waiting for its answer now.
+    reading_offsets: bool,
 }
 
 /// A group subscription's state before its stream starts; see the module documentation.
@@ -337,6 +342,7 @@ impl Startup {
                 waker: None,
                 last_error: None,
                 offsets_unanswered: false,
+                reading_offsets: false,
             }),
             reset,
             literals: names
@@ -363,6 +369,7 @@ impl Startup {
                 waker: None,
                 last_error: None,
                 offsets_unanswered: false,
+                reading_offsets: false,
             }),
             reset: Reset::Latest,
             literals: Vec::new(),
@@ -391,9 +398,11 @@ impl Startup {
         }
     }
 
-    /// Whether a read of the group's committed offsets ran out of time.
+    /// Whether a read of the group's committed offsets ran out of time, or has no answer yet: the
+    /// first one may start late, once the group has waited out a dead member.
     pub(crate) fn offsets_unanswered(&self) -> bool {
-        self.lock().offsets_unanswered
+        let kept = self.lock();
+        kept.offsets_unanswered || kept.reading_offsets
     }
 
     /// What the consumer last reported while the subscription waited.
@@ -726,6 +735,47 @@ mod tests {
         .expect("the ends are read once the leader settles");
 
         assert_eq!(list.elements()[0].offset(), Offset::Offset(0));
+    }
+
+    /// A wait that ends while the offsets are being read counts them as unanswered: the first read
+    /// of a group that had to wait out a dead member may start shortly before the end.
+    #[test]
+    fn offsets_still_being_read_are_unanswered() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("reading", 1, 1).expect("topic");
+        let consumer: BaseConsumer<TrackingContext> = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", "reading-group")
+            .create_with_context(TrackingContext::new(
+                Arc::new(CommitTracker::default()),
+                "reading",
+                Startup::released(),
+            ))
+            .expect("consumer");
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(1))
+            .expect("delay");
+        let mut list = TopicPartitionList::new();
+        list.add_partition("reading", 0);
+        let until = Instant::now() + Duration::from_secs(60);
+
+        let startup = &consumer.context().startup;
+        assert!(!startup.offsets_unanswered());
+        thread::scope(|scope| {
+            let reading = scope.spawn(|| {
+                resolve_starts(
+                    &consumer,
+                    &mut list,
+                    &HashMap::new(),
+                    Reset::Latest,
+                    StartDeadlines::single(until),
+                )
+            });
+            thread::sleep(Duration::from_millis(500));
+            assert!(startup.offsets_unanswered(), "the read has no answer yet");
+            reading.join().expect("no panic").expect("answered");
+        });
+        assert!(!startup.offsets_unanswered(), "the read was answered");
     }
 
     fn refused(code: RDKafkaErrorCode) -> RdKafkaError {

@@ -15,6 +15,7 @@ It turns the policy into a [`KafkaPartitionedPublish`](api:ruststream_rdkafka::K
 The transactional id becomes a base: the publisher of partition 3 has the id `"{base}-p3"`.
 A handler bounds its slot `Out<impl PartitionLanes>` and reads its delivery's partition through `Ctx<Partition>`.
 [`PartitionLanes::for_partition`](api:ruststream_rdkafka::PartitionLanes::for_partition) returns that partition's publisher, created and initialized on first use.
+A publisher that cannot start answers after a second, so a handler that answers `retry()` tries about once a second.
 The live value is [`TransactionalPartitions`](api:ruststream_rdkafka::TransactionalPartitions), and its clones share the publishers.
 
 The scope is the source partition because one producer runs one transaction at a time.
