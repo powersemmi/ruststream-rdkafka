@@ -160,8 +160,6 @@ impl ConnState {
         &self.producer_config
     }
 
-    /// Errors once the connection this handle aliases has been shut down, naming the topic the
-    /// operation could not reach.
     /// Resolves once the broker has shut down.
     pub(crate) async fn closed(&self) {
         // Created ahead of the check, so a shutdown landing in between still wakes it.
@@ -171,6 +169,8 @@ impl ConnState {
         }
     }
 
+    /// Errors once the connection this handle aliases has been shut down, naming the topic the
+    /// operation could not reach.
     pub(crate) fn ensure_open(&self, topic: &str) -> Result<(), KafkaError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(KafkaError::Closed {

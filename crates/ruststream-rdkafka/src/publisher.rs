@@ -1565,11 +1565,11 @@ impl KafkaTransactionalPublisher {
         &self.inner.id
     }
 
-    /// The transaction's own time, the native `transaction.timeout.ms`.
     pub(crate) fn queue_timeout(&self) -> Option<Duration> {
         self.inner.queue_timeout
     }
 
+    /// The transaction's own time, the native `transaction.timeout.ms`.
     pub(crate) fn transaction_time(&self) -> Duration {
         self.inner.transaction_time
     }
