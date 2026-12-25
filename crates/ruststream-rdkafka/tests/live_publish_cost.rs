@@ -26,9 +26,6 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use rdkafka::producer::{FutureProducer, FutureRecord};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -68,25 +65,6 @@ fn unique(base: &str) -> String {
         process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-/// Creates `topic` up front, so the first publish does not race topic auto-creation.
-async fn create_topic(url: &str, topic: &str) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    for result in results {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
 }
 
 /// How many headers a publish carries here: what a couple of transforms stamp on the way out.
@@ -134,8 +112,8 @@ async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
     };
     let input = unique("eos-cost-in");
     let output = unique("eos-cost-out");
-    create_topic(&url, &input).await;
-    create_topic(&url, &output).await;
+    live::create_topic(&url, &input, 1).await;
+    live::create_topic(&url, &output, 1).await;
     let broker = KafkaBroker::new([url.clone()])
         .connect()
         .await
@@ -204,7 +182,7 @@ async fn a_keyed_publish_costs_nothing_for_its_key() {
         return;
     };
     let topic = unique("key-cost");
-    create_topic(&url, &topic).await;
+    live::create_topic(&url, &topic, 1).await;
     let broker = KafkaBroker::new([url.clone()])
         .connect()
         .await
@@ -262,7 +240,7 @@ async fn a_publish_without_wire_headers_costs_what_the_raw_client_costs() {
         return;
     };
     let topic = unique("bare-cost");
-    create_topic(&url, &topic).await;
+    live::create_topic(&url, &topic, 1).await;
     let broker = KafkaBroker::new([url.clone()])
         .connect()
         .await

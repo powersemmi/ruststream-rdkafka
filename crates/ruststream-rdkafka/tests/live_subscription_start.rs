@@ -10,10 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, stream};
-use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 #[cfg(feature = "testing")]
 use ruststream::runtime::{AppInfo, HandlerOutcome, RustStream, SubscriberSettings as _};
 #[cfg(feature = "testing")]
@@ -30,7 +26,7 @@ use ruststream_rdkafka::{
 #[cfg(feature = "testing")]
 use serde::{Deserialize, Serialize};
 
-use crate::live;
+use crate::live::{self, create_topic};
 
 /// Well inside the group's rebalance timeout (`max.poll.interval.ms`, five minutes), which is how
 /// long a group waits for a member nobody polls: a stalled join fails the test at this bound.
@@ -49,24 +45,6 @@ fn unique(base: &str) -> String {
         process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-async fn create_topic(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    for result in admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call")
-    {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
 }
 
 async fn connected(url: &str) -> ConnectedKafkaBroker {

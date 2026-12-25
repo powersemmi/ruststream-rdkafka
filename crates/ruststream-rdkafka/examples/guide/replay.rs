@@ -180,12 +180,8 @@ fn app() -> impl App<State = Projections> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, SystemTime};
 
-    use rdkafka::ClientConfig;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
-    use rdkafka::error::RDKafkaErrorCode;
     use ruststream::testing::TestApp;
     use ruststream_rdkafka::prelude::*;
     use serde::Serialize;
@@ -296,22 +292,31 @@ mod tests {
             .expect("start live")
     }
 
-    /// Two starts of the service on the stand, in the groups the descriptors name. The topic is
-    /// recreated first, so no earlier run's commit applies; the second start replays what the
-    /// first one handled and committed.
+    /// Both replays on the stand, in the groups the descriptors name. One test holds both: each
+    /// starts the whole service, so two at once would share its partitions. The topics are
+    /// recreated, so no earlier run's records or commits apply.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_the_balances_replay_the_whole_log_on_every_start() {
+    async fn live_the_start_positions_replay_across_restarts() {
         let Some(url) = live::url("KAFKA_TEST_URL") else {
             return;
         };
-        recreate_topic(&url, "ledger").await;
+        // The manual twin of this example runs the same service.
+        let _stand = live::exclusive("guide-replay");
+        live::recreate_topic(&url, "payouts", 1).await;
+        the_balances_replay_the_whole_log(&url).await;
+        the_review_starts_at_its_moment(&url).await;
+    }
+
+    /// Two starts: the second replays what the first one handled and committed.
+    async fn the_balances_replay_the_whole_log(url: &str) {
+        live::recreate_topic(url, "ledger", 1).await;
         let window = SystemTime::now() - REVIEW_WINDOW;
 
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         post(&tb, 1).await;
         tb.shutdown().await.expect("shutdown");
 
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         post(&tb, 2).await;
         // The harness waits for one delivery per publish; on one partition, what the start
         // position replays arrives ahead of the record published now.
@@ -319,27 +324,24 @@ mod tests {
         tb.shutdown().await.expect("shutdown");
     }
 
-    /// Three starts of the service on the stand. The third starts the review between payout 1
-    /// and payout 2, so it replays payout 2, which the group has committed, and skips payout 1.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_the_review_starts_at_its_moment() {
-        let Some(url) = live::url("KAFKA_TEST_URL") else {
-            return;
-        };
-        recreate_topic(&url, "payouts").await;
+    /// Three starts. The third starts the review between payout 1 and payout 2, so it replays
+    /// payout 2, which the group has committed, and skips payout 1.
+    async fn the_review_starts_at_its_moment(url: &str) {
+        // The ledger is replayed on every start, so it is emptied to leave the payouts alone.
+        live::recreate_topic(url, "ledger", 1).await;
         let window = SystemTime::now() - REVIEW_WINDOW;
 
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         pay_out(&tb, 1).await;
         tb.shutdown().await.expect("shutdown");
 
         // Payout 1 is stamped before this moment, payout 2 after it.
         let review_from = SystemTime::now();
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         pay_out(&tb, 2).await;
         tb.shutdown().await.expect("shutdown");
 
-        let tb = start_live(&url, review_from).await;
+        let tb = start_live(url, review_from).await;
         pay_out(&tb, 3).await;
         assert_eq!(ids(&tb, "payouts")[0], 2);
         tb.shutdown().await.expect("shutdown");
@@ -363,47 +365,5 @@ mod tests {
             .publish()
             .await
             .expect("publish the payout");
-    }
-
-    /// Deletes and recreates `topic` with one partition, so the run reads only what it
-    /// publishes.
-    async fn recreate_topic(url: &str, topic: &str) {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", url)
-            .create()
-            .expect("admin client");
-        let _ = admin
-            .delete_topics(&[topic], &AdminOptions::new())
-            .await
-            .expect("delete_topics call");
-        // Deletion completes asynchronously; each metadata fetch waits for the cluster's answer,
-        // so the loop is paced by the condition it waits for.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let metadata = admin
-                .inner()
-                .fetch_metadata(None, Duration::from_millis(500))
-                .expect("fetch_metadata call");
-            let present = metadata
-                .topics()
-                .iter()
-                .any(|known| known.name() == topic && known.error().is_none());
-            if !present {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "topic {topic} outlived its delete"
-            );
-        }
-        let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-        let results = admin
-            .create_topics([&new_topic], &AdminOptions::new())
-            .await
-            .expect("create_topics call");
-        match &results[0] {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("recreating {name} failed: {code}"),
-        }
     }
 }

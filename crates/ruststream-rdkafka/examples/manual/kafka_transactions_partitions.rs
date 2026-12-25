@@ -88,6 +88,10 @@ fn app(servers: &str) -> impl App {
 fn main() {}
 
 #[cfg(test)]
+#[path = "../../tests/live/mod.rs"]
+mod live;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::process;
@@ -95,14 +99,13 @@ mod tests {
 
     use rdkafka::ClientConfig;
     use rdkafka::Message as _;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
+
     use rdkafka::consumer::{BaseConsumer, Consumer as _};
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_rdkafka::PARTITION_KEY_HEADER;
     use ruststream_rdkafka::prelude::*;
 
-    use super::{Invoice, InvoiceLine, app};
+    use super::{Invoice, InvoiceLine, app, live};
 
     #[tokio::test]
     async fn a_lane_bills_an_invoice_in_its_partitions_transaction() -> Result<(), Box<dyn Error>> {
@@ -138,8 +141,8 @@ mod tests {
         let Some(servers) = live_url() else {
             return Ok(());
         };
-        recreate_topic(&servers, "invoice-batches", 2).await;
-        recreate_topic(&servers, "invoice-lines", 1).await;
+        live::recreate_topic(&servers, "invoice-batches", 2).await;
+        live::recreate_topic(&servers, "invoice-lines", 1).await;
         let tb = TestApp::start_live_within(app(&servers), Duration::from_secs(30)).await?;
         let broker = tb.broker::<KafkaBroker>();
         // librdkafka's partitioner puts these record keys on partitions 0 and 1 of two.
@@ -213,36 +216,6 @@ mod tests {
                 );
                 None
             }
-        }
-    }
-
-    /// Deletes `topic` and creates it again with `partitions` partitions, so the run reads only
-    /// what it publishes.
-    async fn recreate_topic(servers: &str, topic: &str, partitions: i32) {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", servers)
-            .create()
-            .expect("admin client");
-        let options = AdminOptions::new().operation_timeout(Some(Duration::from_secs(10)));
-        let _ = admin.delete_topics(&[topic], &options).await;
-        // Deletion completes asynchronously, and a create racing it fails with "already
-        // exists"; each attempt waits for the cluster's answer, so the loop is paced by it.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let created = admin
-                .create_topics(
-                    &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
-                    &options,
-                )
-                .await
-                .expect("create_topics call");
-            if created.iter().all(Result::is_ok) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{topic} was not recreated: {created:?}"
-            );
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Startup against a cluster: the reachability probe bounded by `connect_timeout`, and each
-//! consumer group's assignment bounded by `assignment_timeout`. The tests run against a real
-//! cluster and skip without one.
+//! consumer group's assignment bounded by `assignment_timeout`. The test of an unreachable cluster
+//! runs everywhere; the others run against a real cluster and skip without one.
 //!
 //! ```text
 //! just brokers-up
@@ -59,10 +59,6 @@ mod tests {
     use std::process;
     use std::time::{Duration, Instant};
 
-    use rdkafka::ClientConfig;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
-    use rdkafka::error::RDKafkaErrorCode;
     use ruststream::testing::TestApp;
     use ruststream_rdkafka::prelude::*;
 
@@ -71,22 +67,6 @@ mod tests {
     /// A consumer group of this run's own, so nothing an earlier run committed is read.
     fn group(name: &str) -> String {
         format!("broker-startup-{name}-{}", process::id())
-    }
-
-    /// Creates `topic` unless the cluster has it: a group assigned a topic created after it
-    /// subscribed reads it from `auto.offset.reset`, the end of the log by default.
-    async fn ensure_topic(servers: &str, topic: &str) -> Result<(), Box<dyn Error>> {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", servers)
-            .create()?;
-        let topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-        for created in admin.create_topics([&topic], &AdminOptions::new()).await? {
-            match created {
-                Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-                Err((name, code)) => return Err(format!("creating {name} failed: {code}").into()),
-            }
-        }
-        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -129,7 +109,9 @@ mod tests {
         let Some(servers) = live::url("KAFKA_TEST_URL") else {
             return Ok(());
         };
-        ensure_topic(&servers, "broker-startup-orders").await?;
+        // The topic is there first: a group assigned a topic created after it subscribed reads it
+        // from `auto.offset.reset`, the end of the log by default.
+        live::create_topic(&servers, "broker-startup-orders", 1).await;
         let app = service(broker(&servers).default_group(group("orders")));
         let tb = TestApp::start_live_within(app, Duration::from_secs(30)).await?;
         tb.broker::<KafkaBroker>()

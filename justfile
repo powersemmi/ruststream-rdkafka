@@ -42,10 +42,14 @@ test-brokers: brokers-up
     trap 'just brokers-down' EXIT
     # This recipe starts the stand, so a gated test that skips itself here is a fault, not a
     # developer without a cluster.
-    KAFKA_TEST_URL=127.0.0.1:9092 \
-    SCHEMA_REGISTRY_TEST_URL=http://127.0.0.1:8081 \
-    RUSTSTREAM_REQUIRE_LIVE=1 \
-        cargo test --workspace --all-features --tests -- --test-threads=1
+    export KAFKA_TEST_URL=127.0.0.1:9092
+    export SCHEMA_REGISTRY_TEST_URL=http://127.0.0.1:8081
+    export RUSTSTREAM_REQUIRE_LIVE=1
+    cargo test --workspace --all-features --tests -- --test-threads=1
+    # All features include `testing`, which adds the in-process transport to the types a delivery
+    # and a publish go through. A service ships without it, so the integration suite runs on that
+    # build too.
+    cargo test -p ruststream-rdkafka --test suite integration_rdkafka:: -- --test-threads=1
 
 # What this crate costs over the rdkafka client it wraps, and what the runtime costs on top: two
 # scenarios, each run three times over - the client driven directly, this crate's own consumer,

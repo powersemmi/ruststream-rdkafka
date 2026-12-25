@@ -131,10 +131,6 @@ mod tests {
     use std::process;
     use std::time::Duration;
 
-    use rdkafka::ClientConfig;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
-    use rdkafka::error::RDKafkaErrorCode;
     use ruststream::runtime::RETRY_COUNT_HEADER;
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_rdkafka::PARTITION_KEY_HEADER;
@@ -267,18 +263,7 @@ mod tests {
 
     /// Creates `topic` with one partition, unless the cluster already has it.
     async fn create_topic(servers: &str, topic: &str) -> Result<(), Box<dyn Error>> {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", servers)
-            .create()?;
-        let created = admin
-            .create_topics(
-                [&NewTopic::new(topic, 1, TopicReplication::Fixed(1))],
-                &AdminOptions::new(),
-            )
-            .await?;
-        match created.first() {
-            Some(Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists))) | None => Ok(()),
-            Some(Err((name, code))) => Err(format!("creating {name} failed: {code}").into()),
-        }
+        live::create_topic(servers, topic, 1).await;
+        Ok(())
     }
 }
