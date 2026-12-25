@@ -10,6 +10,7 @@ mod codec_registry;
 mod conformance_rdkafka;
 mod context_cost;
 mod harness;
+mod harness_eos_replies;
 mod harness_eos_shared;
 mod harness_manual;
 mod harness_positions;

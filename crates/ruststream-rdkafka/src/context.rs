@@ -417,6 +417,26 @@ pub mod keys {
     ///     HandlerOutcome::ack()
     /// }
     /// ```
+    ///
+    /// A batch body has no delivery of its own to take the parameter from:
+    ///
+    /// ```compile_fail,E0277
+    /// use ruststream_rdkafka::prelude::*;
+    /// # #[derive(serde::Deserialize)]
+    /// # struct Order { id: u64 }
+    ///
+    /// #[subscriber("orders")]
+    /// async fn place(orders: &[Order], Ctx(position): Ctx<Position>) -> HandlerOutcome {
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// fn app() -> RustStream {
+    ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
+    ///         KafkaBroker::new(["localhost:9092"]),
+    ///         |b| b.include(place.batch(nonzero!(16))),
+    ///     )
+    /// }
+    /// ```
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Position;
 

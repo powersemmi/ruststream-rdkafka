@@ -476,6 +476,15 @@ path = "examples/manual/kafka_eos_replies.rs"
 required-features = ["testing"]
 
 [[example]]
+name = "kafka_eos_batch_replies"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_kafka_eos_batch_replies"
+path = "examples/manual/kafka_eos_batch_replies.rs"
+required-features = ["testing"]
+
+[[example]]
 name = "kafka_eos_pipeline"
 required-features = ["testing"]
 

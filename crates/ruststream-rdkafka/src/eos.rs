@@ -26,7 +26,9 @@ use rdkafka::error::KafkaError as ClientError;
 use rdkafka::{Offset, TopicPartitionList};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
-use ruststream::runtime::{ForReply, Outgoing, PublishContext, PublishTransform, Reads};
+use ruststream::runtime::{
+    BatchPublishTransform, ForReply, Outgoing, PublishContext, PublishTransform, Reads,
+};
 use ruststream::{
     Lend, OutgoingMessage, PairError, PublishPolicy, Publisher, Str, TransactionalPublisher as _,
 };
@@ -38,6 +40,8 @@ use tracing::{debug, error, warn};
 
 pub use self::options::{EosOptions, EosPublishSteps};
 use crate::broker::{ConnState, ConnectedKafkaBroker};
+use crate::context::KafkaBatchContext;
+use crate::context::keys::Position;
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
@@ -1781,8 +1785,11 @@ fn decode_source(value: &str) -> Option<RecordPosition> {
     Some(source.read_in(Some(read.parse().ok()?)))
 }
 
-/// The [`PublishTransform`] pairing a reply with the delivery it answers, as the
+/// The transform pairing a reply with the delivery it answers, as the
 /// [`source`](EosPublishSteps::source) step does for a slot's publish.
+///
+/// It is a [`PublishTransform`] for the reply to a single delivery and a
+/// [`BatchPublishTransform`] for the replies of a batch.
 ///
 /// A replying handler over an exactly-once pipeline names it as the mount site's
 /// transform step, right after the policy:
@@ -1797,8 +1804,39 @@ fn decode_source(value: &str) -> Option<RecordPosition> {
 /// [`EosOptions`] it writes. The `retry_after` deferred-republish fallback does not
 /// apply to these replies either: a delayed copy would break the offset-record pairing.
 ///
-/// Generic over the handler's context type, so bare handlers (no ctx parameter, no `Ctx`
-/// extractors) work.
+/// The reply to a single delivery takes the coordinates from the delivery's headers, so its
+/// handler needs no context: bare handlers (no ctx parameter, no `Ctx` extractors) work.
+///
+/// A batch body's replies take the batch's [`Position`](crate::context::keys::Position) and
+/// commit with every record of the batch. Their mount names the step
+/// `.batch_transform(EosReplies)`, and the body names
+/// [`KafkaBatchContext`](crate::context::KafkaBatchContext), which carries the position:
+///
+/// ```compile_fail,E0277
+/// use ruststream_rdkafka::prelude::*;
+/// # #[derive(serde::Deserialize)]
+/// # struct Order { id: u64 }
+/// # #[derive(serde::Serialize, Outgoing)]
+/// # #[outgoing(name = "invoices")]
+/// # struct Invoice { id: u64 }
+///
+/// #[subscriber(KafkaTopic::new("orders").commit(Commit::Transactional("bill-1".into())), reply)]
+/// async fn bill(orders: &[Order]) -> Vec<Invoice> {
+///     orders.iter().map(|order| Invoice { id: order.id }).collect()
+/// }
+///
+/// fn app() -> RustStream {
+///     RustStream::new(AppInfo::new("billing", "0.1.0")).with_broker(
+///         KafkaBroker::new(["localhost:9092"]),
+///         |b| {
+///             b.include(bill.batch(nonzero!(16)))
+///                 .out_reply(EosPublish::new("bill-1"))
+///                 .batch_transform(EosReplies)
+///                 .build()
+///         },
+///     )
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EosReplies;
 
@@ -1820,6 +1858,35 @@ impl<C> PublishTransform<ForReply<C>, EosOptions> for EosReplies {
         if let Some(source) = source {
             *options = Some(options.take().unwrap_or_default().source(source));
         }
+    }
+}
+
+/// A batch context that says where its batch is. It carries the diagnostic of a batch body that
+/// mounts [`EosReplies`] and names none.
+#[diagnostic::on_unimplemented(
+    message = "`EosReplies` reads a batch's position from `KafkaBatchContext`, which this batch handler does not name",
+    label = "this batch handler names no `KafkaBatchContext`",
+    note = "take `ctx: &mut Context<'_, KafkaBatchContext>` in the batch handler"
+)]
+trait NamesBatch: Sized {
+    fn position(cx: &PublishContext<'_, Self>) -> RecordPosition;
+}
+
+impl NamesBatch for KafkaBatchContext {
+    fn position(cx: &PublishContext<'_, Self>) -> RecordPosition {
+        cx.context(Position)
+    }
+}
+
+// A batch's replies have no delivery headers to read, so the batch's context names them.
+impl<C: NamesBatch> BatchPublishTransform<C, EosOptions> for EosReplies {
+    fn apply(
+        &self,
+        _out: &mut Outgoing<'_>,
+        options: &mut Option<EosOptions>,
+        cx: &PublishContext<'_, C>,
+    ) {
+        *options = Some(options.take().unwrap_or_default().source(C::position(cx)));
     }
 }
 
