@@ -36,7 +36,7 @@ use crate::record::{Cart, HeldRecord, LiveShared, Shared};
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
 use crate::seek::KafkaSeeker;
 use crate::subscription::{Commit, LaneKey};
-use crate::tracker::{CommitTracker, Rewind, TrackedConsumer};
+use crate::tracker::{Batch, CommitTracker, Rewind, TrackedConsumer};
 
 /// Whether librdkafka is already retrying this error by itself, making a stream error item
 /// noise rather than signal. The set is deliberately small and explicit; when in doubt, the
@@ -165,7 +165,14 @@ pub struct KafkaSubscriber {
     /// Whether the subscriber is inside an episode of transient consume errors; the first
     /// error of an episode warns, repeats are debug, recovery closes the episode.
     in_transient_episode: bool,
+    /// The blocks exactly-once batches say what they hold in, written over once nothing else
+    /// holds one.
+    blocks: Vec<Batch>,
 }
+
+/// How many blocks a subscription keeps to write over. With more held at once, by batches in flight
+/// or by stored positions, each further batch allocates its own.
+const KEPT_BLOCKS: usize = 32;
 
 /// What a subscription reads through: its librdkafka consumer, or, under the `testing` feature,
 /// its member of the in-process cluster.
@@ -218,6 +225,7 @@ impl KafkaSubscriber {
             #[cfg(feature = "schema-registry")]
             schema_prefetch: None,
             in_transient_episode: false,
+            blocks: Vec::new(),
         }
     }
 
@@ -255,6 +263,7 @@ impl KafkaSubscriber {
             #[cfg(feature = "schema-registry")]
             schema_prefetch: None,
             in_transient_episode: false,
+            blocks: Vec::new(),
         }
     }
 
@@ -341,6 +350,38 @@ impl KafkaSubscriber {
         }
     }
 
+    /// Gives the first delivery of an exactly-once batch what the batch holds, so a publish on
+    /// behalf of it covers every record.
+    fn record_batch(&mut self, batch: &mut [KafkaMessage]) {
+        if !matches!(self.commit, Commit::Transactional(_)) {
+            return;
+        }
+        // A block nothing else holds is written over, so a warm subscription allocates none.
+        let free = self
+            .blocks
+            .iter_mut()
+            .position(|block| Arc::get_mut(block).is_some());
+        let mut own;
+        let block = match free {
+            Some(at) => &mut self.blocks[at],
+            None if self.blocks.len() < KEPT_BLOCKS => {
+                let at = self.blocks.len();
+                self.blocks.push(Batch::default());
+                &mut self.blocks[at]
+            }
+            None => {
+                own = Batch::default();
+                &mut own
+            }
+        };
+        let parts = Arc::get_mut(block).expect("nothing else holds this block");
+        let records = batch.iter().filter_map(KafkaMessage::transactional_record);
+        self.tracker.record_batch(parts, records);
+        if let Some(first) = batch.first_mut() {
+            first.head_batch(Arc::clone(block));
+        }
+    }
+
     /// Turns a fetched record into a delivery. The record travels into the delivery whole: what
     /// is read here is what a delivery cannot answer from the record later, or what a later read
     /// could no longer see.
@@ -371,7 +412,7 @@ impl KafkaSubscriber {
                     encode_source(topic, partition, offset, self.tracker.read_position(slot)),
                 );
                 headers.set(map).expect("the cell was just created");
-                Settlement::Transactional { slot }
+                Settlement::Transactional { slot, batch: None }
             }
         };
         // The key itself is not built here: a subscription with no keyed lanes is never asked
@@ -783,6 +824,7 @@ impl BatchSubscriber for KafkaSubscriber {
                         Err(_) => break,
                     }
                 }
+                sub.record_batch(&mut batch);
                 #[cfg(feature = "schema-registry")]
                 for item in &mut batch {
                     sub.finish_in_place(item).await;
@@ -916,6 +958,7 @@ mod in_process {
                         None => break,
                     }
                 }
+                sub.record_batch(&mut batch);
                 #[cfg(feature = "schema-registry")]
                 for item in &mut batch {
                     sub.finish_in_place(item).await;
@@ -929,8 +972,17 @@ mod in_process {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    #[cfg(feature = "testing")]
+    use std::{future::poll_fn, pin::pin};
+
+    #[cfg(feature = "testing")]
+    use ruststream::testing::InProcess as _;
+    #[cfg(feature = "testing")]
+    use ruststream::{OutgoingMessage, Publisher as _, Settle as _, SubscriptionSource as _};
 
     use super::*;
+    #[cfg(feature = "testing")]
+    use crate::{KafkaBroker, KafkaPublish, KafkaTopic};
 
     #[test]
     fn a_seek_back_that_fails_is_asked_for_again_with_the_next_record() {
@@ -956,6 +1008,99 @@ mod tests {
         assert_eq!(
             tracker.read_position(tracker.delivered(&topic, 0, 4)),
             replay
+        );
+    }
+
+    /// A batch's block is written over once its first delivery and every position of it are
+    /// gone, so a warm subscription allocates none, however long one of them is held.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn the_blocks_of_finished_batches_are_written_over() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        for _ in 0..12 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let mut subscriber = KafkaTopic::new("in")
+            .group("blocks")
+            .start(crate::StartOffset::Earliest)
+            .commit(Commit::Transactional("blocks".to_owned()))
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        let mut held = None;
+        for round in 0..12 {
+            let mut batch = Vec::new();
+            {
+                let mut batches = pin!(subscriber.batches(ruststream::nonzero!(1)));
+                poll_fn(|cx| batches.as_mut().poll_fill(cx, &mut batch))
+                    .await
+                    .expect("a batch")
+                    .expect("readable");
+            }
+            // A handler slower than the batches after it.
+            if round == 2 {
+                held = Some(batch[0].record_position());
+            }
+            for delivery in batch {
+                delivery.ack().await.expect("settle");
+            }
+            let in_use = if round <= 2 { 1 } else { 2 };
+            assert_eq!(subscriber.blocks.len(), in_use, "round {round}");
+        }
+        drop(held);
+    }
+
+    /// A handler that stores positions holds their blocks: the stream keeps only so many, so
+    /// such a handler does not make each later batch look through every one before it.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn the_pool_of_blocks_stops_growing() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        for _ in 0..KEPT_BLOCKS + 8 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let mut subscriber = KafkaTopic::new("in")
+            .group("stored")
+            .start(crate::StartOffset::Earliest)
+            .commit(Commit::Transactional("stored".to_owned()))
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        let mut stored = Vec::new();
+        for _ in 0..KEPT_BLOCKS + 8 {
+            let mut batch = Vec::new();
+            {
+                let mut batches = pin!(subscriber.batches(ruststream::nonzero!(1)));
+                poll_fn(|cx| batches.as_mut().poll_fill(cx, &mut batch))
+                    .await
+                    .expect("a batch")
+                    .expect("readable");
+            }
+            stored.push(batch[0].record_position());
+            for delivery in batch {
+                delivery.ack().await.expect("settle");
+            }
+        }
+        assert_eq!(subscriber.blocks.len(), KEPT_BLOCKS);
+        assert!(
+            stored
+                .iter()
+                .all(|position| position.batch().is_some_and(|parts| parts.len() == 1)),
+            "a batch past the pool still says what it holds"
         );
     }
 }

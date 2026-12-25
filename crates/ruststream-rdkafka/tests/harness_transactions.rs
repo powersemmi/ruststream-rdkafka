@@ -19,14 +19,18 @@ use ruststream::testing::TestApp;
 use ruststream::{
     OutSlot, Outgoing, OutgoingMessage, Publisher, Seeker as _, TransactionalPublisher,
 };
-use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::{Partition, Position, SeekHandle};
+use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
     KafkaPublish, KafkaTopic, KafkaTopics, PartitionLanes, RecordPosition, RoundRobin,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 
 /// The broker every app here runs on, configured as a service configures it.
 fn broker() -> KafkaBroker {
@@ -933,4 +937,536 @@ async fn one_position_pairs_a_publish_and_seeks_back_to_its_record() {
     let converted = kafka.published::<Converted>("converted").decoded();
     assert_eq!(converted, [Converted { id: 0 }, Converted { id: 1 }]);
     tb.shutdown().await.expect("shutdown");
+}
+
+// ----------------------------------------------------------------------------- batches
+
+/// One record a batch handler folds into its combined result, naming its own place in the log.
+#[derive(Debug, Clone, Serialize, Deserialize, Outgoing)]
+struct Piece {
+    topic: String,
+    offset: i64,
+    /// How long the first `slow_tries` tries of a batch holding it take.
+    work_ms: u64,
+    slow_tries: u32,
+}
+
+impl Piece {
+    fn new(topic: &str, offset: i64) -> Self {
+        Self {
+            topic: topic.to_owned(),
+            offset,
+            work_ms: 0,
+            slow_tries: 0,
+        }
+    }
+
+    fn slow(mut self, work_ms: u64, tries: u32) -> Self {
+        self.work_ms = work_ms;
+        self.slow_tries = tries;
+        self
+    }
+
+    fn name(&self) -> String {
+        format!("{}@{}", self.topic, self.offset)
+    }
+}
+
+/// The inputs one publish stands for.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Outgoing)]
+struct Merged {
+    inputs: Vec<String>,
+}
+
+#[derive(OutSlot)]
+#[publishes(Merged)]
+struct Merges;
+
+#[derive(OutSlot)]
+#[publishes(Piece)]
+struct FollowUps;
+
+/// What the first batch does beyond publishing its result.
+#[derive(Debug, Clone, Copy, Default)]
+enum FirstBatch {
+    #[default]
+    Acks,
+    /// Stays running until the window it published into has aborted.
+    WaitsForTheAbort,
+    /// Sends a record to the other topic, outlives the commit interval, then settles.
+    SendsAndStays { retry: bool },
+    /// Publishes, outlives the abort of its window and the replay of its records, then publishes
+    /// again.
+    PublishesAgainAfterTheReplay,
+    /// Publishes only after another batch's aborted window had its first record read again. That
+    /// other batch is the next one, which publishes and asks to come back.
+    PublishesAfterTheRewind,
+}
+
+/// What the batch handlers saw, and how they meet the delivery that aborts their window.
+#[derive(Debug, Clone, Default)]
+struct Meeting {
+    first_batch: FirstBatch,
+    batches: Arc<Mutex<Vec<Vec<String>>>>,
+    published: Arc<Notify>,
+    aborted: Arc<Notify>,
+    /// The first batch is in the handler.
+    started: Arc<Notify>,
+    /// A later batch holding `left@0` has published.
+    replayed: Arc<Notify>,
+    poison_tries: Arc<Mutex<u32>>,
+}
+
+impl Meeting {
+    fn first(first_batch: FirstBatch) -> Self {
+        Self {
+            first_batch,
+            ..Self::default()
+        }
+    }
+
+    /// Records a batch and answers how many came before it and how often its first input did.
+    fn saw(&self, pieces: &[Piece]) -> (usize, usize) {
+        let mut batches = self.batches.lock().expect("batches mutex poisoned");
+        let name = pieces[0].name();
+        let tries = batches.iter().filter(|batch| batch.contains(&name)).count();
+        let earlier = batches.len();
+        batches.push(pieces.iter().map(Piece::name).collect());
+        drop(batches);
+        (earlier, tries)
+    }
+
+    fn batches(&self) -> Vec<Vec<String>> {
+        self.batches.lock().expect("batches mutex poisoned").clone()
+    }
+}
+
+/// Publishes one result for the whole batch, on behalf of its first record.
+#[subscriber(
+    KafkaTopics::new(["left", "right"]).commit(Commit::Transactional("merger-1".to_owned()))
+)]
+async fn merge(
+    pieces: &[Piece],
+    ctx: &mut Context<'_, KafkaBatchContext, Meeting>,
+    Out(merges): Out<impl Publisher<Options = EosOptions>, Merges>,
+    Out(follow_ups): Out<impl Publisher, FollowUps>,
+) -> HandlerOutcome {
+    let (earlier, tries) = ctx.state().saw(pieces);
+    let first = &pieces[0];
+    if tries < first.slow_tries as usize {
+        sleep(Duration::from_millis(first.work_ms)).await;
+    }
+    let first_batch = ctx.state().first_batch;
+    if earlier == 0 && matches!(first_batch, FirstBatch::PublishesAfterTheRewind) {
+        ctx.state().started.notify_one();
+        ctx.state().replayed.notified().await;
+    }
+    let merged = Merged {
+        inputs: pieces.iter().map(Piece::name).collect(),
+    };
+    let sent = merges
+        .message(&merged)
+        .to("merged")
+        .source(ctx.context(Position))
+        .publish()
+        .await;
+    if sent.is_err() {
+        return HandlerOutcome::retry();
+    }
+    if earlier > 0 {
+        if pieces.iter().any(|piece| piece.name() == "left@0") {
+            ctx.state().replayed.notify_one();
+        }
+        return match first_batch {
+            FirstBatch::PublishesAfterTheRewind if earlier == 1 => HandlerOutcome::retry(),
+            _ => HandlerOutcome::ack(),
+        };
+    }
+    ctx.state().published.notify_one();
+    match first_batch {
+        FirstBatch::Acks | FirstBatch::PublishesAfterTheRewind => {}
+        FirstBatch::PublishesAgainAfterTheReplay => {
+            ctx.state().aborted.notified().await;
+            ctx.state().replayed.notified().await;
+            let again = merges
+                .message(&merged)
+                .to("merged")
+                .source(ctx.context(Position))
+                .publish()
+                .await;
+            if again.is_err() {
+                return HandlerOutcome::retry();
+            }
+        }
+        FirstBatch::WaitsForTheAbort => ctx.state().aborted.notified().await,
+        FirstBatch::SendsAndStays { retry } => {
+            let other = Piece::new("right", 0).slow(200, 1);
+            if follow_ups
+                .message(&other)
+                .to("right")
+                .publish()
+                .await
+                .is_err()
+            {
+                return HandlerOutcome::retry();
+            }
+            sleep(Duration::from_millis(500)).await;
+            if retry {
+                return HandlerOutcome::retry();
+            }
+        }
+    }
+    HandlerOutcome::ack()
+}
+
+/// Another delivery of the pipeline, which publishes after the batch did and asks to come back.
+#[subscriber(KafkaTopic::new("side").commit(Commit::Transactional("merger-1".to_owned())))]
+async fn poison(
+    order: &Order,
+    ctx: &mut Context<'_, KafkaContext, Meeting>,
+    Ctx(position): Ctx<Position>,
+    Out(merges): Out<impl Publisher<Options = EosOptions>, Merges>,
+) -> HandlerOutcome {
+    let earlier = {
+        let mut tries = ctx
+            .state()
+            .poison_tries
+            .lock()
+            .expect("tries mutex poisoned");
+        *tries += 1;
+        *tries - 1
+    };
+    if earlier == 0 {
+        ctx.state().published.notified().await;
+        // The test's clock moves only once every task is idle: the batch has settled by then.
+        sleep(Duration::from_millis(10)).await;
+    }
+    let merged = Merged {
+        inputs: vec![format!("side {}", order.id)],
+    };
+    let sent = merges
+        .message(&merged)
+        .to("side-out")
+        .source(position)
+        .publish()
+        .await;
+    if earlier == 0 || sent.is_err() {
+        return HandlerOutcome::retry();
+    }
+    // A publish of the next try is admitted only once the aborted window is over.
+    ctx.state().aborted.notify_one();
+    HandlerOutcome::ack()
+}
+
+/// What a run of the merger came to.
+struct Merger {
+    /// Every input of the committed results, sorted.
+    committed: Vec<String>,
+    /// The inputs of every batch the handler was called with.
+    batches: Vec<Vec<String>>,
+}
+
+#[allow(clippy::future_not_send)]
+async fn run_merger(
+    meeting: Meeting,
+    batch: NonZeroUsize,
+    workers: NonZeroUsize,
+    pieces: Vec<Piece>,
+    poisoned: bool,
+) -> Merger {
+    let state = meeting.clone();
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(move |()| async move { Ok::<_, Infallible>(state) })
+        .with_broker(broker(), |b| {
+            b.include(merge.batch(batch).workers(workers))
+                .out(
+                    Merges,
+                    KafkaEosPublish::new("merger-1").transaction_timeout(DEADLINE),
+                )
+                .out(FollowUps, KafkaPublish::default())
+                .out_retry(KafkaPublish::default())
+                .to("merger.deferred")
+                .build()
+                .include(poison)
+                .out(
+                    Merges,
+                    KafkaEosPublish::new("merger-1").transaction_timeout(DEADLINE),
+                )
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+    let inputs = join_all(
+        pieces
+            .iter()
+            .map(|piece| kafka.message(piece).to(piece.topic.as_str()).publish()),
+    );
+    let side = async {
+        if poisoned {
+            kafka
+                .message(&Order { id: 1 })
+                .to("side")
+                .publish()
+                .await
+                .expect("publish the poison");
+        }
+        if matches!(meeting.first_batch, FirstBatch::PublishesAfterTheRewind) {
+            meeting.started.notified().await;
+            kafka
+                .message(&Piece::new("left", 1))
+                .to("left")
+                .publish()
+                .await
+                .expect("publish the late input");
+        }
+    };
+    let (published, ()) = tokio::join!(inputs, side);
+    for outcome in published {
+        outcome.expect("the publish drives the reaction to a standstill");
+    }
+    let mut committed: Vec<String> = kafka
+        .published::<Merged>("merged")
+        .decoded()
+        .into_iter()
+        .flat_map(|merged| merged.inputs)
+        .collect();
+    committed.sort();
+    tb.shutdown().await.expect("shutdown");
+    Merger {
+        committed,
+        batches: meeting.batches(),
+    }
+}
+
+/// A combined result of two partitions is aborted after its batch settled: both inputs come back.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_window_delivers_the_whole_acked_batch_again() {
+    let run = run_merger(
+        Meeting::first(FirstBatch::Acks),
+        nonzero!(8),
+        nonzero!(1),
+        vec![Piece::new("left", 0), Piece::new("right", 0)],
+        true,
+    )
+    .await;
+    assert_eq!(
+        run.batches,
+        [["left@0", "right@0"], ["left@0", "right@0"]],
+        "the window aborted and the whole batch came again"
+    );
+    assert_eq!(run.committed, ["left@0", "right@0"]);
+}
+
+/// The window aborts while the batch is still running: its late ack settles nothing.
+#[tokio::test(start_paused = true)]
+async fn an_abort_under_a_running_batch_delivers_the_whole_batch_again() {
+    let run = run_merger(
+        Meeting::first(FirstBatch::WaitsForTheAbort),
+        nonzero!(8),
+        nonzero!(1),
+        vec![Piece::new("left", 0), Piece::new("right", 0)],
+        true,
+    )
+    .await;
+    assert_eq!(
+        run.batches,
+        [["left@0", "right@0"], ["left@0", "right@0"]],
+        "the window aborted and the whole batch came again"
+    );
+    assert_eq!(run.committed, ["left@0", "right@0"]);
+}
+
+/// A batch still running longer than the transaction may take, on partitions another batch has no
+/// records of, is no part of that batch's window.
+#[tokio::test(start_paused = true)]
+async fn a_slow_batch_does_not_hold_up_a_batch_of_other_partitions() {
+    let run = run_merger(
+        Meeting::default(),
+        nonzero!(1),
+        nonzero!(2),
+        vec![
+            Piece::new("right", 0).slow(46_000, 1),
+            Piece::new("left", 0).slow(10, 1),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(run.committed, ["left@0", "right@0"]);
+    assert_eq!(
+        run.batches.len(),
+        2,
+        "neither came again: {:?}",
+        run.batches
+    );
+}
+
+/// The group's offset cannot pass an earlier batch of the same partition, so the window of the
+/// later one waits for it, for as long as the transaction may take, then aborts and says why.
+#[tokio::test(start_paused = true)]
+async fn a_slow_earlier_batch_of_one_partition_stalls_the_later_ones_window() {
+    let log = Log::default();
+    // With a single dispatcher in the process, a callsite first met on another test's thread is
+    // judged by that thread's default and switched off for good; a second one rules that out.
+    let _second = tracing::Dispatch::new(log.clone());
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let run = run_merger(
+        Meeting::default(),
+        nonzero!(1),
+        nonzero!(2),
+        vec![
+            Piece::new("left", 0).slow(46_000, 2),
+            Piece::new("left", 1).slow(10, 1),
+        ],
+        false,
+    )
+    .await;
+    let stalls = log.lines("EOS window stalled");
+    assert_eq!(run.committed, ["left@0", "left@1"]);
+    assert!(
+        !stalls.is_empty()
+            && stalls.iter().all(|line| line
+                .contains("the handler of subscription \"left,right\", consumer group \"svc\"")
+                && line.contains("has not settled left[0] offset 0")),
+        "{stalls:?}"
+    );
+}
+
+/// A batch handed out after a publish is not part of that publish's window: its own publish waits
+/// for the next one, and its offset goes out with its result.
+#[tokio::test(start_paused = true)]
+async fn a_batch_handed_out_after_a_publish_goes_into_the_next_window() {
+    for retry in [false, true] {
+        let run = run_merger(
+            Meeting::first(FirstBatch::SendsAndStays { retry }),
+            nonzero!(1),
+            nonzero!(2),
+            vec![Piece::new("left", 0)],
+            false,
+        )
+        .await;
+        assert_eq!(run.committed, ["left@0", "right@0"], "retry: {retry}");
+        let later = run.batches.iter().filter(|batch| *batch == &["right@0"]);
+        assert_eq!(later.count(), 1, "retry: {retry}, {:?}", run.batches);
+    }
+}
+
+/// The slow run publishes after its records were read again and the replay published: it is
+/// refused, so every input stands once.
+#[tokio::test(start_paused = true)]
+async fn a_batch_publishes_nothing_once_its_replay_was_collected() {
+    let run = run_merger(
+        Meeting::first(FirstBatch::PublishesAgainAfterTheReplay),
+        nonzero!(8),
+        nonzero!(2),
+        vec![Piece::new("left", 0), Piece::new("right", 0)],
+        true,
+    )
+    .await;
+    assert_eq!(run.batches[0], ["left@0", "right@0"], "one batch of both");
+    assert_eq!(run.committed, ["left@0", "right@0"]);
+}
+
+/// Another batch's aborted window takes the partition of a slow batch's first record back. The
+/// slow batch is refused, and its record of the other partition comes back after its retry.
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_first_partition_was_read_again_hands_back_the_rest() {
+    let run = run_merger(
+        Meeting::first(FirstBatch::PublishesAfterTheRewind),
+        nonzero!(2),
+        nonzero!(2),
+        vec![Piece::new("left", 0), Piece::new("right", 0)],
+        false,
+    )
+    .await;
+    assert_eq!(run.batches[0], ["left@0", "right@0"], "one batch of both");
+    assert_eq!(run.committed, ["left@0", "left@1", "right@0"]);
+    let right_again = run.batches[1..]
+        .iter()
+        .flatten()
+        .filter(|name| *name == "right@0");
+    assert_eq!(right_again.count(), 1, "{:?}", run.batches);
+}
+
+/// The first record of a batch does not decode: the result of the rest is committed once.
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_first_record_does_not_decode_publishes_the_rest_once() {
+    let state = Meeting::default();
+    let handled = state.clone();
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(move |()| async move { Ok::<_, Infallible>(state) })
+        .with_broker(broker(), |b| {
+            b.include(merge.batch(nonzero!(8)))
+                .out(
+                    Merges,
+                    KafkaEosPublish::new("merger-1").transaction_timeout(DEADLINE),
+                )
+                .out(FollowUps, KafkaPublish::default())
+                .out_retry(KafkaPublish::default())
+                .to("merger.deferred")
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+    let piece = Piece::new("left", 1);
+    let (bad, good) = tokio::join!(
+        kafka.message(&Order { id: 1 }).to("left").publish(),
+        kafka.message(&piece).to("left").publish(),
+    );
+    bad.expect("publish the undecodable record");
+    good.expect("publish the input");
+    kafka
+        .published::<Merged>("merged")
+        .assert_called(1)
+        .with(&Merged {
+            inputs: vec!["left@1".to_owned()],
+        });
+    tb.shutdown().await.expect("shutdown");
+    assert_eq!(handled.batches(), [["left@1"]]);
+}
+
+/// The messages logged on the thread that installed it.
+#[derive(Debug, Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn lines(&self, containing: &str) -> Vec<String> {
+        let lines = self.0.lock().expect("log mutex poisoned");
+        lines
+            .iter()
+            .filter(|line| line.contains(containing))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Subscriber for Log {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        struct Message(String);
+        impl Visit for Message {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().expect("log mutex poisoned").push(message.0);
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
 }

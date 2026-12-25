@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(feature = "testing")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, stream};
 #[cfg(feature = "testing")]
@@ -19,9 +21,11 @@ use ruststream::{
 };
 #[cfg(feature = "testing")]
 use ruststream::{Outgoing, subscriber};
+#[cfg(feature = "testing")]
+use ruststream_rdkafka::KafkaPosition;
 use ruststream_rdkafka::{
-    ConnectedKafkaBroker, KafkaBroker, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish,
-    KafkaTopic, StartOffset,
+    ConnectedKafkaBroker, KafkaBroker, KafkaOptions, KafkaPartitions, KafkaPublish, KafkaTopic,
+    StartOffset,
 };
 #[cfg(feature = "testing")]
 use serde::{Deserialize, Serialize};

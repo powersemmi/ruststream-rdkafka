@@ -20,7 +20,9 @@ use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
 use crate::startup::retrying;
-use crate::tracker::{CommitTracker, ReadPosition, TrackedConsumer, TrackingContext};
+use crate::tracker::{
+    Batch, BatchPart, CommitTracker, ReadPosition, TrackedConsumer, TrackingContext,
+};
 
 /// How long a reposition waits for librdkafka (the seek itself, and the timestamp lookup).
 const SEEK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -201,6 +203,8 @@ pub struct RecordPosition {
     offset: i64,
     /// The read of the record the delivery was, for a position taken from one.
     read: Option<ReadPosition>,
+    /// The batch this record heads, for a position taken from a batch's context.
+    batch: Option<Batch>,
 }
 
 impl PartialEq for RecordPosition {
@@ -216,7 +220,8 @@ impl Eq for RecordPosition {}
 impl RecordPosition {
     /// Names a record by hand, as a test does to compare with one a handler read. In a handler
     /// take the [`keys::Position`](crate::context::keys::Position) key, whose value also says
-    /// which read of the record the delivery was.
+    /// which read of the record the delivery was. An exactly-once publish of a batch handler
+    /// takes only that key's position, and refuses one built by hand.
     #[must_use]
     pub fn new(topic: impl Into<Str>, partition: i32, offset: i64) -> Self {
         Self {
@@ -224,6 +229,7 @@ impl RecordPosition {
             partition,
             offset,
             read: None,
+            batch: None,
         }
     }
 
@@ -254,6 +260,17 @@ impl RecordPosition {
     /// The read of the record this is, when it was taken from a delivery.
     pub(crate) const fn read(&self) -> Option<ReadPosition> {
         self.read
+    }
+
+    /// The same record, as the first of `batch`.
+    pub(crate) fn in_batch(mut self, batch: Option<Batch>) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    /// What the batch this record heads holds, when it was taken from a batch's context.
+    pub(crate) fn batch(&self) -> Option<&[BatchPart]> {
+        self.batch.as_ref().map(|batch| batch.as_slice())
     }
 
     /// The record's partition, by its shared name.

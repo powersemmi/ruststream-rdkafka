@@ -17,6 +17,7 @@ mod harness_transactions;
 mod in_process;
 mod integration_rdkafka;
 mod live_delivery_cost;
+mod live_eos_batch;
 mod live_eos_commit;
 mod live_eos_killed;
 mod live_eos_retry;

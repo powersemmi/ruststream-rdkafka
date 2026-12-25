@@ -154,5 +154,5 @@ Kubernetes 默认在 `SIGTERM` 之后 30 秒杀掉 Pod，在这条流水线下�
 流水线限制了它的处理器能返回什么、以及如何读取：
 
 - 位置绝不会越过一条仍在重试的记录，所以包含同一分区后续记录的窗口会等待它。等待在事务时限即将用完前结束（默认为 54 秒），然后窗口重放。时限由 [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) 设置。
-- [`retry_after`](../components/settlement/retries.md) 不适用于流水线中的处理器：它延迟的副本在窗口之外发布，破坏了记录与偏移量的配对。
+- `max_attempts(..)`、死信和 [`retry_after`](../components/settlement/retries.md) 会在事务之外发布一条副本，因此一条同时随中止的窗口回来的记录会被处理两次；如果不能接受这一点，就使用不带这些设置的普通 `retry()`，它不产生这样的副本。
 - [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) 不能与 `Commit::Transactional` 组合，这样的订阅无法启动：流水线通过消费者组提交，而读取固定分区的读者不参与任何组。
