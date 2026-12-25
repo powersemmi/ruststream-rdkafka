@@ -438,6 +438,22 @@ impl CommitTracker {
         partitions.states[slot.index].generation == slot.generation
     }
 
+    /// The first half of every [`ReadPosition::partition`] of this subscription.
+    pub(crate) const fn id(&self) -> u64 {
+        self.id.0
+    }
+
+    /// The slot of a partition this subscription has delivered from, unless a seek or a revoke
+    /// has moved it since the last delivery.
+    pub(crate) fn delivered_slot(&self, topic: &Str, partition: i32) -> Option<usize> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let index = *partitions.slots.get(&(topic.clone(), partition))?;
+        partitions.states[index].resume.map(|_| index)
+    }
+
     /// The read position a delivery pulled under `slot` belongs to.
     pub(crate) const fn read_position(&self, slot: PartitionSlot) -> ReadPosition {
         ReadPosition {

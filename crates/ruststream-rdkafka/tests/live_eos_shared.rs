@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
+use rdkafka::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use ruststream::runtime::{
     App, AppInfo, Ctx, HandlerOutcome, Out, PublishExt as _, RustStream, SubscriberSettings as _,
 };
@@ -28,9 +30,11 @@ use ruststream_rdkafka::{
     KafkaEosPublish, KafkaPublish, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use crate::live::{self, create_topic, recreate_topic};
+use crate::live_eos_retry::assert_fully_committed;
 
 /// How long a run may take, the start of its groups included.
 const PROMPT: Duration = Duration::from_secs(30);
@@ -89,6 +93,10 @@ struct Conversions;
 struct State {
     tried: Arc<Mutex<HashSet<u64>>>,
     converted: String,
+    /// Where the slot of the lagging group publishes.
+    lagging: String,
+    /// Told once the lagging group has published a chunk it goes on working on.
+    published: Arc<Notify>,
 }
 
 impl State {
@@ -141,6 +149,49 @@ async fn convert_and_answer(
         return Err(HandlerOutcome::retry());
     }
     Ok(Converted { id: chunk.id })
+}
+
+#[subscriber(KafkaTopic)]
+async fn keeping_up(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, State>,
+    Ctx(position): Ctx<Position>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let sent = conversions
+        .message(&Converted { id: chunk.id })
+        .to(ctx.state().converted.as_str())
+        .source(position)
+        .publish()
+        .await;
+    if sent.is_err() {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+#[subscriber(KafkaTopic)]
+async fn lagging_behind(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, State>,
+    Ctx(position): Ctx<Position>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let first = ctx.state().first(chunk.id);
+    let sent = conversions
+        .message(&Converted { id: chunk.id })
+        .to(ctx.state().lagging.as_str())
+        .source(position)
+        .publish()
+        .await;
+    if chunk.work_ms > 0 && first {
+        ctx.state().published.notify_one();
+    }
+    sleep(Duration::from_millis(chunk.work_ms)).await;
+    if sent.is_err() || (first && chunk.fails) {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
 }
 
 fn source(input: &str, group: &str, pipeline: &str) -> KafkaTopic {
@@ -275,6 +326,175 @@ async fn two_handlers_replying_through_one_id_commit_every_output_once() {
 
     assert_eq!(ids, [1, 2, 10, 11, 12]);
     drop(output);
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// Two groups read one topic on one id, one behind the other after a run without it. The lagging
+/// one hands a chunk back while the other one settles past it: each group commits its own output
+/// once, and its own offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn groups_at_different_offsets_each_commit_their_own_output_once() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, ahead_out, behind_out, id) = (
+        unique("shared-grouped"),
+        unique("shared-ahead-out"),
+        unique("shared-behind-out"),
+        unique("shared-pipeline"),
+    );
+    let (ahead_group, behind_group) = (unique("shared-ahead"), unique("shared-behind"));
+    create_topic(&url, &input, 1).await;
+    create_topic(&url, &ahead_out, 1).await;
+    create_topic(&url, &behind_out, 1).await;
+
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
+        .await
+        .expect("connect");
+    let mut ahead = Output::new(&broker, &ahead_out).await;
+    let mut behind = Output::new(&broker, &behind_out).await;
+    let state = State {
+        converted: ahead_out.clone(),
+        lagging: behind_out.clone(),
+        ..State::default()
+    };
+
+    // The first run has the group that keeps up alone.
+    let first_source = source(&input, &ahead_group, &id);
+    let first_state = state.clone();
+    let app = RustStream::new(AppInfo::new("shared", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(first_state))
+        .with_broker(KafkaBroker::new([url.clone()]), |b| {
+            b.include(keeping_up.map_source(|_| first_source))
+                .out(Conversions, pipeline(&id))
+                .build()
+        });
+    let mut ahead_ids = Vec::new();
+    let watch = async {
+        // The first chunk holds the lagging group and fails its first try there.
+        seed(
+            &broker,
+            &input,
+            &[
+                chunk(1, 2_500, true),
+                chunk(2, 0, false),
+                chunk(3, 0, false),
+            ],
+        )
+        .await;
+        ahead_ids = ahead.ids(3, Duration::ZERO).await;
+    };
+    App::run_until(app, watch).await.expect("the first run");
+
+    let ahead_source = source(&input, &ahead_group, &id);
+    let behind_source = source(&input, &behind_group, &id);
+    let published = Arc::clone(&state.published);
+    let app = RustStream::new(AppInfo::new("shared", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(state))
+        .with_broker(KafkaBroker::new([url.clone()]), |b| {
+            b.include(keeping_up.map_source(|_| ahead_source))
+                .out(Conversions, pipeline(&id))
+                .build()
+                .include(lagging_behind.map_source(|_| behind_source))
+                .out(Conversions, pipeline(&id))
+                .build()
+        });
+    let mut behind_ids = Vec::new();
+    let watch = async {
+        timeout(PROMPT, published.notified())
+            .await
+            .expect("the lagging group publishes");
+        seed(&broker, &input, &[chunk(4, 0, false), chunk(5, 0, false)]).await;
+        behind_ids = behind.ids(5, QUIET).await;
+        ahead_ids.extend(ahead.ids(2, QUIET).await);
+    };
+    App::run_until(app, watch).await.expect("the second run");
+
+    assert_eq!(ahead_ids, [1, 2, 3, 4, 5], "the group that keeps up");
+    assert_eq!(behind_ids, [1, 2, 3, 4, 5], "the lagging group");
+    assert_fully_committed(&url, &ahead_group, &input, 1);
+    assert_fully_committed(&url, &behind_group, &input, 1);
+    drop((ahead, behind));
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// One handler mounted twice in one group: the group's partitions are split between the two
+/// subscriptions, and a third member that comes and goes moves them from one to the other while
+/// windows are open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_handler_mounted_twice_in_a_group_commits_every_output_once() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, output, id, group) = (
+        unique("shared-split"),
+        unique("shared-split-out"),
+        unique("shared-pipeline"),
+        unique("shared-split-group"),
+    );
+    create_topic(&url, &input, 3).await;
+    create_topic(&url, &output, 1).await;
+
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
+        .await
+        .expect("connect");
+    let mut read = Output::new(&broker, &output).await;
+    let state = State {
+        converted: output.clone(),
+        lagging: output.clone(),
+        ..State::default()
+    };
+    let published = Arc::clone(&state.published);
+    let (first, second) = (source(&input, &group, &id), source(&input, &group, &id));
+    let app = RustStream::new(AppInfo::new("shared", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(state))
+        .with_broker(KafkaBroker::new([url.clone()]), |b| {
+            b.include(lagging_behind.map_source(|_| first))
+                .out(Conversions, pipeline(&id))
+                .build()
+                .include(lagging_behind.map_source(|_| second))
+                .out(Conversions, pipeline(&id))
+                .build()
+        });
+
+    let chunks: Vec<_> = (1..=30).map(|id| chunk(id, 200, false)).collect();
+    let mut ids = Vec::new();
+    let watch = async {
+        seed(&broker, &input, &chunks).await;
+        // Both subscriptions are in, and a window holds what they published.
+        for _ in 0..2 {
+            timeout(PROMPT, published.notified())
+                .await
+                .expect("a chunk is published");
+        }
+        // Sorts after the two subscriptions, so the range assignment hands it the last
+        // partition and moves one from the first subscription to the second.
+        let visitor: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &url)
+            .set("group.id", &group)
+            .set("client.id", "zzz-visitor")
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("visitor");
+        visitor.subscribe(&[&input]).expect("join the group");
+        timeout(PROMPT, async {
+            while visitor.assignment().expect("assignment").count() == 0 {
+                drop(visitor.poll(Duration::ZERO));
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the visitor is assigned");
+        drop(visitor);
+        ids = read.ids(30, QUIET).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    assert_eq!(ids, (1..=30).collect::<Vec<_>>());
+    assert_fully_committed(&url, &group, &input, 3);
+    drop(read);
     broker.shutdown().await.expect("shutdown");
 }
 

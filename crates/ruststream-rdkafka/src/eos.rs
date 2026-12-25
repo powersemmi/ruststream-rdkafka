@@ -263,9 +263,16 @@ enum Phase {
     Committing,
 }
 
-/// The source offsets of one partition that published into a window.
-#[derive(Debug, Clone, Copy)]
+/// One subscription's partition, as [`ReadPosition::partition`] names it. Subscriptions of one
+/// pipeline may read the same topic, in other groups or sharing one, and each settles and commits
+/// for itself.
+type Participant = (u64, usize);
+
+/// The source offsets of one participant that published into a window.
+#[derive(Debug, Clone)]
 struct Enrolled {
+    topic: Str,
+    partition: i32,
     lowest: i64,
     highest: i64,
 }
@@ -285,8 +292,8 @@ enum Failure {
 #[derive(Debug)]
 struct Window {
     phase: Phase,
-    /// The source offsets enrolled per (topic, partition).
-    enrolled: HashMap<(Str, i32), Enrolled>,
+    /// The source offsets enrolled per participant.
+    enrolled: HashMap<Participant, Enrolled>,
     /// Publishes admitted and not finished: a transaction must not end under one, or its record
     /// would land in the next.
     publishing: usize,
@@ -303,18 +310,22 @@ struct Window {
 }
 
 impl Window {
-    /// Adds a publish on behalf of `key`'s record at `offset`.
-    fn enroll(&mut self, key: &(Str, i32), offset: i64) {
+    /// Adds a publish of `participant`'s on behalf of the record at `source`.
+    fn enroll(&mut self, participant: Participant, source: &RecordPosition) {
         self.publishing += 1;
-        if let Some(enrolled) = self.enrolled.get_mut(key) {
+        let offset = source.offset();
+        if let Some(enrolled) = self.enrolled.get_mut(&participant) {
             enrolled.lowest = enrolled.lowest.min(offset);
             enrolled.highest = enrolled.highest.max(offset);
         } else {
+            let (topic, partition) = source.key();
             let only = Enrolled {
+                topic,
+                partition,
                 lowest: offset,
                 highest: offset,
             };
-            self.enrolled.insert(key.clone(), only);
+            self.enrolled.insert(participant, only);
         }
     }
 
@@ -357,13 +368,13 @@ pub(crate) struct PipelineInner {
 }
 
 impl PipelineInner {
-    /// Fails the open window when the delivery at `offset` of `key` may have published into it,
-    /// answering whether it did. The window then aborts, which delivers the record again.
-    fn fail_participant(&self, key: &(Str, i32), offset: i64) -> bool {
+    /// Fails the open window when the delivery at `offset` of `participant` may have published
+    /// into it, answering whether it did. The window then aborts, which delivers the record again.
+    fn fail_participant(&self, participant: Participant, offset: i64) -> bool {
         let mut window = self.window.lock().expect("window mutex poisoned");
         let participant = window
             .enrolled
-            .get(key)
+            .get(&participant)
             .is_some_and(|enrolled| (enrolled.lowest..=enrolled.highest).contains(&offset));
         if participant {
             window.failed.get_or_insert(Failure::Retried);
@@ -423,30 +434,30 @@ impl PipelineInner {
         let unsettled = window
             .enrolled
             .iter()
-            .find(|((topic, partition), enrolled)| {
-                !sources.iter().any(|source| {
+            .find(|(participant, enrolled)| {
+                !reader(sources, **participant).is_some_and(|source| {
                     source
                         .tracker
-                        .stored_position(topic, *partition)
+                        .stored_position(&enrolled.topic, enrolled.partition)
                         .is_some_and(|stored| stored >= enrolled.highest)
                 })
             })
-            .map(|((topic, partition), enrolled)| Unsettled {
-                topic: topic.clone(),
-                partition: *partition,
+            .map(|(participant, enrolled)| Unsettled {
+                participant: *participant,
+                topic: enrolled.topic.clone(),
+                partition: enrolled.partition,
                 up_to: enrolled.highest,
             });
         let awaits_retry = unsettled.is_some()
-            && window
-                .enrolled
-                .iter()
-                .any(|((topic, partition), enrolled)| {
-                    sources.iter().any(|source| {
-                        source
-                            .tracker
-                            .awaits_retry(topic, *partition, enrolled.highest)
-                    })
-                });
+            && window.enrolled.iter().any(|(participant, enrolled)| {
+                reader(sources, *participant).is_some_and(|source| {
+                    source.tracker.awaits_retry(
+                        &enrolled.topic,
+                        enrolled.partition,
+                        enrolled.highest,
+                    )
+                })
+            });
         let closed = mem::replace(
             &mut window.phase,
             if awaits_retry {
@@ -463,8 +474,16 @@ impl PipelineInner {
     }
 }
 
+/// The source among `sources` that `participant` is a partition of.
+fn reader(sources: &[LiveSource], participant: Participant) -> Option<&LiveSource> {
+    sources
+        .iter()
+        .find(|source| source.tracker.id() == participant.0)
+}
+
 /// The participant a window waits for.
 struct Unsettled {
+    participant: Participant,
     topic: Str,
     partition: i32,
     up_to: i64,
@@ -546,7 +565,7 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
     // through the subscription whatever the window holds.
     if !moved
         && let Some(pipeline) = tracker.pipeline.get().and_then(|link| link.get())
-        && pipeline.fail_participant(&delivery.source_key(), delivery.offset())
+        && pipeline.fail_participant(tracker.read_position(slot).partition(), delivery.offset())
     {
         return;
     }
@@ -813,6 +832,12 @@ impl EosPipeline {
             sources: Mutex::new(Vec::new()),
         });
         link.set(&inner);
+        // The subscriptions that came up first: a position built by hand is resolved among them
+        // before the first window reads the registry. Read under the lock `adopt` pushes under.
+        {
+            let mut sources = inner.sources.lock().expect("sources mutex poisoned");
+            *sources = inner.publisher.state().eos_sources(&inner.id);
+        }
         Self { inner }
     }
 
@@ -827,9 +852,9 @@ impl EosPipeline {
     /// Joins the open window (opening one when idle), waiting out a commit in progress
     /// unless the delivery is already part of it.
     async fn admit(&self, source: &RecordPosition) -> Result<Admitted<'_>, KafkaError> {
-        let key = source.key();
         let mut give_up = None;
         loop {
+            let participant = self.participant(source)?;
             // The waiter is created before the phase check so a transition landing in
             // between is not missed.
             let phase_changed = self.inner.phase_changed.notified();
@@ -847,7 +872,7 @@ impl EosPipeline {
                     }
                     _ if voided || window.failed.is_some() => Admission::Wait,
                     Phase::Open => {
-                        window.enroll(&key, source.offset());
+                        window.enroll(participant, source);
                         Admission::Admitted(window.epoch)
                     }
                     Phase::Opening => Admission::Wait,
@@ -855,12 +880,12 @@ impl EosPipeline {
                         // A delivery at or below the window's enrolled offsets is part of
                         // the committing window: its records must land in it (the commit is
                         // waiting for its settle). Anything else waits for the next window.
-                        let participant = window
+                        let joined = window
                             .enrolled
-                            .get(&key)
+                            .get(&participant)
                             .is_some_and(|enrolled| source.offset() <= enrolled.highest);
-                        if participant {
-                            window.enroll(&key, source.offset());
+                        if joined {
+                            window.enroll(participant, source);
                             Admission::Admitted(window.epoch)
                         } else {
                             Admission::Wait
@@ -875,9 +900,40 @@ impl EosPipeline {
                     self.wait_turn(phase_changed, unanswered, &mut give_up)
                         .await?;
                 }
-                Admission::Opener => return self.open_window(source, &key).await,
+                Admission::Opener => return self.open_window(source, participant).await,
             }
         }
+    }
+
+    /// Whose partition a publish on behalf of `source` settles in. A position taken from a
+    /// delivery says so itself; one built by hand means the one subscription reading there.
+    fn participant(&self, source: &RecordPosition) -> Result<Participant, KafkaError> {
+        if let Some(read) = source.read() {
+            return Ok(read.partition());
+        }
+        let (topic, partition) = source.key();
+        let sources = self.inner.sources.lock().expect("sources mutex poisoned");
+        let mut readers = sources
+            .iter()
+            .filter(|source| source.alive())
+            .filter_map(|source| source.tracker.upgrade())
+            .filter_map(|tracker| {
+                let slot = tracker.delivered_slot(&topic, partition)?;
+                Some((tracker.id(), slot))
+            });
+        let refused = match readers.next() {
+            // A subscription listed twice is one reader.
+            Some(only) if readers.all(|other| other == only) => return Ok(only),
+            Some(_) => "is read by several subscriptions",
+            None => "has had no delivery to a subscription",
+        };
+        drop(readers);
+        drop(sources);
+        Err(KafkaError::InvalidOptions(format!(
+            "{topic}[{partition}] {refused} of the exactly-once pipeline {}: pass the delivery's \
+             own position, `Ctx(position): Ctx<Position>`, to `.source(..)`",
+            self.inner.id,
+        )))
     }
 
     /// Waits for the window to move on. Behind an unanswered commit the wait ends after the
@@ -905,7 +961,7 @@ impl EosPipeline {
     async fn open_window(
         &self,
         source: &RecordPosition,
-        key: &(Str, i32),
+        participant: Participant,
     ) -> Result<Admitted<'_>, KafkaError> {
         // The begin below can suspend, and the publish that awaits it can be dropped there.
         let opening = Opening(&self.inner);
@@ -937,7 +993,7 @@ impl EosPipeline {
                 window.phase = Phase::Open;
                 window.failed = None;
                 window.publishing = 0;
-                window.enroll(key, source.offset());
+                window.enroll(participant, source);
                 let epoch = window.epoch;
                 drop(window);
                 // On the runtime the broker connected on, not the publishing caller's: the
@@ -1175,7 +1231,7 @@ async fn commit_window(inner: &PipelineInner) -> Result<(), Abort> {
     Ok(())
 }
 
-/// Waits until every enrolled (topic, partition) has settled up to its enrolled offset, for as
+/// Waits until every participant has settled up to its enrolled offset, for as
 /// long as the transaction's work may take. Returns the sources to commit.
 async fn wait_settled(inner: &PipelineInner) -> Result<Vec<LiveSource>, Abort> {
     let deadline = inner.publisher.work_deadline();
@@ -1204,6 +1260,7 @@ async fn wait_settled(inner: &PipelineInner) -> Result<Vec<LiveSource>, Abort> {
             topic,
             partition,
             up_to,
+            ..
         } = &unsettled;
         if sources.is_empty() {
             return Err(Abort::Failed(KafkaError::InvalidOptions(format!(
@@ -1236,13 +1293,13 @@ fn stalled(
     unsettled: &Unsettled,
 ) -> String {
     let Unsettled {
+        participant,
         topic,
         partition,
         up_to,
     } = unsettled;
-    let (origin, offset) = sources
-        .iter()
-        .find_map(|source| {
+    let (origin, offset) = reader(sources, *participant)
+        .and_then(|source| {
             let offset = source.tracker.first_outstanding(topic, *partition)?;
             Some((&*source.origin, offset))
         })
@@ -1287,16 +1344,18 @@ fn take_positions<'a>(
         }
     }
     let window = inner.window.lock().expect("window mutex poisoned");
-    let covered = window
-        .enrolled
-        .iter()
-        .all(|((topic, partition), enrolled)| {
-            let up_to = enrolled.highest;
-            taken.iter().flat_map(|part| &part.settled).any(|settled| {
-                let (name, number) = &settled.partition;
-                name == topic && number == partition && up_to < settled.next
+    let covered = window.enrolled.iter().all(|(participant, enrolled)| {
+        taken
+            .iter()
+            .filter(|part| part.source.tracker.id() == participant.0)
+            .flat_map(|part| &part.settled)
+            .any(|settled| {
+                let (topic, partition) = &settled.partition;
+                *topic == enrolled.topic
+                    && *partition == enrolled.partition
+                    && enrolled.highest < settled.next
             })
-        });
+    });
     let moved = sources
         .iter()
         .any(|source| source.tracker.is_repositioned());
@@ -1448,12 +1507,12 @@ async fn abort_window(inner: &PipelineInner) {
     // broker's offset is not a position to read from: a seek may have moved the subscription
     // away from it.
     let mut reads = Vec::new();
+    for (participant, enrolled) in &enrolled {
+        if let Some(source) = reader(&sources, *participant) {
+            reads.extend(source.rewind(&enrolled.topic, enrolled.partition));
+        }
+    }
     for source in &sources {
-        reads.extend(
-            enrolled
-                .keys()
-                .filter_map(|(topic, partition)| source.rewind(topic, *partition)),
-        );
         reads.extend(source.tracker.take_repositioned());
     }
     inner
@@ -1582,8 +1641,9 @@ impl Publisher for EosPipeline {
     ///
     /// # Errors
     ///
-    /// Returns [`KafkaError::InvalidOptions`] when the options name no source,
-    /// [`KafkaError::Closed`] once the broker has shut down, and [`KafkaError::Publish`] when
+    /// Returns [`KafkaError::InvalidOptions`] when the options name no source, or a position built
+    /// by hand for a partition that none of the pipeline's subscriptions, or several of them, has
+    /// delivered from, [`KafkaError::Closed`] once the broker has shut down, and [`KafkaError::Publish`] when
     /// opening the transaction or producing the record fails, or when the delivery's window
     /// aborted and its record is being delivered again. The right response to a failed publish is
     /// to fail the handler (`retry()`): the record comes back either way.
@@ -1653,7 +1713,7 @@ mod tests {
 
     use super::*;
     #[cfg(feature = "testing")]
-    use crate::{Commit, KafkaTopic, StartOffset};
+    use crate::{Commit, KafkaSubscriber, KafkaTopic, StartOffset};
     use crate::{KafkaBroker, KafkaPublish};
 
     /// Two pairings of one id at the same time end with one pipeline, and once no handle of it is
@@ -1736,7 +1796,8 @@ mod tests {
             .expect("delay");
         publisher.abort().await.expect_err("not answered in time");
 
-        let source = RecordPosition::new("in", 0, 0);
+        let read = "1.0.0".parse().expect("a read position");
+        let source = RecordPosition::new("in", 0, 0).read_in(Some(read));
         timeout(Duration::from_millis(200), pipeline.admit(&source))
             .await
             .map(drop)
@@ -1868,6 +1929,120 @@ mod tests {
              (it hangs, or keeps answering retry)"
         );
         drop(delivery);
+    }
+
+    /// An exactly-once subscription of "in" in `group`, registered under the pipeline `id`.
+    #[cfg(feature = "testing")]
+    async fn reading(broker: &ConnectedKafkaBroker, group: &str, id: &str) -> KafkaSubscriber {
+        KafkaTopic::new("in")
+            .group(group)
+            .start(StartOffset::Earliest)
+            .commit(Commit::Transactional(id.to_owned()))
+            .subscribe(broker)
+            .await
+            .expect("subscribe")
+    }
+
+    /// One group's settled offset says nothing about another's: the window waits for the delivery
+    /// still running, and its `retry()` brings the record back.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_window_waits_for_every_group_it_enrolled() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new("grouped")
+            .commit_interval(Duration::from_secs(3600))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut fast = reading(&broker, "fast", "grouped").await;
+        let mut slow = reading(&broker, "slow", "grouped").await;
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut fast = pin!(fast.stream());
+        let mut slow = pin!(slow.stream());
+        let done = fast.next().await.expect("a delivery").expect("readable");
+        let running = slow.next().await.expect("a delivery").expect("readable");
+        for delivery in [&done, &running] {
+            let source = delivery
+                .headers()
+                .get_str(EOS_SOURCE_HEADER)
+                .and_then(decode_source)
+                .expect("the delivery names its source");
+            pipeline
+                .publish(
+                    OutgoingMessage::new("out", b"output"),
+                    Some(&EosOptions::default().source(source)),
+                )
+                .await
+                .expect("publish into the window");
+        }
+        done.ack().await.expect("settle");
+
+        let inner = &pipeline.inner;
+        let closed = timeout(Duration::from_millis(1), wait_settled(inner)).await;
+        // A window that took the other group for this one is committing now, and the retry
+        // lands while the commit is on its way.
+        running.nack(true).await.expect("retry");
+        if closed.is_ok() {
+            // The commit goes through and the window ends.
+            let mut window = inner.window.lock().expect("window mutex poisoned");
+            window.enrolled.clear();
+            window.failed = None;
+            window.epoch += 1;
+            window.phase = Phase::Idle;
+        }
+
+        let replay = timeout(Duration::from_secs(1), slow.next()).await;
+        assert!(
+            replay.is_ok(),
+            "the delivery handed back is not delivered again"
+        );
+    }
+
+    /// A position built by hand does not say which of two subscriptions of its partition it was
+    /// read by.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_position_two_subscriptions_read_is_refused_without_its_delivery() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new("by-hand")
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut first = reading(&broker, "first", "by-hand").await;
+        let mut second = reading(&broker, "second", "by-hand").await;
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let _first = pin!(first.stream()).next().await.expect("a delivery");
+        let _second = pin!(second.stream()).next().await.expect("a delivery");
+
+        let refused = pipeline
+            .publish(
+                OutgoingMessage::new("out", b"output"),
+                Some(&EosOptions::default().source(RecordPosition::new("in", 0, 0))),
+            )
+            .await
+            .map(drop)
+            .map_err(|err| err.to_string());
+
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|err| err.contains("Ctx(position)")),
+            "{refused:?}"
+        );
     }
 
     #[test]
