@@ -11,7 +11,7 @@
 
 mod options;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::pending;
 use std::hash::{BuildHasher as _, RandomState};
@@ -120,6 +120,16 @@ impl EosSource {
             id: tracker.id(),
             consumer: WeakConsumer::InProcess(Arc::downgrade(member)),
         }
+    }
+
+    /// The subscription's tracker and the name the logs give it, while it is alive.
+    pub(crate) fn subscription(&self) -> Option<(Arc<CommitTracker>, Arc<str>)> {
+        Some((self.tracker.upgrade()?, Arc::clone(&self.origin)))
+    }
+
+    /// Whether this is the subscription a delivery's read position names.
+    pub(crate) fn reads(&self, subscription: u64) -> bool {
+        self.id == subscription
     }
 
     pub(crate) fn alive(&self) -> bool {
@@ -290,7 +300,8 @@ struct Enrolled {
 enum Failure {
     /// A publish into it failed, which poisons the transaction.
     Publish,
-    /// A delivery that published into it was handed back with `nack(true)`.
+    /// A delivery that published into it was handed back with `nack(true)`, or a record it
+    /// holds can no longer be committed (see [`Window::fail_if_held`]): the replay takes over.
     Retried,
     /// It is aborting, for whatever reason.
     Aborting,
@@ -320,18 +331,18 @@ struct Window {
 impl Window {
     /// Adds a publish of `participant`'s on behalf of `source`, answering whether the window now
     /// reaches further than it did. A position that names a batch stands for every partition of
-    /// it, looked up in `batched`, the tracker of that subscription.
+    /// it, looked up in `consulted`, the tracker of that subscription.
     ///
     /// The tracker's partitions are locked under the window lock, the order
     /// [`PipelineInner::close`] takes them in.
     fn enroll(
         &mut self,
-        batched: Option<&CommitTracker>,
+        consulted: Option<&CommitTracker>,
         participant: Participant,
         source: &RecordPosition,
     ) -> bool {
         self.publishing += 1;
-        let Some((tracker, parts)) = batched.zip(source.batch()) else {
+        let Some((tracker, parts)) = consulted.zip(source.batch()) else {
             let offset = source.offset();
             return self.extend(participant, offset, offset, || source.key());
         };
@@ -379,7 +390,7 @@ impl Window {
     /// window holds of its partition; a batch only while one of its offsets there is unsettled.
     fn joins(
         &self,
-        batched: Option<&CommitTracker>,
+        consulted: Option<&CommitTracker>,
         participant: Participant,
         source: &RecordPosition,
     ) -> bool {
@@ -388,7 +399,7 @@ impl Window {
                 .get(&participant)
                 .map(|enrolled| enrolled.highest)
         };
-        match batched.zip(source.batch()) {
+        match consulted.zip(source.batch()) {
             Some((tracker, parts)) => {
                 tracker.open_within(parts, |index| held((participant.0, index)))
             }
@@ -397,18 +408,54 @@ impl Window {
     }
 
     /// Why a publish on behalf of `source` is refused, if it is: its record is being read
-    /// again, or it names a batch any of whose records has gone back (to be read again, or to
-    /// the partition's next owner). Such a batch publishes nothing more.
+    /// again, it names a batch any of whose records has gone back (to be read again, or to
+    /// the partition's next owner), or it stands for a record at or behind a held offset, whose
+    /// output could never commit with its input. A batch refused for that holds every partition
+    /// it came from, so that none of its records commits without a result.
     fn refusal(
-        &self,
-        batched: Option<&CommitTracker>,
+        &mut self,
+        tracker: Option<&CommitTracker>,
+        participant: Participant,
         source: &RecordPosition,
     ) -> Option<KafkaError> {
         if self.superseded(source) {
             return Some(superseded(source));
         }
-        let (topic, partition) = batched?.stale(source.batch()?)?;
-        Some(batch_superseded(source, &topic, partition))
+        let Some(parts) = source.batch() else {
+            let tracker = tracker.filter(|tracker| tracker.holds_back())?;
+            let held = tracker.held(participant.1, source.offset())?;
+            return Some(behind_held(source, held));
+        };
+        let tracker = tracker?;
+        if let Some((topic, partition)) = tracker.stale(parts) {
+            return Some(batch_superseded(source, &topic, partition));
+        }
+        if !tracker.holds_back() {
+            return None;
+        }
+        let held = parts
+            .iter()
+            .find_map(|part| tracker.held(part.index(), part.highest))?;
+        for part in parts {
+            tracker.hold(part.index(), part.lowest, part.highest, None);
+        }
+        self.fail_if_held(tracker);
+        Some(behind_held(source, held))
+    }
+
+    /// Fails the window when it holds a record of `tracker` at or behind a held offset: it
+    /// could never commit, so it aborts at once and the replay is refused at its publish.
+    fn fail_if_held(&mut self, tracker: &CommitTracker) -> bool {
+        if !tracker.holds_back() {
+            return false;
+        }
+        let held = self.enrolled.iter().any(|(participant, enrolled)| {
+            participant.0 == tracker.id() && tracker.held(participant.1, enrolled.highest).is_some()
+        });
+        if held {
+            self.failed.get_or_insert(Failure::Retried);
+        }
+        held
     }
 
     /// Keeps the deliveries the new read positions superseded out of this pipeline.
@@ -447,6 +494,9 @@ pub(crate) struct PipelineInner {
     /// publish path reads them to notice a reposition without touching the broker-wide registry
     /// per message.
     sources: Mutex<Vec<EosSource>>,
+    /// The subscriptions of other pipelines this one has reported: the error comes once for
+    /// each, however many of their records it refuses.
+    reported: Mutex<HashSet<u64>>,
 }
 
 impl PipelineInner {
@@ -638,11 +688,22 @@ impl PipelineLink {
 ///   transaction.
 /// - A delivery that published nothing goes back to its subscription.
 /// - A delivery its partition has moved on from is already on its way back.
+/// - A delivery at or behind a held offset is not delivered again: its publish would be refused
+///   the same way. Its record comes back after a restart, a seek or a rebalance.
 pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
     let tracker = Arc::clone(delivery.tracker());
     let Some(moved) = tracker.moved_before(slot) else {
         return;
     };
+    if tracker.holds_back()
+        && tracker
+            .held(tracker.read_position(slot).partition().1, delivery.offset())
+            .is_some()
+    {
+        // The position stays behind the held offset, so settling it commits nothing.
+        let _ = delivery.settle();
+        return;
+    }
     // A partition moved from outside is not rewound by the abort, so its deliveries come back
     // through the subscription whatever the window holds.
     if !moved
@@ -948,6 +1009,7 @@ impl EosPipeline {
             phase_changed: Notify::new(),
             interrupted: Notify::new(),
             sources: Mutex::new(Vec::new()),
+            reported: Mutex::new(HashSet::new()),
         });
         link.set(&inner);
         // The subscriptions that came up first: a position built by hand is resolved among them
@@ -978,11 +1040,27 @@ impl EosPipeline {
             // A window whose sources were repositioned is void: its transaction is about to
             // abort, and anything published into it would be purged with it. The replayed
             // delivery waits for the fresh window instead.
-            let (voided, batched) = self.survey(participant, source)?;
+            let (mut voided, mut consulted, mut committed) = self.survey(participant);
+            // A window would wait for a delivery it cannot commit until its transaction's time
+            // ran out, and abort what its neighbours published.
+            if !committed {
+                drop(reread_sources(&self.inner.sources, || {
+                    self.inner.publisher.state().eos_sources(&self.inner.id)
+                }));
+                (voided, consulted, committed) = self.survey(participant);
+                if !committed {
+                    return Err(self.refuse_foreign(source, participant));
+                }
+            }
             let mut widened = false;
             let (action, unanswered) = {
                 let mut window = self.inner.window.lock().expect("window mutex poisoned");
-                if let Some(refused) = window.refusal(batched.as_deref(), source) {
+                if let Some(refused) = window.refusal(consulted.as_deref(), participant, source) {
+                    let failed = window.failed.is_some();
+                    drop(window);
+                    if failed {
+                        self.inner.interrupted.notify_one();
+                    }
                     return Err(refused);
                 }
                 let action = match window.phase {
@@ -992,7 +1070,7 @@ impl EosPipeline {
                     }
                     _ if voided || window.failed.is_some() => Admission::Wait,
                     Phase::Open => {
-                        window.enroll(batched.as_deref(), participant, source);
+                        window.enroll(consulted.as_deref(), participant, source);
                         Admission::Admitted(window.epoch)
                     }
                     Phase::Opening => Admission::Wait,
@@ -1002,8 +1080,8 @@ impl EosPipeline {
                         // flight blocks the window and is blocked by it otherwise. A batch
                         // the window no longer waits for would leave its offsets behind, so
                         // it waits for the next window, as anything else does.
-                        if window.joins(batched.as_deref(), participant, source) {
-                            widened = window.enroll(batched.as_deref(), participant, source);
+                        if window.joins(consulted.as_deref(), participant, source) {
+                            widened = window.enroll(consulted.as_deref(), participant, source);
                             Admission::Admitted(window.epoch)
                         } else {
                             Admission::Wait
@@ -1026,6 +1104,98 @@ impl EosPipeline {
                 }
                 Admission::Opener => return self.open_window(source, participant).await,
             }
+        }
+    }
+
+    /// Refuses a delivery of a subscription the pipeline does not commit, and holds its offset:
+    /// the core acknowledges a delivery whose reply was refused, and the next window of its own
+    /// pipeline would commit it without a result.
+    fn refuse_foreign(&self, source: &RecordPosition, participant: Participant) -> KafkaError {
+        let owner = self.inner.publisher.state().eos_owner(participant.0);
+        if let Some((owner, subscription)) = &owner
+            && let Some((tracker, origin)) = subscription.subscription()
+        {
+            self.hold(&tracker, &origin, owner, source, participant);
+        }
+        if source.batch().is_some() {
+            return foreign_batch(source, &self.inner.id);
+        }
+        let owner = owner.map_or_else(String::new, |(owner, _)| format!("; it commits by {owner}"));
+        KafkaError::InvalidOptions(format!(
+            "the record {}[{}] offset {} is of a subscription that does not belong to the \
+             exactly-once pipeline {}{owner}: publish its results through the pipeline its \
+             `Commit::Transactional` names",
+            source.topic(),
+            source.partition(),
+            source.offset(),
+            self.inner.id,
+        ))
+    }
+
+    /// Holds what `source` stands for in `tracker`, the subscription that commits by `owner`,
+    /// and aborts an open window of `owner` that can no longer commit.
+    fn hold(
+        &self,
+        tracker: &CommitTracker,
+        origin: &str,
+        owner: &str,
+        source: &RecordPosition,
+        participant: Participant,
+    ) {
+        let held = match source.batch() {
+            // A part read again since belongs to the replay.
+            Some(parts) if tracker.stale(parts).is_none() => {
+                parts
+                    .iter()
+                    .filter_map(|part| tracker.hold(part.index(), part.lowest, part.highest, None))
+                    .count()
+                    > 0
+            }
+            Some(_) => false,
+            None => tracker
+                .hold(
+                    participant.1,
+                    source.offset(),
+                    source.offset(),
+                    source.read().map(ReadPosition::generation),
+                )
+                .is_some(),
+        };
+        if !held {
+            return;
+        }
+        if let Some(pipeline) = tracker.pipeline.get().and_then(|link| link.get()) {
+            let failed = pipeline
+                .window
+                .lock()
+                .expect("window mutex poisoned")
+                .fail_if_held(tracker);
+            if failed {
+                pipeline.interrupted.notify_one();
+            }
+        }
+        let first = self
+            .inner
+            .reported
+            .lock()
+            .expect("reported mutex poisoned")
+            .insert(participant.0);
+        let (topic, partition, offset) = (source.topic(), source.partition(), source.offset());
+        if first {
+            error!(
+                target: "ruststream_rdkafka",
+                "{origin} commits by the exactly-once pipeline {owner}, but its handler publishes \
+                 through the pipeline {}: its offsets stand still from {topic}[{partition}] \
+                 offset {offset} on, and nothing behind it is published; publish through \
+                 KafkaEosPublish::new(\"{owner}\"), or name {} in its Commit::Transactional",
+                self.inner.id,
+                self.inner.id,
+            );
+        } else {
+            debug!(
+                target: "ruststream_rdkafka",
+                "{origin} is held at {topic}[{partition}] offset {offset} too",
+            );
         }
     }
 
@@ -1113,29 +1283,38 @@ impl EosPipeline {
         .filter_map(|source| source.tracker.upgrade())
         .flat_map(|tracker| tracker.take_repositioned())
         .collect();
-        let survey = self.survey(participant, source);
+        let (_, consulted, _) = self.survey(participant);
         let refused = {
             let mut window = self.inner.window.lock().expect("window mutex poisoned");
             window.supersede(repositioned);
-            let batched = survey
-                .as_ref()
-                .ok()
-                .and_then(|(_, batched)| batched.as_deref());
-            window.refusal(batched, source)
+            window.refusal(consulted.as_deref(), participant, source)
         };
-        let begun = match (survey, refused) {
-            (Err(err), _) | (Ok(_), Some(err)) => Err(err),
-            (Ok((_, batched)), None) => self.inner.publisher.begin().await.map(|()| batched),
+        let begun = match refused {
+            Some(refused) => Err(refused),
+            None => self.inner.publisher.begin().await,
         };
+        // Looked up whatever its flags said before the begin: a hold may have landed since.
+        let tracker = self
+            .inner
+            .sources
+            .lock()
+            .expect("sources mutex poisoned")
+            .iter()
+            .filter_map(|source| source.tracker.upgrade())
+            .find(|tracker| tracker.id() == participant.0);
         // A reposition landing from here on voids the window whatever it holds.
         let mut window = self.inner.window.lock().expect("window mutex poisoned");
         match begun {
-            Ok(batched) => {
+            Ok(()) => {
                 mem::forget(opening);
                 window.phase = Phase::Open;
                 window.failed = None;
                 window.publishing = 0;
-                window.enroll(batched.as_deref(), participant, source);
+                window.enroll(consulted.as_deref(), participant, source);
+                // A partition held while the transaction was beginning.
+                if let Some(tracker) = tracker.as_deref() {
+                    window.fail_if_held(tracker);
+                }
                 let epoch = window.epoch;
                 drop(window);
                 // On the runtime the broker connected on, not the publishing caller's: the
@@ -1160,51 +1339,33 @@ impl EosPipeline {
         }
     }
 
-    /// Whether any source of the open window has a pending reposition, and `participant`'s
-    /// tracker where its subscription hands out batches. Reads the cached source list (refreshed
-    /// once per window) and an atomic or two per source, so it stays cheap enough for the
-    /// publish path.
-    ///
-    /// Refuses a `participant` none of the sources is: its offset is not this pipeline's to
-    /// commit, so the window could only abort, after the handler was told its record went out.
-    /// Refuses a batch position whose tracker is gone as well: a batch is enrolled whole, never
-    /// by one record of it.
-    fn survey(
-        &self,
-        participant: Participant,
-        source: &RecordPosition,
-    ) -> Result<(bool, Option<Arc<CommitTracker>>), KafkaError> {
-        let mut committed = false;
+    /// Whether any source of the open window has a pending reposition; `participant`'s tracker
+    /// where admitting has to consult it, which is where its subscription hands out batches or
+    /// has a held partition; and whether this pipeline commits it at all.
+    /// Reads the cached source list (refreshed once per window) and an atomic or two per source,
+    /// so it stays cheap enough for the publish path.
+    fn survey(&self, participant: Participant) -> (bool, Option<Arc<CommitTracker>>, bool) {
         let mut voided = false;
-        let mut batched = None;
+        let mut consulted = None;
+        let mut committed = false;
         let sources = self.inner.sources.lock().expect("sources mutex poisoned");
         // The trackers alone: this runs on every publish, and a whole source would take a
         // reference to each thing it holds.
         for tracker in sources
             .iter()
-            .inspect(|source| committed |= source.id == participant.0)
             .filter(|source| source.alive())
             .filter_map(|source| source.tracker.upgrade())
         {
             voided = voided || tracker.is_repositioned();
-            if tracker.id() == participant.0 && tracker.hands_batches() {
-                batched = Some(tracker);
+            if tracker.id() == participant.0 {
+                committed = true;
+                if tracker.hands_batches() || tracker.holds_back() {
+                    consulted = Some(tracker);
+                }
             }
         }
         drop(sources);
-        if !committed || (batched.is_none() && source.batch().is_some()) {
-            return Err(KafkaError::InvalidOptions(format!(
-                "the delivery {}[{}] offset {} does not come from a running subscription of the \
-                 exactly-once pipeline {id}, which could not commit its offset: subscribe with \
-                 `Commit::Transactional({id:?}.into())`, or publish through the pipeline the \
-                 subscription names",
-                source.topic(),
-                source.partition(),
-                source.offset(),
-                id = self.inner.id,
-            )));
-        }
-        Ok((voided, batched))
+        (voided, consulted, committed)
     }
 }
 
@@ -1279,6 +1440,30 @@ impl Drop for Admitted<'_> {
             self.inner.interrupted.notify_one();
         }
     }
+}
+
+/// A batch of a subscription the pipeline does not commit.
+fn foreign_batch(source: &RecordPosition, pipeline: &str) -> KafkaError {
+    KafkaError::InvalidOptions(format!(
+        "the batch headed by {}[{}] offset {} is of a subscription that does not belong to the \
+         exactly-once pipeline {pipeline}: publish its results through the pipeline its \
+         `Commit::Transactional` names",
+        source.topic(),
+        source.partition(),
+        source.offset(),
+    ))
+}
+
+/// The error of a publish on behalf of a record behind a held offset of its partition.
+fn behind_held(source: &RecordPosition, held: i64) -> KafkaError {
+    KafkaError::InvalidOptions(format!(
+        "{}[{}] offset {} cannot be committed: its partition is held at offset {held}, where a \
+         publish through an exactly-once pipeline that does not commit this subscription was \
+         refused",
+        source.topic(),
+        source.partition(),
+        source.offset(),
+    ))
 }
 
 /// The error of a publish on behalf of a delivery whose record is being read again.
@@ -1907,8 +2092,8 @@ impl Publisher for EosPipeline {
     ///
     /// Returns [`KafkaError::InvalidOptions`] when the options name no source, or a position built
     /// by hand for a partition that none of the pipeline's subscriptions, or several of them, has
-    /// delivered from, or that is read in batches, or a delivery of a subscription that does not
-    /// name this pipeline's id in [`Commit::Transactional`](crate::Commit::Transactional),
+    /// delivered from, or that is read in batches, or a delivery of a subscription that has stopped
+    /// or does not name this pipeline's id in [`Commit::Transactional`](crate::Commit::Transactional),
     /// [`KafkaError::Closed`] once the broker has shut down, and [`KafkaError::Publish`] when
     /// opening the transaction or producing the record fails, or when the delivery's window
     /// aborted and its record is being delivered again. The right response to a failed publish is
@@ -1940,9 +2125,9 @@ impl Publisher for EosPipeline {
                     "a record for {} names no source delivery, so the exactly-once pipeline {} \
                      has no offset to commit it with: name it on the publish, \
                      `.message(..).source(position).publish()` with `Ctx(position): Ctx<Position>` (a \
-                     batch body reads it with `ctx.context(Position)`), or \
-                     mount a reply with `.transform(EosReplies)` on a `Commit::Transactional` \
-                     subscription",
+                     batch body reads it with `ctx.context(Position)`); a reply names it through \
+                     `.transform(EosReplies)` (`.batch_transform(EosReplies)` for a batch's \
+                     replies), and has none when its subscription is not `Commit::Transactional`",
                     msg.name(),
                     self.inner.id,
                 )),
@@ -1965,21 +2150,23 @@ impl Publisher for EosPipeline {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     #[cfg(feature = "testing")]
-    use std::{error::Error, future::poll_fn, iter::successors, pin::pin};
+    use std::{error::Error, future::poll_fn, iter::successors};
 
-    #[cfg(feature = "testing")]
     use futures::StreamExt as _;
     use rdkafka::mocking::MockCluster;
-    use ruststream::SubscriptionSource as _;
     #[cfg(feature = "testing")]
     use ruststream::testing::InProcess as _;
     #[cfg(feature = "testing")]
     use ruststream::{
         BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, IncomingMessage as _,
-        Settle as _, Subscriber as _,
+        Settle as _,
     };
-    use ruststream::{Broker as _, ConnectedBroker as _, OutgoingMessage};
+    use ruststream::{
+        Broker as _, ConnectedBroker as _, OutgoingMessage, Subscriber as _,
+        SubscriptionSource as _,
+    };
     use tokio::task::yield_now;
     #[cfg(feature = "testing")]
     use tokio::time::sleep;
@@ -1988,28 +2175,9 @@ mod tests {
     use super::*;
     #[cfg(feature = "testing")]
     use crate::context::KafkaBatchContext;
-    use crate::{Commit, KafkaBroker, KafkaPublish, KafkaSubscriber, KafkaTopic};
+    use crate::{Commit, KafkaBroker, KafkaPublish, KafkaSubscriber, KafkaTopic, StartOffset};
     #[cfg(feature = "testing")]
-    use crate::{KafkaMessage, KafkaTopics, StartOffset};
-
-    /// A subscription of the pipeline `id`, and the position its first delivery would carry.
-    async fn subscribed(
-        broker: &ConnectedKafkaBroker,
-        topic: &str,
-        id: &str,
-    ) -> (KafkaSubscriber, RecordPosition) {
-        let subscriber = KafkaTopic::new(topic)
-            .group(id)
-            .commit(Commit::Transactional(id.to_owned()))
-            .subscribe(broker)
-            .await
-            .expect("subscribe");
-        let read = format!("{}.0.0", broker.state().eos_sources(id)[0].id)
-            .parse()
-            .expect("a read position");
-        let source = RecordPosition::new(topic, 0, 0).read_in(Some(read));
-        (subscriber, source)
-    }
+    use crate::{KafkaMessage, KafkaTopics};
 
     /// Two pairings of one id at the same time end with one pipeline, and once no handle of it is
     /// left and its window has ended the next pairing builds a new one.
@@ -2020,16 +2188,13 @@ mod tests {
             .connect()
             .await
             .expect("connect");
-        cluster.create_topic("paired-in", 1, 1).expect("topic");
-        let (subscriber, source) = subscribed(&broker, "paired-in", "paired-twice").await;
-        // The window gives up its delivery, which never settles, after nine tenths of a second.
-        let policy =
-            KafkaEosPublish::new("paired-twice").transaction_timeout(Duration::from_secs(1));
+        let policy = KafkaEosPublish::new("paired-twice");
         let (first, second) =
             tokio::join!(policy.clone().pair(&broker), policy.clone().pair(&broker));
         let (first, second) = (first.expect("pair"), second.expect("pair"));
         assert!(Arc::ptr_eq(&first.inner, &second.inner), "one pipeline");
 
+        let (subscriber, source) = subscribed_position(&broker, "paired-twice").await;
         first
             .publish(
                 OutgoingMessage::new("paired-out", b"output"),
@@ -2037,6 +2202,8 @@ mod tests {
             )
             .await
             .expect("publish into a window");
+        // With its subscription gone the delivery never settles, and the window ends.
+        drop(subscriber);
         let pipeline = Arc::downgrade(&first.inner);
         drop((first, second));
         // The window's task holds the pipeline until its window has ended.
@@ -2056,7 +2223,6 @@ mod tests {
         .expect("the window ends");
         // Settings of a pipeline that is gone bind nobody.
         other.pair(&broker).await.expect("a new pipeline");
-        drop(subscriber);
         broker.shutdown().await.expect("shutdown");
     }
 
@@ -2071,8 +2237,6 @@ mod tests {
             .connect()
             .await
             .expect("connect");
-        cluster.create_topic("opening-in", 1, 1).expect("topic");
-        let (subscriber, source) = subscribed(&broker, "opening-in", "dropped-opening").await;
         let publisher = broker
             .transactional_publisher(
                 KafkaPublish::default()
@@ -2082,6 +2246,7 @@ mod tests {
             .await
             .expect("publisher");
         let pipeline = EosPipeline::new(publisher.clone(), Duration::from_secs(3600));
+        let (_subscriber, source) = subscribed_position(&broker, "dropped-opening").await;
         publisher.begin_transaction().await.expect("begin");
         publisher
             .publish(
@@ -2109,7 +2274,6 @@ mod tests {
             .expect("the window opens again")
             .expect("admitted");
         drop(admitted);
-        drop(subscriber);
         broker.shutdown().await.expect("shutdown");
     }
 
@@ -2236,8 +2400,28 @@ mod tests {
         drop(delivery);
     }
 
+    /// The position of a delivery `pipeline` commits, from a subscription of a mock cluster's
+    /// topic `in`. The delivery stays unsettled while the subscription lives.
+    async fn subscribed_position(
+        broker: &ConnectedKafkaBroker,
+        pipeline: &str,
+    ) -> (KafkaSubscriber, RecordPosition) {
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut subscriber = reading(broker, pipeline, pipeline).await;
+        let position = pin!(subscriber.stream())
+            .next()
+            .await
+            .expect("a delivery")
+            .expect("it is readable")
+            .record_position();
+        (subscriber, position)
+    }
+
     /// An exactly-once subscription of "in" in `group`, registered under the pipeline `id`.
-    #[cfg(feature = "testing")]
     async fn reading(broker: &ConnectedKafkaBroker, group: &str, id: &str) -> KafkaSubscriber {
         KafkaTopic::new("in")
             .group(group)
@@ -2246,6 +2430,73 @@ mod tests {
             .subscribe(broker)
             .await
             .expect("subscribe")
+    }
+
+    /// A hold that lands while the window's transaction is still being opened fails the window
+    /// that opens: it could never commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_taken_while_the_window_opens_fails_it() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("held-opening", 1, 1).expect("topic");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let publisher = broker
+            .transactional_publisher(
+                KafkaPublish::default()
+                    .transactional_id("held-opening")
+                    .transaction_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect("publisher");
+        let pipeline = EosPipeline::new(publisher.clone(), Duration::from_secs(3600));
+        let (_subscriber, source) = subscribed_position(&broker, "held-opening").await;
+        publisher.begin_transaction().await.expect("begin");
+        publisher
+            .publish(OutgoingMessage::new("held-opening", b"x".as_slice()), None)
+            .await
+            .expect("publish");
+        // The abort goes unanswered, so the next begin has it to settle first and takes a while.
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(7))
+            .expect("delay");
+        publisher.abort().await.expect_err("not answered in time");
+
+        let mut admitting = pin!(pipeline.admit(&source));
+        timeout(Duration::from_millis(200), &mut admitting)
+            .await
+            .map(drop)
+            .expect_err("the window is still opening");
+        cluster
+            .broker_round_trip_time(1, Duration::ZERO)
+            .expect("recover");
+        let participant = source.read().expect("a delivered position").partition();
+        let (_, _, committed) = pipeline.survey(participant);
+        assert!(committed);
+        let tracker = pipeline
+            .inner
+            .sources
+            .lock()
+            .expect("sources mutex poisoned")
+            .iter()
+            .find_map(|source| source.tracker.upgrade())
+            .expect("a live source");
+        tracker.hold(participant.1, source.offset(), source.offset(), None);
+        let admitted = timeout(Duration::from_secs(30), &mut admitting)
+            .await
+            .expect("the window opens")
+            .expect("admitted");
+
+        let failed = pipeline
+            .inner
+            .window
+            .lock()
+            .expect("window mutex poisoned")
+            .failed;
+        assert_eq!(failed, Some(Failure::Retried));
+        drop(admitted);
+        broker.shutdown().await.expect("shutdown");
     }
 
     /// One group's settled offset says nothing about another's: the window waits for the delivery
@@ -2536,9 +2787,9 @@ mod tests {
         let (pipeline, _side, _batched, source) = batch_of_two_partitions("hidden").await;
         let participant = source.read().expect("a delivery's position").partition();
         tracker_of(&pipeline, 0).reposition(&"side".into(), 0);
-        let (voided, batched) = pipeline.survey(participant, &source).expect("committed");
+        let (voided, consulted, _) = pipeline.survey(participant);
         assert!(voided);
-        assert_eq!(batched.map(|tracker| tracker.id()), Some(participant.0));
+        assert_eq!(consulted.map(|tracker| tracker.id()), Some(participant.0));
     }
 
     /// A partition of the batch is read again, or has been revoked, before or after the batch's
@@ -2711,8 +2962,11 @@ mod tests {
         sleep(Duration::from_secs(120)).await;
 
         let cluster = broker.state().in_process().expect("in process");
-        assert_eq!(cluster.published("own-out").len(), 1);
+        // The refusal holds the delivery, so the window that had it aborts: no output of it
+        // is committed without its offset.
+        assert_eq!(cluster.published("own-out").len(), 0);
         assert_eq!(cluster.published("other-out").len(), 0);
+        assert_eq!(cluster.committed("own", "in", 0), None);
         assert!(
             refused
                 .as_ref()
@@ -2745,6 +2999,75 @@ mod tests {
             .await
             .expect_err("the subscription is another pipeline's");
         assert!(refused.contains("pipeline foreign"), "{refused}");
+    }
+
+    /// A subscription that has just come up is in the broker's registry before the pipeline's
+    /// list has it, and is not taken for another pipeline's.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_delivery_the_cached_sources_miss_is_looked_up_before_it_is_refused() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new("late")
+            .pair(&broker)
+            .await
+            .expect("pair");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut subscriber = reading(&broker, "late", "late").await;
+        let delivery = pin!(subscriber.stream())
+            .next()
+            .await
+            .expect("a delivery")
+            .expect("it is readable");
+        pipeline
+            .inner
+            .sources
+            .lock()
+            .expect("sources mutex poisoned")
+            .clear();
+
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect("the registry has its subscription");
+    }
+
+    /// A record with no source comes from a publish that named none, or from a reply whose
+    /// transform had nothing to read.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_record_without_a_source_names_both_causes() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pipeline = KafkaEosPublish::new("sourceless")
+            .pair(&broker)
+            .await
+            .expect("pair");
+
+        let refused = pipeline
+            .publish(OutgoingMessage::new("out", b"output"), None)
+            .await
+            .map(drop)
+            .expect_err("it names no source");
+        let refused = successors(Some(&refused as &dyn Error), |&err| err.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+
+        for part in [
+            "`.transform(EosReplies)`",
+            "`.batch_transform(EosReplies)`",
+            "not `Commit::Transactional`",
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
     }
 
     /// A position built by hand cannot name its batch, so a subscription that hands out batches
@@ -3150,5 +3473,212 @@ mod tests {
         let policy = KafkaEosPublish::new("enrich-1").commit_interval(Duration::from_millis(250));
         assert_eq!(policy.id(), "enrich-1");
         assert_eq!(policy.interval, Duration::from_millis(250));
+    }
+
+    /// One subscription of `in` and `other` that commits by the pipeline `owner`, a second
+    /// pipeline, and the deliveries of `in` (offsets 0 to 2) and `other`, in that order.
+    #[cfg(feature = "testing")]
+    async fn two_pipelines() -> (
+        ConnectedKafkaBroker,
+        EosPipeline,
+        EosPipeline,
+        KafkaSubscriber,
+        Vec<KafkaMessage>,
+    ) {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let pair = async |id: &str| {
+            KafkaEosPublish::new(id)
+                .commit_interval(Duration::from_millis(100))
+                .pair(&broker)
+                .await
+                .expect("pair")
+        };
+        let (owner, foreign) = (pair("owner").await, pair("foreign").await);
+        for topic in ["in", "in", "in", "other"] {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new(topic, b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let mut subscriber = KafkaTopics::new(["in", "other"])
+            .group("held")
+            .start(StartOffset::Earliest)
+            .commit(Commit::Transactional("owner".to_owned()))
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        let deliveries = read(&mut subscriber, 4).await;
+        (broker, owner, foreign, subscriber, deliveries)
+    }
+
+    /// The next `count` deliveries, ordered by topic and offset.
+    #[cfg(feature = "testing")]
+    async fn read(subscriber: &mut KafkaSubscriber, count: usize) -> Vec<KafkaMessage> {
+        let mut stream = pin!(subscriber.stream());
+        let mut deliveries = Vec::new();
+        for _ in 0..count {
+            let next = timeout(Duration::from_secs(1), stream.next()).await;
+            deliveries.push(
+                next.expect("in time")
+                    .expect("a delivery")
+                    .expect("readable"),
+            );
+        }
+        deliveries.sort_by_key(|delivery| (delivery.topic().to_owned(), delivery.offset()));
+        deliveries
+    }
+
+    /// The offsets of `in` and `other` once every window there is to commit has committed.
+    #[cfg(feature = "testing")]
+    async fn committed_after_the_windows(broker: &ConnectedKafkaBroker) -> [Option<i64>; 2] {
+        sleep(Duration::from_secs(2)).await;
+        let cluster = broker.state().in_process().expect("in process");
+        ["in", "other"].map(|topic| cluster.committed("held", topic, 0))
+    }
+
+    /// The offset of a delivery another pipeline refused is never committed, nor is a later one
+    /// of its partition published; the other partition commits as before.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_delivery_holds_its_partition_and_no_other() {
+        let (broker, owner, foreign, _subscriber, deliveries) = two_pipelines().await;
+        let [first, second, third, other] = <[_; 4]>::try_from(deliveries).expect("four");
+        publish_for(&owner, first.record_position())
+            .await
+            .expect("publish");
+        publish_for(&foreign, second.record_position())
+            .await
+            .expect_err("another pipeline's");
+        let behind = publish_for(&owner, third.record_position())
+            .await
+            .expect_err("its offset cannot be committed");
+        assert!(behind.contains("in[0] offset 2"), "{behind}");
+        assert!(behind.contains("offset 1"), "{behind}");
+        publish_for(&owner, other.record_position())
+            .await
+            .expect("another partition publishes");
+        for delivery in [first, second, third, other] {
+            delivery.ack().await.expect("settle");
+        }
+        assert_eq!(
+            committed_after_the_windows(&broker).await,
+            [Some(1), Some(1)]
+        );
+    }
+
+    /// A window that holds a record behind the refused one could never commit: it aborts at
+    /// once, and the replay of that record is refused too.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_window_holding_a_later_record_aborts_at_once() {
+        for published_behind in [2, 1] {
+            let (broker, owner, foreign, mut subscriber, deliveries) = two_pipelines().await;
+            publish_for(&owner, deliveries[published_behind].record_position())
+                .await
+                .expect("publish");
+            publish_for(&foreign, deliveries[1].record_position())
+                .await
+                .expect_err("another pipeline's");
+            assert!(owner.inner.has_failed(), "the window cannot commit");
+            assert_eq!(committed_after_the_windows(&broker).await, [None, None]);
+            drop(deliveries);
+            let replayed = read(&mut subscriber, 3).await;
+            publish_for(&owner, replayed[2].record_position())
+                .await
+                .expect_err("still behind the refused one");
+            publish_for(&owner, replayed[0].record_position())
+                .await
+                .expect("ahead of it");
+        }
+    }
+
+    /// A handler answers a refused publish with `retry()`, and the next try would fail the same
+    /// way: neither the refused delivery nor one behind it comes again.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_delivery_is_not_requeued() {
+        let (broker, owner, foreign, mut subscriber, deliveries) = two_pipelines().await;
+        let [first, second, third, other] = <[_; 4]>::try_from(deliveries).expect("four");
+        publish_for(&foreign, second.record_position())
+            .await
+            .expect_err("another pipeline's");
+        second.nack(true).await.expect("retry");
+        third.nack(true).await.expect("retry");
+        let mut stream = pin!(subscriber.stream());
+        timeout(Duration::from_secs(1), stream.next())
+            .await
+            .map(drop)
+            .expect_err("nothing is delivered again");
+        publish_for(&owner, other.record_position())
+            .await
+            .expect("another partition publishes");
+        first.ack().await.expect("settle");
+        other.ack().await.expect("settle");
+        assert_eq!(
+            committed_after_the_windows(&broker).await,
+            [Some(1), Some(1)]
+        );
+    }
+
+    /// A refused batch holds every partition it came from: the pipeline it was refused by, and
+    /// its own where one of its partitions is held already.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_batch_holds_every_partition_of_it() {
+        for held_already in [false, true] {
+            let (broker, owner, foreign, _subscriber, deliveries) = two_pipelines().await;
+            let neighbour = &deliveries[3];
+            let send = async |topic: &'static str| {
+                broker
+                    .publisher(KafkaPublish::default())
+                    .publish(OutgoingMessage::new(topic, b"input"), None)
+                    .await
+                    .expect("publish the input");
+            };
+            let mut mixed = KafkaTopics::new(["mixed", "side"])
+                .group("mixed")
+                .start(StartOffset::Earliest)
+                .commit(Commit::Transactional("owner".to_owned()))
+                .subscribe(&broker)
+                .await
+                .expect("subscribe");
+            if held_already {
+                send("mixed").await;
+                let single = read(&mut mixed, 1).await.pop().expect("the record");
+                publish_for(&foreign, single.record_position())
+                    .await
+                    .expect_err("another pipeline's");
+                single.ack().await.expect("settle");
+            }
+            send("mixed").await;
+            send("side").await;
+            let batch = next_batch(&mut mixed).await;
+            assert_eq!(batch.len(), 2, "one batch of both partitions");
+            let refusing = if held_already { &owner } else { &foreign };
+            publish_for(refusing, context_position(&batch))
+                .await
+                .expect_err("part of the batch cannot be committed");
+            for delivery in batch {
+                delivery.ack().await.expect("settle");
+            }
+            // A neighbour's window commits whatever every subscription has settled.
+            publish_for(&owner, neighbour.record_position())
+                .await
+                .expect("another subscription publishes");
+            for delivery in deliveries {
+                delivery.ack().await.expect("settle");
+            }
+            sleep(Duration::from_secs(2)).await;
+            let cluster = broker.state().in_process().expect("in process");
+            assert_eq!(
+                ["mixed", "side"].map(|topic| cluster.committed("mixed", topic, 0)),
+                [None, None],
+                "held already: {held_already}"
+            );
+        }
     }
 }
