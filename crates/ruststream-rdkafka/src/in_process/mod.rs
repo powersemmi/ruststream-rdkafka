@@ -311,6 +311,16 @@ impl Cluster {
         Ok(())
     }
 
+    /// The offset `group` has committed for a partition.
+    #[cfg(test)]
+    pub(crate) fn committed(&self, group: &str, topic: &str, partition: i32) -> Option<i64> {
+        let state = self.lock();
+        let offsets = state.committed.get(group)?;
+        let committed = offsets.get(&(topic.to_owned(), partition)).copied();
+        drop(state);
+        committed
+    }
+
     /// Every record visible on `topic`, in the order it was produced: what a `read_committed`
     /// reader of the whole topic reads, keyed the way a delivery reports its headers.
     /// The names of the topics the cluster holds now.

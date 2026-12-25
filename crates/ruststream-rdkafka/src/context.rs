@@ -7,8 +7,8 @@
 //!   and key, under the keys [`keys::Topic`], [`keys::Partition`], [`keys::Offset`],
 //!   [`keys::TimestampMillis`] and [`keys::Key`].
 //! - [KafkaBatchContext][batch]: [`KafkaBatchContext`], a batch handler's context, which carries
-//!   only the seek handle; each element of a `&[Message<H, T>]` batch carries its own
-//!   coordinates.
+//!   the seek handle and the position of the batch's first delivery; each element of a
+//!   `&[Message<H, T>]` batch carries its own coordinates.
 //! - [Seek][seek]: [`keys::SeekHandle`] and [`keys::Position`] move a running subscription.
 //! - [EosPipeline][eos]: [`keys::Position`] names the delivery an exactly-once publish is paired
 //!   with.
@@ -136,13 +136,14 @@ impl BuildContext<KafkaMessage> for KafkaContext {
     }
 }
 
-/// The subscription-scoped context of a batch handler: the reposition handle every delivery of
-/// the batch shares.
+/// The context of a batch handler: the reposition handle of its subscription, and the position of
+/// the batch's first delivery.
 ///
-/// Built once per dispatched batch, off its first delivery. A batch has no single position - it
-/// spans many records - so the coordinates a body reacts to travel with the elements, and
-/// keeping this a type of its own is what rejects a batch body naming [`KafkaContext`] at compile
-/// time.
+/// Built once per dispatched batch, off its first delivery, one that does not decode included. An
+/// exactly-once publish from the batch body names it as its source,
+/// `.source(ctx.context(Position))`, and stands for the whole batch. The coordinates a body reacts
+/// to per record travel with the elements, and keeping this a type of its own is what rejects a
+/// batch body naming [`KafkaContext`] at compile time.
 ///
 /// # Examples
 ///
@@ -181,12 +182,65 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 /// }
 /// # }
 /// ```
+///
+/// A batch under exactly-once publishes one result for all its records:
+///
+/// ```
+/// # #[cfg(feature = "json")]
+/// # mod demo {
+/// use ruststream_rdkafka::context::KafkaBatchContext;
+/// use ruststream_rdkafka::prelude::*;
+/// # #[derive(serde::Deserialize)]
+/// # struct Order { id: u64 }
+/// # #[derive(serde::Serialize, Outgoing)]
+/// # struct Invoice { orders: Vec<u64> }
+///
+/// #[subscriber(KafkaTopic::new("orders").commit(Commit::Transactional("billing-1".to_owned())))]
+/// async fn bill(
+///     orders: &[Order],
+///     ctx: &mut Context<'_, KafkaBatchContext>,
+///     Out(invoices): Out<impl Publisher<Options = EosOptions>>,
+/// ) -> HandlerOutcome {
+///     let invoice = Invoice {
+///         orders: orders.iter().map(|order| order.id).collect(),
+///     };
+///     let sent = invoices
+///         .message(&invoice)
+///         .to("invoices")
+///         .source(ctx.context(Position))
+///         .publish()
+///         .await;
+///     if sent.is_err() {
+///         return HandlerOutcome::retry();
+///     }
+///     HandlerOutcome::ack()
+/// }
+///
+/// fn app() -> RustStream {
+///     RustStream::new(AppInfo::new("billing", "0.1.0"))
+///         .with_broker(KafkaBroker::new(["localhost:9092"]), |b| {
+///             b.include(bill.batch(nonzero!(100usize)))
+///                 .out(DefaultSlot, EosPublish::new("billing-1"))
+///                 .build()
+///         })
+/// }
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct KafkaBatchContext {
     seeker: Arc<KafkaSeeker>,
+    first: RecordPosition,
 }
 
 impl KafkaBatchContext {
+    /// The place in the log of the batch's first delivery. An exactly-once publish paired with it
+    /// stands for the whole batch, and it is refused once a record of the batch has been read
+    /// again.
+    #[must_use]
+    pub fn position(&self) -> RecordPosition {
+        self.first.clone()
+    }
+
     /// The handle repositioning the subscription this batch came from.
     #[must_use]
     pub fn seeker(&self) -> &KafkaSeeker {
@@ -198,6 +252,7 @@ impl BuildBatchContext<KafkaMessage> for KafkaBatchContext {
     fn build(first: &KafkaMessage) -> Self {
         Self {
             seeker: first.seeker_handle(),
+            first: first.record_position(),
         }
     }
 }
@@ -317,6 +372,9 @@ pub mod keys {
 
     /// Reads this delivery's own place in the log, a [`RecordPosition`].
     ///
+    /// In a batch body, `ctx.context(Position)` on a [`KafkaBatchContext`] reads the place of the
+    /// batch's first delivery. The `Ctx<Position>` parameter is for a single delivery.
+    ///
     /// The [`source`](crate::EosPublishSteps::source) step of an exactly-once publish takes it as
     /// it is. [`Seeker::seek`](ruststream::Seeker::seek) takes it converted, `position.into()`,
     /// and redelivers exactly this record.
@@ -349,6 +407,14 @@ pub mod keys {
         type Value<'a> = RecordPosition;
 
         fn get(self, src: &KafkaContext) -> RecordPosition {
+            src.position()
+        }
+    }
+
+    impl Field<KafkaBatchContext> for Position {
+        type Value<'a> = RecordPosition;
+
+        fn get(self, src: &KafkaBatchContext) -> RecordPosition {
             src.position()
         }
     }

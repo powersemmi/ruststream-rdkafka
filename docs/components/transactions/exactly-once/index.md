@@ -33,7 +33,7 @@ A handler still running when its window aborts can no longer publish: its delive
 A `retry()` brings its delivery back at once.
 If the delivery had published into the open window, the window aborts and is delivered again whole.
 If it had published nothing, it comes back alone, and a window that holds later records of its partition waits for it, for up to nine tenths of [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout).
-The `retry_after` copy does not apply to the pipeline's replies: a delayed copy would separate the record from its offset.
+`max_attempts(..)`, a dead letter and `retry_after` publish a copy outside the transaction, so a record that also comes back with an aborted window is processed twice; where that must not happen, a plain `retry()` without them makes no such copy.
 The calls about the window's transaction may wait 60 seconds by default, and [`transaction_timeout(Duration::from_secs(10))`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) also makes the coordinator abort that transaction after 10 seconds.
 The window's commit runs on the runtime the broker connected on, so a handler on a dedicated thread may open a window.
 
