@@ -24,6 +24,7 @@ A record becomes visible at that commit, so end-to-end latency is at least the i
 A failed publish, a failed commit or a participant that does not settle in time aborts the window.
 The work of a window has nine tenths of the transaction's time, 54 seconds by default, counted from the window's opening.
 If a handler is still running then, the window is aborted, and the log names its subscription and delivery.
+A `commit_interval` that is not shorter than that could never commit, so the start refuses it with `KafkaError::InvalidOptions`.
 A commit that was sent and not yet answered has not failed: the window waits for the answer before it does anything else.
 The offsets a window commits carry a short mark in their metadata, `rs1:{instance}:{window}`, by which the pipeline finds out whether a commit whose answer was lost went through; the offsets alone cannot tell after a replay.
 The consumers then seek back to the last committed offsets, and the whole window is delivered and published again in a fresh transaction, so the output topic never holds a duplicate.

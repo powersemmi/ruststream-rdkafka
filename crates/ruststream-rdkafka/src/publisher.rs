@@ -51,6 +51,9 @@ use crate::in_process::{Cluster, ProducerId, create_offline};
 /// answered by then is made again, which resumes it, until its time is over or the broker handle
 /// is closed.
 pub(crate) const CALL_SLICE: Duration = Duration::from_secs(1);
+/// The longest transaction time the producer that takes an id over asks for. It runs no transaction,
+/// and a cluster refuses a time above its own `transaction.max.timeout.ms`.
+const TAKEOVER_TIME: Duration = Duration::from_secs(10);
 /// How long a dead publisher holds back the caller of `begin_transaction`.
 const DEAD_PAUSE: Duration = Duration::from_secs(1);
 
@@ -958,13 +961,7 @@ pub(crate) async fn end_left_behind(
     if *taken {
         return Ok(());
     }
-    let mut config = state.producer_config().clone();
-    config.set("transactional.id", id);
-    // It sends nothing, and a message or socket time the pipeline's own transaction time allows
-    // would be refused beside the default one.
-    config.remove("message.timeout.ms");
-    config.remove("delivery.timeout.ms");
-    config.remove("socket.timeout.ms");
+    let config = takeover_config(state.producer_config(), id)?;
     let left = deadline.saturating_duration_since(StdInstant::now());
     task::spawn_blocking(move || {
         let producer: BaseProducer = config.create()?;
@@ -975,6 +972,23 @@ pub(crate) async fn end_left_behind(
     .await
     .map_err(|err| KafkaError::Publish(Box::new(err)))?
     .map_err(KafkaError::publish)
+}
+
+/// The configuration of the producer that takes the transactional `id` over, out of the broker's
+/// own `producer_config`.
+fn takeover_config(producer_config: &ClientConfig, id: &str) -> Result<ClientConfig, KafkaError> {
+    let mut config = producer_config.clone();
+    config.set("transactional.id", id);
+    // It sends nothing, and a message or socket time the pipeline's own transaction time allows
+    // would be refused beside this one.
+    config.remove("message.timeout.ms");
+    config.remove("delivery.timeout.ms");
+    config.remove("socket.timeout.ms");
+    // The pipeline's policy may ask for less than the broker's time because the cluster allows no
+    // more, so the broker's time is not asked for here.
+    let time = transaction_time(&config)?.min(TAKEOVER_TIME);
+    config.set("transaction.timeout.ms", time.as_millis().to_string());
+    Ok(config)
 }
 
 /// How long the cluster lets one transaction of a producer built from `config` live: its
@@ -1116,6 +1130,11 @@ impl Failure {
             _ => Self::Final,
         }
     }
+}
+
+/// The part of `transaction_time` the work of a transaction has; see [`TxInner::work_time`].
+pub(crate) fn work_time(transaction_time: Duration) -> Duration {
+    transaction_time.saturating_sub(transaction_time / 10)
 }
 
 impl TxInner {
@@ -1365,8 +1384,7 @@ impl TxInner {
     /// the whole time from that begin and fences the producer at its end, so the last tenth is
     /// left for the abort, or for sending the commit.
     fn work_time(&self) -> Duration {
-        self.transaction_time
-            .saturating_sub(self.transaction_time / 10)
+        work_time(self.transaction_time)
     }
 
     /// The moment the work of the transaction begun at `since` has to be over.
@@ -2646,6 +2664,28 @@ mod tests {
             .await
             .expect("the transaction is still its own to abort");
         broker.shutdown().await.expect("shutdown");
+    }
+
+    /// The producer that takes a pipeline's id over does not ask the cluster for the broker's
+    /// transaction time, which the cluster may refuse where it allows the pipeline's.
+    #[test]
+    fn a_takeover_asks_for_a_short_transaction_time() {
+        let mut broker = ClientConfig::new();
+        let asked = |broker: &ClientConfig| {
+            let config = takeover_config(broker, "id").expect("a configuration");
+            config.create::<BaseProducer>().expect("a valid producer");
+            transaction_time(&config).expect("a time")
+        };
+        assert_eq!(
+            asked(&broker),
+            TAKEOVER_TIME,
+            "the client's default is 60 s"
+        );
+        broker.set("transaction.timeout.ms", "5000");
+        assert_eq!(asked(&broker), Duration::from_secs(5));
+        broker.set("message.timeout.ms", "4000");
+        broker.set("socket.timeout.ms", "60000");
+        assert_eq!(asked(&broker), Duration::from_secs(5));
     }
 
     #[test]

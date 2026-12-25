@@ -44,7 +44,7 @@ use crate::in_process::Member;
 use crate::message::KafkaMessage;
 use crate::publisher::{
     CALL_SLICE, KafkaOutcome, KafkaPublish, KafkaTransactionalPublish, KafkaTransactionalPublisher,
-    refused, transaction_time,
+    refused, transaction_time, work_time,
 };
 use crate::seek::RecordPosition;
 use crate::tracker::{
@@ -676,6 +676,11 @@ impl KafkaEosPublish {
     /// How long a window stays open before committing; defaults to 100ms (the Kafka Streams
     /// exactly-once default). Longer intervals amortize the commit over more records at the
     /// cost of end-to-end latency (records become visible only at the commit).
+    ///
+    /// The interval has to be shorter than nine tenths of the transaction's time (54 seconds by
+    /// default), which is when the window's work has to be over: a longer one would never commit,
+    /// and pairing refuses it with [`KafkaError::InvalidOptions`]. Raise
+    /// [`transaction_timeout`](Self::transaction_timeout) with it.
     pub const fn commit_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
         self
@@ -699,6 +704,24 @@ impl KafkaEosPublish {
     #[must_use]
     pub fn id(&self) -> &str {
         self.transactional.id()
+    }
+
+    /// Refuses an interval that leaves the window no time to commit: it would abort and be
+    /// delivered again for ever.
+    fn check_interval(&self, state: &ConnState) -> Result<(), KafkaError> {
+        let work = work_time(transaction_time(
+            &self.transactional.producer_config(state),
+        )?);
+        if self.interval < work {
+            return Ok(());
+        }
+        Err(KafkaError::InvalidOptions(format!(
+            "the exactly-once pipeline `{}` has a commit_interval of {:?}, and its transaction has \
+             to be done after {work:?}, so no window could commit: shorten commit_interval, or \
+             raise transaction_timeout",
+            self.id(),
+            self.interval,
+        )))
     }
 
     /// Whether this policy asks for what the live pipeline of its id was built with; the error
@@ -737,6 +760,7 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
     async fn pair(self, connected: &ConnectedKafkaBroker) -> Result<Self::Live, PairError> {
         let state = connected.state();
         state.ensure_open(self.id()).map_err(PairError::new)?;
+        self.check_interval(state).map_err(PairError::new)?;
         let link = state.pipeline_link(self.id());
         let _pairing = link.pairing.lock().await;
         if let Some(inner) = link.get() {
@@ -1878,6 +1902,7 @@ mod tests {
             .expect("connect in process");
         let pipeline = KafkaEosPublish::new("revoked")
             .commit_interval(Duration::from_secs(3600))
+            .transaction_timeout(Duration::from_secs(7200))
             .pair(&broker)
             .await
             .expect("pair");
@@ -1938,12 +1963,17 @@ mod tests {
             .connect_in_process()
             .await
             .expect("connect in process");
-        let pipeline = KafkaEosPublish::new("stalled")
-            .commit_interval(Duration::from_secs(3600))
-            .transaction_timeout(Duration::from_secs(60))
-            .pair(&broker)
+        let publisher = broker
+            .transactional_publisher(
+                KafkaPublish::default()
+                    .transactional_id("stalled")
+                    .transaction_timeout(Duration::from_secs(60)),
+            )
             .await
-            .expect("pair");
+            .expect("publisher");
+        // Built by hand: a policy may not ask for an interval this long, and the window's own task
+        // must stay out of the way.
+        let pipeline = EosPipeline::new(publisher, Duration::from_secs(3600));
         let mut subscriber = KafkaTopic::new("in")
             .group("stalled-group")
             .start(StartOffset::Earliest)
@@ -2007,6 +2037,7 @@ mod tests {
             .expect("connect in process");
         let pipeline = KafkaEosPublish::new("grouped")
             .commit_interval(Duration::from_secs(3600))
+            .transaction_timeout(Duration::from_secs(7200))
             .pair(&broker)
             .await
             .expect("pair");
