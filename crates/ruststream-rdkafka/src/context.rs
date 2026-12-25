@@ -257,6 +257,23 @@ impl BuildBatchContext<KafkaMessage> for KafkaBatchContext {
     }
 }
 
+/// Implemented for nothing: it carries the diagnostic of a batch body that asks for a
+/// per-delivery context.
+#[diagnostic::on_unimplemented(
+    message = "a batch handler has no `KafkaContext`, so it takes no `Ctx<..>` parameter",
+    label = "this batch handler asks for the context of a single delivery",
+    note = "take `ctx: &mut Context<'_, KafkaBatchContext>` and read the key with `ctx.context(..)`, the position with `ctx.context(Position)`"
+)]
+trait PerDeliveryContext {
+    fn context(&self) -> KafkaContext;
+}
+
+impl<M: PerDeliveryContext> BuildBatchContext<M> for KafkaContext {
+    fn build(first: &M) -> Self {
+        first.context()
+    }
+}
+
 /// Zero-sized [`Field`] keys reading one [`KafkaContext`] field each.
 pub mod keys {
     use bytes::Bytes;
