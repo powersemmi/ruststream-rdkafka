@@ -30,7 +30,7 @@ use tokio::sync::futures::Notified;
 use tracing::warn;
 
 use crate::attention::Attention;
-use crate::eos::PipelineLink;
+use crate::eos::{PipelineInner, PipelineLink};
 use crate::error::KafkaError;
 use crate::seek::{self, KafkaPosition};
 use crate::startup::Startup;
@@ -401,6 +401,9 @@ pub(crate) struct CommitTracker {
     /// The exactly-once pipeline that commits this subscription's positions, under
     /// `Commit::Transactional`.
     pub(crate) pipeline: OnceLock<Arc<PipelineLink>>,
+    /// Holds that pipeline until the subscription closes: a service may drop its publishers
+    /// first, and the last positions are committed through it.
+    pub(crate) keeper: Mutex<Option<Arc<PipelineInner>>>,
     /// Woken whenever a stored position advances; the EOS committer waits on it for its
     /// settle condition.
     advanced: Notify,
@@ -935,6 +938,30 @@ impl CommitTracker {
                 })
             })
             .collect()
+    }
+
+    /// Whether a settled position is past the last one committed.
+    pub(crate) fn has_uncommitted(&self) -> bool {
+        self.partitions
+            .lock()
+            .expect("commit tracker mutex poisoned")
+            .states
+            .iter()
+            .any(|state| {
+                state
+                    .stored
+                    .is_some_and(|stored| state.resume.is_none_or(|resume| stored >= resume))
+            })
+    }
+
+    /// Whether any delivery has yet to settle.
+    pub(crate) fn has_outstanding(&self) -> bool {
+        self.partitions
+            .lock()
+            .expect("commit tracker mutex poisoned")
+            .states
+            .iter()
+            .any(|state| state.outstanding.lowest().is_some())
     }
 
     /// A waiter for the next stored-position advance. Create it BEFORE checking the awaited

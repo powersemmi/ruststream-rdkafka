@@ -12,6 +12,7 @@ use std::fmt;
 use std::future::Future;
 #[cfg(all(feature = "testing", not(feature = "schema-registry")))]
 use std::future::ready;
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ use ruststream::{
 };
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
-use tokio::task;
+use tokio::task::{self, JoinHandle};
 
 use crate::eos::{EosSource, PipelineLink};
 use crate::error::KafkaError;
@@ -72,6 +73,11 @@ pub(crate) struct ConnState {
     closed: AtomicBool,
     /// Woken once, when `closed` is set.
     closing: Notify,
+    /// Set once a pipeline refused a record that names no source. Which subscription that record
+    /// came from is unknown, so no pipeline of this connection commits without a publish again.
+    refused_unsourced: AtomicBool,
+    /// The last commits of subscriptions that were dropped, awaited by `shutdown`.
+    farewells: Mutex<Vec<JoinHandle<()>>>,
     /// The runtime `connect` ran on. Every task the broker starts runs here, such as an
     /// exactly-once pipeline's commit window, whichever thread's publish opens it.
     runtime: Handle,
@@ -167,6 +173,20 @@ impl ConnState {
         if !self.closed.load(Ordering::Acquire) {
             closing.await;
         }
+    }
+
+    pub(crate) fn refuse_unsourced(&self) {
+        self.refused_unsourced.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn refused_unsourced(&self) -> bool {
+        self.refused_unsourced.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn add_farewell(&self, farewell: JoinHandle<()>) {
+        let mut farewells = self.farewells.lock().expect("farewells mutex poisoned");
+        farewells.retain(|farewell| !farewell.is_finished());
+        farewells.push(farewell);
     }
 
     /// Errors once the connection this handle aliases has been shut down, naming the topic the
@@ -267,6 +287,9 @@ impl fmt::Debug for ConnState {
             .finish_non_exhaustive()
     }
 }
+
+/// How long `shutdown` waits for the last commits of the closed subscriptions.
+const FAREWELL_LIMIT: Duration = Duration::from_secs(2);
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -649,6 +672,8 @@ impl Broker for KafkaBroker {
             taken_ids: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             closing: Notify::new(),
+            refused_unsourced: AtomicBool::new(false),
+            farewells: Mutex::new(Vec::new()),
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
             schema_registry: self.schema_registry,
@@ -715,6 +740,8 @@ impl KafkaBroker {
             taken_ids: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             closing: Notify::new(),
+            refused_unsourced: AtomicBool::new(false),
+            farewells: Mutex::new(Vec::new()),
             // Taken when the transition is called, which is on the runtime that awaits it.
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
@@ -1316,6 +1343,21 @@ impl ConnectedBroker for ConnectedKafkaBroker {
     /// Returns [`KafkaError::Publish`] when in-flight records were not delivered within
     /// [`KafkaBroker::flush_timeout`].
     async fn shutdown(self) -> Result<Self::Closed, Self::Error> {
+        // While the connection still commits: what the dropped subscriptions settled last.
+        let farewells = mem::take(
+            &mut *self
+                .state
+                .farewells
+                .lock()
+                .expect("farewells mutex poisoned"),
+        );
+        // One limit for them all: a commit the cluster does not answer must not hold the
+        // shutdown. A commit that outlives it goes on until the connection closes under it.
+        let deadline = tokio::time::Instant::now() + FAREWELL_LIMIT;
+        for farewell in farewells {
+            // A commit that panicked, or one still running, has nothing left to be waited for.
+            let _ = tokio::time::timeout_at(deadline, farewell).await;
+        }
         // Closed before the flush: a publish racing the teardown must not enter a queue nobody
         // will drain afterwards.
         self.state.closed.store(true, Ordering::Release);

@@ -465,21 +465,27 @@ pub(crate) fn one_error(warnings: &[(usize, String)], pieces: &[&str]) -> bool {
 /// What the one error of `mount` names.
 pub(crate) fn named_by_the_error(mount: Mount, names: &Names) -> Vec<String> {
     let pipeline = names.pipeline.clone();
+    // What a refused source-less record stops, and for whom.
+    let stopped =
+        "no exactly-once pipeline of this `KafkaBroker` commits offsets of records".to_owned();
     match mount {
         Mount::BatchForEach => vec![
+            stopped,
             pipeline,
             names.output.clone(),
             "`.batch_transform(EosReplies)`".to_owned(),
         ],
         Mount::BatchBare | Mount::SingleBare => vec![
+            stopped,
             pipeline,
             names.output.clone(),
             "`.transform(EosReplies)`".to_owned(),
             "`.batch_transform(EosReplies)`".to_owned(),
         ],
-        Mount::NotTransactional | Mount::NotTransactionalBatch => vec![format!(
-            "`.commit(Commit::Transactional(\"{pipeline}\".into()))`"
-        )],
+        Mount::NotTransactional | Mount::NotTransactionalBatch => vec![
+            stopped,
+            format!("`.commit(Commit::Transactional(\"{pipeline}\".into()))`"),
+        ],
         _ => vec![
             names.input.clone(),
             names.group.clone(),
@@ -845,6 +851,14 @@ refused! {
     h2_an_acking_slot_of_another_pipeline_alone: Mount::SlotAcks, None;
     h2_an_acking_slot_beside_the_publishing_pipeline: Mount::SlotAcks, Publishing;
     h2_an_acking_slot_beside_the_subscribing_pipeline: Mount::SlotAcks, Subscribing;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g_a_batch_that_publishes_nothing_commits_its_offsets() {
+    let Some(run) = run(Mount::BatchEosReplies(Replies::Nothing), Neighbour::None).await else {
+        return;
+    };
+    assert_eq!(run.committed_before_neighbour, Some(4), "{run:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

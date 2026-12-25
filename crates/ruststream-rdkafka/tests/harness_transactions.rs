@@ -1429,6 +1429,78 @@ async fn a_batch_whose_first_record_does_not_decode_publishes_the_rest_once() {
     assert_eq!(handled.batches(), [["left@1"]]);
 }
 
+#[subscriber(
+    KafkaTopic::new("unnamed").commit(Commit::Transactional("nobody".to_owned()))
+)]
+async fn book_unnamed(_order: &Order) -> HandlerOutcome {
+    HandlerOutcome::ack()
+}
+
+#[subscriber(
+    KafkaTopic::new("named").commit(Commit::Transactional("somebody".to_owned()))
+)]
+async fn book_named(
+    _order: &Order,
+    Out(_shipments): Out<impl Publisher, Shipments>,
+) -> HandlerOutcome {
+    HandlerOutcome::ack()
+}
+
+/// The line a subscription whose pipeline id no publisher holds is closed with.
+const NO_PUBLISHER: &str = "no exactly-once publisher holds the pipeline id";
+
+/// Offsets such a subscription settled are committed by nothing: it says so once, as it closes.
+#[tokio::test(start_paused = true)]
+async fn a_pipeline_id_no_publisher_names_is_warned_about_once() {
+    let log = Log::default();
+    let _second = tracing::Dispatch::new(log.clone());
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .with_broker(broker(), |b| b.include(book_unnamed));
+    let tb = TestApp::start(app).await.expect("start");
+    for id in [1, 2] {
+        tb.broker::<KafkaBroker>()
+            .message(&Order { id })
+            .to("unnamed")
+            .publish()
+            .await
+            .expect("publish");
+    }
+    assert_eq!(
+        log.lines(NO_PUBLISHER),
+        [""; 0],
+        "certain only at the close"
+    );
+    tb.shutdown().await.expect("shutdown");
+    let warnings = log.lines(NO_PUBLISHER);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("\"nobody\""), "{warnings:?}");
+}
+
+/// A publisher that names the id takes the warning away, as does a subscription that settled
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn a_named_pipeline_id_and_an_idle_subscription_are_not_warned_about() {
+    let log = Log::default();
+    let _second = tracing::Dispatch::new(log.clone());
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(book_named)
+            .out(Shipments, KafkaEosPublish::new("somebody"))
+            .build()
+            .include(book_unnamed)
+    });
+    let tb = TestApp::start(app).await.expect("start");
+    tb.broker::<KafkaBroker>()
+        .message(&Order { id: 1 })
+        .to("named")
+        .publish()
+        .await
+        .expect("publish");
+    tb.shutdown().await.expect("shutdown");
+    assert_eq!(log.lines(NO_PUBLISHER), [""; 0]);
+}
+
 /// The messages logged on the thread that installed it.
 #[derive(Debug, Clone, Default)]
 struct Log(Arc<Mutex<Vec<String>>>);
