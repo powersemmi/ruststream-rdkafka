@@ -91,9 +91,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_cluster_fails_startup_within_the_connect_timeout() {
-        if live::url("KAFKA_TEST_URL").is_none() {
-            return;
-        }
         // Nothing listens on port 1, so the probe never gets an answer.
         let started = Instant::now();
         let failed = TestApp::start_live(service(broker("127.0.0.1:1"))).await;

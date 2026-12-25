@@ -52,8 +52,9 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
-              # the stand the broker-integration job starts
+              # the stand the broker-integration job starts, and the recipe that job runs
               - 'docker-compose.test.yml'
+              - 'justfile'
               - '.github/workflows/ci.yml'
             templates:
               - 'templates/**'
@@ -418,47 +419,18 @@ jobs:
           # Saved from main only: a pull request reuses main's cache and never replaces it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The stand holds Kafka and the Confluent Schema Registry; `--wait` blocks until both
-      # healthchecks report ready.
-      - name: Start the broker stand
-        run: docker compose -f docker-compose.test.yml up -d --wait
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
 
-      # RUSTSTREAM_REQUIRE_LIVE turns a suite that finds no address into a failure: this job
-      # started the stand, so a test that skips past it would report ok without asserting
-      # anything.
-      - name: Run Kafka integration tests
-        env:
-          KAFKA_TEST_URL: 127.0.0.1:9092
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-rdkafka --test suite integration_rdkafka:: -- --test-threads=1
-
-      # The core's conformance suites against the live node, and the checks that hold the
-      # in-process cluster to what the node does.
-      - name: Run Kafka conformance suite
-        env:
-          KAFKA_TEST_URL: 127.0.0.1:9092
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-rdkafka --features testing --test suite conformance_rdkafka:: \
-            -- --test-threads=1
-
-      # The registry suites: the client against a real registry, and the framing middleware end
-      # to end on all three flavors. They need both URLs, and the transcoding ones need their
-      # format features on.
-      - name: Run Schema Registry suites
-        env:
-          KAFKA_TEST_URL: 127.0.0.1:9092
-          SCHEMA_REGISTRY_TEST_URL: http://127.0.0.1:8081
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-rdkafka --features schema-registry,avro,protobuf,testing \
-            --test suite -- schema_registry:: avro_transcode:: protobuf_transcode:: \
-            protobuf_lanes:: codec_registry:: --test-threads=1
-
-      - name: Stop the broker stand
-        if: always()
-        run: docker compose -f docker-compose.test.yml down -v
+      # The recipe developers run: it starts Kafka and the Schema Registry, runs every test of
+      # the workspace against them and takes them down. It sets RUSTSTREAM_REQUIRE_LIVE, which
+      # turns a test that finds no address into a failure: the stand is up, so a test that skips
+      # itself would report ok without asserting anything.
+      - name: Run the tests against the stand
+        timeout-minutes: 45
+        run: just test-brokers
 
   docs:
     name: Build site
