@@ -1611,6 +1611,7 @@ impl KafkaTransactionalPublisher {
         &self.inner.id
     }
 
+    /// How long a publish waits for room in the producer's queue; `None` waits without limit.
     pub(crate) fn queue_timeout(&self) -> Option<Duration> {
         self.inner.queue_timeout
     }
@@ -2089,10 +2090,10 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
 
     /// Commits the open transaction, making its records visible atomically.
     ///
-    /// The call flushes the records first, for at most the transaction's time
-    /// ([`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout)); a flush that
-    /// runs out aborts the transaction. It then waits for the cluster's answer while that time,
-    /// counted from `begin_transaction`, lasts.
+    /// The call flushes the records first, until nine tenths of the transaction's time
+    /// ([`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout)) have passed
+    /// since `begin_transaction`; a flush that runs out aborts the transaction. It then waits for
+    /// the cluster's answer while the whole of that time lasts.
     ///
     /// After an error the transaction is closed, except for
     /// [`KafkaError::TransactionOutcomeUnknown`]: there the commit was sent and may still be
