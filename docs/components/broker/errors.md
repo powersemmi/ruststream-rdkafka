@@ -22,7 +22,9 @@ The librdkafka error behind it is its `source`, so the client library's types st
 | `Publish` | the cluster refused a record or did not confirm it, or the shutdown flush ran out of time |
 | `Closed` | a publisher or a transaction was used after the broker shut down |
 | `InvalidOptions` | the settings cannot work together, such as a subscription with no consumer group |
-| `TransactionBusy`, `NoTransaction` | a transaction was begun twice on one publisher, or ended with none open |
+| `TransactionBusy` | a transaction was begun twice on one publisher |
+| `NoTransaction` | a transaction was ended with none open, or a record meant for one found none to join |
+| `TransactionOutcomeUnknown` | a commit or an abort was sent and not answered within the transaction's time |
 | `SchemaRegistry`, `SchemaRegistryTimeout` | a registry request failed or went unanswered (`schema-registry` feature) |
 | `WireFormat` | a value did not match its Avro or Protobuf wire form (`schema-registry` feature) |
 

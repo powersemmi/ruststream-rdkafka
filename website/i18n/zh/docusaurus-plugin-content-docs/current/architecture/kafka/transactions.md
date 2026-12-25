@@ -32,6 +32,6 @@ Kafka 事务让写入多个分区的记录和已消费的偏移量一起变得�
 
 已消费的偏移量可以加入事务。这样，输入的位置恰好在输出变得可见时移动，这就是 [KIP-447](https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics) 的[消费-转换-生产](../../components/transactions/exactly-once/index.md)模式。中止会让偏移量留在原处，于是输入被再读一遍，进入新的事务。
 
-打开时间超过 `transaction.timeout.ms`（一分钟）的事务会被协调者中止。用一个已在使用的 id 启动的生产者会隔离（fence）先前的那个：先前那个生产者的下一次调用会失败。
+打开时间超过 `transaction.timeout.ms`（默认一分钟）的事务会被协调者中止，它的生产者也会被隔离（fence）。用一个已在使用的 id 启动的生产者会隔离先前的那个：先前那个生产者的下一次调用会失败。以任一方式被隔离的 RustStream 发布者，从[下一个事务](../../components/transactions/index.md#after-a-failure)起改用派生 id（`<id>.r1`）继续工作。
 
 默认值和隔离规则来自 librdkafka（[事务生产者](https://github.com/confluentinc/librdkafka/blob/v2.12.1/INTRODUCTION.md#transactional-producer)、[配置](https://github.com/confluentinc/librdkafka/blob/v2.12.1/CONFIGURATION.md)）。

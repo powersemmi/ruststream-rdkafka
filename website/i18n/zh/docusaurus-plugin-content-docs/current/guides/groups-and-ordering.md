@@ -78,7 +78,7 @@ Kafka 只在组内读取主题，所以两者都没有的服务会在启动时�
 [`Assignment`](../components/subscriptions/assignment.md) 选择组在成员之间分配分区的方式。
 有成员加入或离开时，`CooperativeSticky` 只移动换了主人的分区，其余分区继续运行。
 
-启动会等到组把分区分配给这个成员，最多等待 [`assignment_timeout`](../components/broker/startup.md)（默认 60 秒）。
+启动会等到组把分区分配给这个成员，最多等待 [`assignment_timeout`](../components/broker/startup.md)（默认 60 秒；精确一次订阅[可能等得更久](../components/broker/startup.md)）。
 此后，发布到该主题的每条记录都会到达订阅。
 给服务的每个订阅一个独立的组。
 同一个组里读取不同主题的两个订阅会互相触发再均衡：第二个加入时，第一个会短暂失去它的分区。

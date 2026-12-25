@@ -80,7 +80,10 @@ pub enum KafkaError {
         id: String,
     },
 
-    /// `commit` or `abort` was called with no transaction open on this publisher.
+    /// No transaction is open on this publisher: `commit` or `abort` was called without one, or
+    /// a record meant for a transaction was refused, because its `begin_transaction` failed, the
+    /// producer is dead, or the transaction ended while the record waited for room in the
+    /// producer's queue.
     #[error("no transaction is open on publisher {id}; `begin_transaction` opens one")]
     NoTransaction {
         /// The transactional id of the publisher the call was made on.

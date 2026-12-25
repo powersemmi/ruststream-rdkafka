@@ -40,9 +40,10 @@ output becomes visible, which is the [consume-transform-produce](../../component
 [KIP-447](https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics).
 An abort leaves the offsets where they were, so the input is read again into a new transaction.
 
-A transaction open longer than `transaction.timeout.ms` (one minute) is aborted by the
-coordinator. A producer started with an id already in use fences the earlier one: that producer's
-next call fails.
+A transaction open longer than `transaction.timeout.ms` (one minute by default) is aborted by the
+coordinator, which also fences its producer. A producer started with an id already in use fences the
+earlier one: that producer's next call fails. A RustStream publisher fenced either way goes on under
+a derived id (`<id>.r1`) from its [next transaction](../../components/transactions/index.md#after-a-failure).
 
 The defaults and the fencing rule are librdkafka's
 ([transactional producer](https://github.com/confluentinc/librdkafka/blob/v2.12.1/INTRODUCTION.md#transactional-producer),

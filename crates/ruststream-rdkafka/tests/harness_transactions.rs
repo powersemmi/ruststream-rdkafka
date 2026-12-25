@@ -26,7 +26,7 @@ use ruststream_rdkafka::{
     KafkaPublish, KafkaTopic, KafkaTopics, PartitionLanes, RecordPosition, RoundRobin,
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 /// The broker every app here runs on, configured as a service configures it.
 fn broker() -> KafkaBroker {
@@ -206,6 +206,89 @@ async fn a_lane_publishes_through_its_partitions_transaction() {
         .subscriber("lane-orders")
         .assert_called_once()
         .settled(HandlerOutcome::ack());
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// One record published in the transaction of its partition's lane.
+async fn bill_in_lane(
+    order: &PlanOrder,
+    partition: i32,
+    lanes: &impl PartitionLanes,
+) -> HandlerOutcome {
+    let Ok(publisher) = lanes.for_partition(partition).await else {
+        return HandlerOutcome::retry();
+    };
+    if publisher.begin_transaction().await.is_err() {
+        return HandlerOutcome::retry();
+    }
+    let payload = format!(r#"{{"order_id":{}}}"#, order.id);
+    if publisher
+        .publish(OutgoingMessage::new("lane-items", payload.as_bytes()), None)
+        .await
+        .is_err()
+    {
+        publisher.abort().await.ok();
+        return HandlerOutcome::retry();
+    }
+    if publisher.commit().await.is_err() {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+#[subscriber(KafkaTopic::new("shared-first").commit(Commit::Tracked))]
+async fn bill_first(
+    order: &PlanOrder,
+    Ctx(partition): Ctx<Partition>,
+    Out(lanes): Out<impl PartitionLanes>,
+) -> HandlerOutcome {
+    bill_in_lane(order, partition, lanes).await
+}
+
+#[subscriber(KafkaTopic::new("shared-second").commit(Commit::Tracked))]
+async fn bill_second(
+    order: &PlanOrder,
+    Ctx(partition): Ctx<Partition>,
+    Out(lanes): Out<impl PartitionLanes>,
+) -> HandlerOutcome {
+    bill_in_lane(order, partition, lanes).await
+}
+
+/// Two subscriptions that share one policy take the same lane id, so each fences the other once
+/// and both go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_subscriptions_sharing_a_per_partition_policy_both_go_on() {
+    let lanes = KafkaPublish::default()
+        .transactional_id("shared-lanes")
+        .per_partition();
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0")).with_broker(broker(), |b| {
+        b.include(bill_first)
+            .out(DefaultSlot, lanes.clone())
+            .build()
+            .include(bill_second)
+            .out(DefaultSlot, lanes)
+            .build()
+    });
+    let tb = TestApp::start(app).await.expect("start");
+
+    let topics = ["shared-first", "shared-second"].into_iter().cycle();
+    for (id, topic) in (1..=6).zip(topics) {
+        let order = PlanOrder { id };
+        let published = tb
+            .broker::<KafkaBroker>()
+            .message(&order)
+            .to(topic)
+            .publish();
+        // A lane that stays dead retries its record for ever.
+        timeout(Duration::from_secs(10), published)
+            .await
+            .expect("the lane goes on")
+            .expect("publish");
+    }
+
+    tb.broker::<KafkaBroker>()
+        .published::<PlanItem>("lane-items")
+        .assert_called(6);
     tb.shutdown().await.expect("shutdown");
 }
 

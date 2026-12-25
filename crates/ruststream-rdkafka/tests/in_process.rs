@@ -1082,15 +1082,17 @@ async fn handles_aliasing_a_shut_down_connection_error() {
     }
 }
 
-/// A producer whose transaction the cluster ended behind its back runs no further one, and its
-/// next `begin_transaction` answers after a pause.
-async fn is_dead(publisher: &impl TransactionalPublisher<Error = KafkaError>) {
+/// A producer whose transaction the cluster ended behind its back is replaced at the next
+/// `begin_transaction`, without a wait, and the publisher goes on under the same configured id.
+async fn is_replaced(publisher: &impl TransactionalPublisher<Error = KafkaError>) {
     publisher.commit().await.expect_err("the cluster ended it");
-    for _ in 0..2 {
-        let asked = Instant::now();
-        publisher.begin_transaction().await.expect_err("dead");
-        assert_eq!(asked.elapsed(), Duration::from_secs(1));
-    }
+    let asked = Instant::now();
+    publisher.begin_transaction().await.expect("replaced");
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    publisher
+        .commit()
+        .await
+        .expect("commit on the new producer");
 }
 
 async fn transactional(
@@ -1104,7 +1106,7 @@ async fn transactional(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_transaction_past_its_timeout_leaves_a_dead_publisher() {
+async fn a_transaction_past_its_timeout_is_followed_by_a_new_producer() {
     let broker = connected().await;
     let publisher = transactional(&broker).await;
     publisher.begin_transaction().await.expect("begin");
@@ -1112,11 +1114,11 @@ async fn a_transaction_past_its_timeout_leaves_a_dead_publisher() {
     // librdkafka's default `transaction.timeout.ms` is a minute.
     sleep(Duration::from_secs(61)).await;
 
-    is_dead(&publisher).await;
+    is_replaced(&publisher).await;
 }
 
 /// `transaction_timeout` is the cluster's own limit on the transaction: past it the producer is
-/// fenced, and within it a commit goes through.
+/// fenced and replaced, and within it a commit goes through.
 #[tokio::test(start_paused = true)]
 async fn the_policys_transaction_timeout_is_the_clusters_limit() {
     let broker = connected().await;
@@ -1133,7 +1135,7 @@ async fn the_policys_transaction_timeout_is_the_clusters_limit() {
     publisher.begin_transaction().await.expect("begin");
     sleep(Duration::from_secs(6)).await;
 
-    is_dead(&publisher).await;
+    is_replaced(&publisher).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1145,16 +1147,21 @@ async fn an_abort_of_a_transaction_past_its_timeout_is_refused() {
     sleep(Duration::from_secs(61)).await;
 
     publisher.abort().await.expect_err("the cluster fenced it");
-    publisher.begin_transaction().await.expect_err("dead");
+    publisher.begin_transaction().await.expect("replaced");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_producer_fenced_by_a_newer_one_is_dead() {
+async fn a_producer_fenced_by_a_newer_one_goes_on_beside_it() {
     let broker = connected().await;
     let publisher = transactional(&broker).await;
     publisher.begin_transaction().await.expect("begin");
 
-    let _newer = transactional(&broker).await;
+    let newer = transactional(&broker).await;
 
-    is_dead(&publisher).await;
+    is_replaced(&publisher).await;
+    newer
+        .begin_transaction()
+        .await
+        .expect("the newer one still works");
+    newer.commit().await.expect("the newer one commits");
 }
