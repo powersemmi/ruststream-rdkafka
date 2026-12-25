@@ -17,6 +17,10 @@ The transform writes them into the reply's per-record settings, [`EosOptions`](a
 The handler only returns its value: it names no publisher and no offset.
 Without the transform, a reply names no source and its publish fails with [`KafkaError::InvalidOptions`](api:ruststream_rdkafka::KafkaError::InvalidOptions), so nothing leaves outside the window.
 A reply from a subscription in another commit mode fails the same way.
+A reply from a subscription whose `Commit::Transactional` names another pipeline id is refused at its first record.
+That delivery is held: the subscription's committed offset does not pass it, and nothing behind it in its partition is published.
+The other partitions and subscriptions go on committing.
+The log names both ids; once the service publishes through the right pipeline, a restart delivers every held record again.
 
 A handler that settles without a reply, a drop or an `Err(outcome)`, publishes nothing, and its offset still commits with the window.
 

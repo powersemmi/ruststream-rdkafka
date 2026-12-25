@@ -231,6 +231,19 @@ impl ConnState {
             .adopt(source);
     }
 
+    /// The subscription `subscription` and the pipeline id it commits by, for a delivery of it
+    /// that another pipeline refuses.
+    pub(crate) fn eos_owner(&self, subscription: u64) -> Option<(String, EosSource)> {
+        self.eos_sources
+            .lock()
+            .expect("eos source registry mutex poisoned")
+            .iter()
+            .find_map(|(pipeline, sources)| {
+                let source = sources.iter().find(|source| source.reads(subscription))?;
+                Some((pipeline.clone(), source.clone()))
+            })
+    }
+
     pub(crate) fn eos_sources(&self, pipeline: &str) -> Vec<EosSource> {
         let mut sources = self
             .eos_sources

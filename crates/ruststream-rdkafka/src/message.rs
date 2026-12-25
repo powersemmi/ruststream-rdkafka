@@ -328,7 +328,7 @@ impl KafkaMessage {
         }
     }
 
-    fn settle(self) -> Result<(), AckError> {
+    pub(crate) fn settle(self) -> Result<(), AckError> {
         match &self.settlement {
             Settlement::Advisory => Ok(()),
             Settlement::Tracked { slot } => self

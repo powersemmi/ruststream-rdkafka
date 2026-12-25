@@ -252,8 +252,16 @@ impl Outstanding {
 
     /// Whether an offset within `lowest..=highest` is still open.
     fn any_within(&self, lowest: i64, highest: i64) -> bool {
+        self.first_within(lowest, highest).is_some()
+    }
+
+    /// The lowest offset still open within `lowest..=highest`.
+    fn first_within(&self, lowest: i64, highest: i64) -> Option<i64> {
         let from = self.0.partition_point(|&offset| offset < lowest);
-        self.0.get(from).is_some_and(|&offset| offset <= highest)
+        self.0
+            .get(from)
+            .copied()
+            .filter(|&offset| offset <= highest)
     }
 
     /// Forgets every open offset, keeping the ring's capacity.
@@ -335,6 +343,10 @@ struct PartitionState {
     /// Offsets handed back with `nack(true)` that have not settled since. A window that covers
     /// one waits for its next try.
     retried: Vec<i64>,
+    /// The lowest offset a pipeline that does not commit this subscription refused a publish
+    /// for: the position never passes it, however its delivery and the later ones settle. A
+    /// reposition forgets it; the replay of an aborted window does not.
+    held: Option<i64>,
 }
 
 impl PartitionState {
@@ -351,6 +363,7 @@ impl PartitionState {
             rewind: None,
             moved: false,
             retried: Vec::new(),
+            held: None,
         }
     }
 
@@ -408,6 +421,9 @@ pub(crate) struct CommitTracker {
     /// Whether a batch was ever recorded, which is what tells a subscription that hands out
     /// batches.
     batched: AtomicBool,
+    /// Whether a partition was ever held, which is all a publish of a well mounted subscription
+    /// reads of it.
+    holding: AtomicBool,
 }
 
 impl CommitTracker {
@@ -552,6 +568,7 @@ impl CommitTracker {
         let index = partitions.slot(topic, partition);
         let state = &mut partitions.states[index];
         state.supersede();
+        state.held = None;
         state.resume = None;
         state.moved = true;
         drop(partitions);
@@ -741,6 +758,49 @@ impl CommitTracker {
             })
     }
 
+    /// Keeps the committed position of the partition at `index` behind the lowest offset of
+    /// `lowest..=highest` that has not settled, answering the offset the partition is held at.
+    ///
+    /// Nothing is held where all of them have settled, nor for a delivery of an earlier
+    /// `generation`: the replay or the partition's next owner delivers its record.
+    pub(crate) fn hold(
+        &self,
+        index: usize,
+        lowest: i64,
+        highest: i64,
+        generation: Option<u64>,
+    ) -> Option<i64> {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[index];
+        if generation.is_some_and(|generation| generation != state.generation) {
+            return None;
+        }
+        let open = state.outstanding.first_within(lowest, highest)?;
+        let held = state.held.map_or(open, |held| held.min(open));
+        state.held = Some(held);
+        state.retried.retain(|retried| *retried < held);
+        self.holding.store(true, Ordering::Relaxed);
+        drop(partitions);
+        Some(held)
+    }
+
+    /// Whether this subscription ever held a partition.
+    pub(crate) fn holds_back(&self) -> bool {
+        self.holding.load(Ordering::Relaxed)
+    }
+
+    /// The offset the partition at `index` is held at, when it is at or below `offset`.
+    pub(crate) fn held(&self, index: usize, offset: i64) -> Option<i64> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions.states[index].held.filter(|held| *held <= offset)
+    }
+
     /// The lowest delivered offset of a partition that has not settled.
     pub(crate) fn first_outstanding(&self, topic: &Str, partition: i32) -> Option<i64> {
         let partitions = self
@@ -814,10 +874,13 @@ impl CommitTracker {
         let Some(highest) = state.highest else {
             return Ok(());
         };
-        let position = state
+        let mut position = state
             .outstanding
             .lowest()
             .map_or(highest, |lowest| lowest - 1);
+        if let Some(held) = state.held {
+            position = position.min(held - 1);
+        }
         if position < 0 || state.stored.is_some_and(|stored| position <= stored) {
             // Nothing committable yet (an unsettled delivery still bounds the position).
             return Ok(());
@@ -1183,6 +1246,42 @@ mod tests {
         settle_in(&tracker, 0, slot);
         assert!(!tracker.open_within(&parts, |_| Some(0)), "settled");
         assert!(tracker.open_within(&parts, |_| Some(1)));
+    }
+
+    #[test]
+    fn a_held_offset_bounds_the_position_until_a_reposition() {
+        let tracker = CommitTracker::default();
+        let first = tracker.delivered(&topic(), 0, 0);
+        for offset in 1..4 {
+            tracker.delivered(&topic(), 0, offset);
+        }
+        assert_eq!(tracker.hold(first.index(), 1, 1, None), Some(1));
+        for offset in 0..4 {
+            settle_in(&tracker, offset, first);
+        }
+        assert_eq!(tracker.stored_position(&topic(), 0), Some(0));
+        assert_eq!(tracker.held(first.index(), 0), None);
+        assert_eq!(tracker.held(first.index(), 3), Some(1));
+
+        // The replay of an aborted window reads under the same hold.
+        tracker.rewind(&topic(), 0).expect("rewound");
+        assert_eq!(tracker.held(first.index(), 3), Some(1));
+
+        tracker.reposition(&topic(), 0);
+        assert_eq!(tracker.held(first.index(), 3), None);
+    }
+
+    #[test]
+    fn a_settled_or_superseded_delivery_holds_nothing() {
+        let tracker = CommitTracker::default();
+        let first = tracker.delivered(&topic(), 0, 0);
+        settle_in(&tracker, 0, first);
+        assert_eq!(tracker.hold(first.index(), 0, 0, None), None);
+
+        tracker.delivered(&topic(), 0, 1);
+        let stale = first.generation + 1;
+        assert_eq!(tracker.hold(first.index(), 1, 1, Some(stale)), None);
+        assert!(!tracker.holds_back());
     }
 
     #[test]
