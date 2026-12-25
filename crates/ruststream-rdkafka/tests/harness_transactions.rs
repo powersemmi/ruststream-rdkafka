@@ -679,6 +679,86 @@ async fn a_failed_publish_aborts_the_window_at_once() {
     assert!(run.took < PROMPT, "took {:?}", run.took);
 }
 
+#[derive(OutSlot)]
+#[publishes(Converted)]
+struct Fanned;
+
+#[subscriber(
+    KafkaTopic::new("fan-in")
+        .group("fan-fast")
+        .commit(Commit::Transactional("fan".to_owned()))
+)]
+async fn fan_fast(
+    order: &Order,
+    Ctx(position): Ctx<Position>,
+    Out(fanned): Out<impl Publisher<Options = EosOptions>, Fanned>,
+) -> HandlerOutcome {
+    let sent = fanned
+        .message(&Converted { id: order.id })
+        .to("fan-fast-out")
+        .source(position)
+        .publish()
+        .await;
+    if sent.is_err() {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// Publishes, takes longer than a commit interval, and hands its first try back.
+#[subscriber(
+    KafkaTopic::new("fan-in")
+        .group("fan-slow")
+        .commit(Commit::Transactional("fan".to_owned()))
+)]
+async fn fan_slow(
+    order: &Order,
+    ctx: &mut Context<'_, KafkaContext, Tries>,
+    Ctx(position): Ctx<Position>,
+    Out(fanned): Out<impl Publisher<Options = EosOptions>, Fanned>,
+) -> HandlerOutcome {
+    let earlier = ctx.state().next(order.id);
+    let sent = fanned
+        .message(&Converted { id: order.id })
+        .to("fan-slow-out")
+        .source(position)
+        .publish()
+        .await;
+    sleep(Duration::from_millis(500)).await;
+    if sent.is_err() || earlier == 0 {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// Two groups of one topic share a pipeline, and each commits its own output against its own
+/// offset: the progress of one never lets a window commit the other's output.
+#[tokio::test(start_paused = true)]
+async fn each_group_of_a_shared_window_commits_its_output_once() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(|()| async { Ok::<_, Infallible>(Tries::default()) })
+        .with_broker(broker(), |b| {
+            b.include(fan_fast)
+                .out(Fanned, KafkaEosPublish::new("fan"))
+                .build()
+                .include(fan_slow)
+                .out(Fanned, KafkaEosPublish::new("fan"))
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+    kafka
+        .message(&Order { id: 1 })
+        .to("fan-in")
+        .publish()
+        .await
+        .expect("publish");
+    for output in ["fan-fast-out", "fan-slow-out"] {
+        kafka.published::<Converted>(output).assert_called_once();
+    }
+    tb.shutdown().await.expect("shutdown");
+}
+
 #[subscriber(KafkaTopic::new("unpaired-in").commit(Commit::Transactional("unpaired-1".to_owned())))]
 async fn forget_the_source(
     order: &Order,

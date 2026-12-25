@@ -227,11 +227,6 @@ impl KafkaMessage {
         &self.record.shared().tracker
     }
 
-    /// The partition this record was consumed from, under the name its pipeline enrolls it.
-    pub(crate) fn source_key(&self) -> (Str, i32) {
-        (self.topic_name().clone(), self.partition)
-    }
-
     /// The read position this delivery was pulled in, which an exactly-once pipeline tells it
     /// from a replay of its record by.
     pub(crate) fn read_position(&self) -> Option<ReadPosition> {
