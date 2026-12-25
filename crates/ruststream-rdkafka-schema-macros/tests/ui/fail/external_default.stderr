@@ -3,5 +3,7 @@ error[E0080]: evaluation panicked: `Stock` cannot read subject `inventory-value`
   |
 7 | #[derive(Deserialize, AvroSchema, Schema)]
   |                                   ^^^^^^ evaluation of `_::_` failed here
+8 | #[avro(namespace = "com.acme.inventory")]
+9 | pub struct Stock {
   |
   = note: this error originates in the derive macro `Schema` (in Nightly builds, run with -Z macro-backtrace for more info)
