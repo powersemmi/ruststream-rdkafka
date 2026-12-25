@@ -57,7 +57,7 @@ A plain transactional publisher does not commit the input its service reads, so 
 
 ## Choosing the kind of transaction
 
-| | [exactly-once pipeline](./exactly-once/index.md) | [`per_partition()`](./per-partition.md) |
+| Property | [exactly-once pipeline](./exactly-once/index.md) | [`per_partition()`](./per-partition.md) |
 |---|---|---|
 | transaction | one for all partitions and workers | one per partition |
 | input offsets | committed inside it | committed apart; the service is at-least-once |

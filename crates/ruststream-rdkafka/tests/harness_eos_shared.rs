@@ -265,3 +265,32 @@ async fn one_id_under_different_settings_is_refused_at_startup() {
         assert!(err.contains(PIPELINE) && err.contains(setting), "{err}");
     }
 }
+
+/// A window that stays open for as long as its transaction's work may take could never commit: its
+/// records would be delivered again for ever, so the start is refused.
+#[tokio::test(start_paused = true)]
+async fn an_interval_as_long_as_the_transactions_work_is_refused_at_startup() {
+    let started = |policy: KafkaEosPublish| async {
+        let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+            .on_startup(|()| async { Ok::<_, std::convert::Infallible>(Tried::default()) })
+            .with_broker(broker(), |b| {
+                b.include(left).out(Conversions, policy).build()
+            });
+        TestApp::start(app).await
+    };
+    let policy = KafkaEosPublish::new(PIPELINE).transaction_timeout(Duration::from_secs(10));
+
+    let err = started(policy.clone().commit_interval(Duration::from_secs(9)))
+        .await
+        .map(drop)
+        .expect_err("no window could commit");
+    let err = format!("{err:?}");
+    for named in [PIPELINE, "commit_interval", "transaction_timeout"] {
+        assert!(err.contains(named), "{err}");
+    }
+
+    let tb = started(policy.commit_interval(Duration::from_secs(8)))
+        .await
+        .expect("a shorter interval starts");
+    tb.shutdown().await.expect("shutdown");
+}
