@@ -564,11 +564,24 @@ pub(crate) fn retry(delivery: KafkaMessage, slot: PartitionSlot) {
 ///
 /// A subscription of the pipeline ends the transaction a killed instance left open under the same
 /// id before it waits for its offsets; one left under another id holds the start until the cluster
-/// ends it. Its start then waits for the cluster: by default for the transaction time of the
-/// broker's configuration and 15 seconds more, and at least for a minute. A start that runs out of
-/// it fails, and so does one under a shorter
+/// ends it. A process killed while its producer ran under a derived id (`pipeline-1.r1`) leaves
+/// such a transaction, which a new process does not know by name. Its start waits for the cluster:
+/// by default for the transaction time of the broker's configuration and 15 seconds more, and at
+/// least for a minute. A start that runs out of it fails, and so does one under a shorter
 /// [`assignment_timeout`](crate::KafkaBroker::assignment_timeout): raise that above the
 /// transaction's time, or start again once the transaction has ended.
+///
+/// The id has to be unique per running instance. When the producer is declared dead (fenced by
+/// another instance, or its transaction ran past its time), the next window runs on a new one
+/// under `pipeline-1.r1`, then `.r2`, so a shared id does not keep two instances from both
+/// writing. What protects the pipeline is that its offsets are committed with its consumer
+/// group's membership.
+///
+/// During a rolling restart a new instance takes the id over when it opens its subscription, even
+/// if it then fails to start. The running one goes on under a derived id: its window of that
+/// moment is delivered again, and every input has its result once.
+///
+/// With ACLs the service needs `Write` and `Describe` on the id as a prefix.
 ///
 /// # Examples
 ///
@@ -751,8 +764,9 @@ impl EosPipeline {
         Self { inner }
     }
 
-    /// The pipeline id: the transactional id its producer is fenced by, and the id
-    /// `Commit::Transactional` subscriptions register under.
+    /// The pipeline id: the configured transactional id, and the id `Commit::Transactional`
+    /// subscriptions register under. A producer that replaced a dead one runs under a derived id;
+    /// this keeps returning the configured one.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.inner.id

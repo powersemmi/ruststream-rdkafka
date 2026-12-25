@@ -128,7 +128,7 @@ async fn convert(
 }
 
 /// Asserts that `group` committed every partition of `topic` to its end.
-fn assert_fully_committed(url: &str, group: &str, topic: &str, partitions: i32) {
+pub(crate) fn assert_fully_committed(url: &str, group: &str, topic: &str, partitions: i32) {
     let probe: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", url)
         .set("group.id", group)

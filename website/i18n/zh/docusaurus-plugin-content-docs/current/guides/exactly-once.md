@@ -39,6 +39,7 @@ Kafka 事务让一组记录同时变得可见。
 在 [`begin_transaction`](api:ruststream::TransactionalPublisher::begin_transaction) 和 [`commit`](api:ruststream::TransactionalPublisher::commit) 之间发布的记录同时变得可见。
 [`abort`](api:ruststream::TransactionalPublisher::abort) 丢弃这些记录，所以带空订单行的订单，其第一行永远不会到达读者。
 在打开的事务之外，这个槽位像普通槽位一样发布。
+而在事务开始失败之后、生产者失效时、提交仍在发送记录期间，以及提交或中止尚未得到应答期间，它会[拒绝记录](../components/transactions/index.md#after-a-failure)。
 已有事务打开时再次调用 `begin_transaction` 会报告 [`KafkaError::TransactionBusy`](api:ruststream_rdkafka::KafkaError::TransactionBusy)，没有打开的事务时调用 `commit` 或 `abort` 会报告 [`KafkaError::NoTransaction`](api:ruststream_rdkafka::KafkaError::NoTransaction)。
 
 事务覆盖发布的订单行，不覆盖消费的订单。
@@ -119,7 +120,8 @@ Kafka 事务让一组记录同时变得可见。
 </Tabs>
 
 [`transactional_id`](api:ruststream_rdkafka::KafkaPublish::transactional_id) 把普通策略变成事务性策略。
-一个事务 id 属于一个存活的生产者：以同一 id 启动的第二个生产者会隔离第一个，第一个从此无法提交。
+一个事务 id 属于一个存活的生产者：以同一 id 启动的第二个生产者会隔离第一个。
+第一个随后改用派生 id `enrichment-1.r1` 继续工作，所以共用 id 并不能阻止两个实例同时写入。
 给服务的每个运行实例一个独立的 id，比如取自 pod 的序号。
 
 [`per_partition`](../components/transactions/per-partition.md) 让这个 id 成为基础名：`invoice` 的发布者使用 `invoicing-1-p0`、`invoicing-1-p1` 等 id。
@@ -135,9 +137,14 @@ Kafka 事务让一组记录同时变得可见。
 因此，回复最早也要在处理器返回它之后一个提交间隔才变得可见。
 
 发布失败、提交失败，或者某次投递没有按时结算，都会中止这个窗口。
+窗口的工作时间是事务时限的十分之九，默认为 54 秒。
 已经发出但尚未得到应答的提交不算失败：窗口会先等到应答，再做下一步。
 随后消费者 seek 回最后一次提交的偏移量，整个窗口在新的事务中再处理一遍。
 已提交的输出中，每个回复仍然只出现一次。
+
+进程在请求提交之前被杀掉时，它的事务由集群处理：回复保持不可见，偏移量不动，订单会被再读一遍。
+关闭时，处理器可能要在一个尚未得到应答的提交后面等待，最长到事务时限，[`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) 可以缩短这个等待。
+Kubernetes 默认在 `SIGTERM` 之后 30 秒杀掉 Pod，在这条流水线下，这不会造成任何丢失或重复。
 
 处理器返回的 `retry()` 会让它的记录立即回来。
 如果这条记录已经向窗口发布过，整个窗口会随它一起回来：窗口中止，并重新处理一遍。

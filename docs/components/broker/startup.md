@@ -22,6 +22,15 @@ A new group waits the coordinator's `group.initial.rebalance.delay.ms`, three se
 A group that still holds a member which left without a word waits until that member's `session.timeout.ms` expires, 45 seconds by default.
 A subscription that names its partitions with [`KafkaPartitions`](../subscriptions/kafka-partitions.md) joins no group and does not wait for one.
 
+An exactly-once subscription may have to wait longer.
+A process killed inside a transaction can leave it holding the group's committed offsets until the cluster ends it.
+A subscription ends what was left under its pipeline's id, and waits for what was left under a derived one.
+With no `assignment_timeout` set, a [`Commit::Transactional`](../transactions/exactly-once/index.md) subscription whose offsets go unanswered waits for the transaction's time and 15 seconds more, and at least 60 seconds.
+The time is the `transaction.timeout.ms` of the broker's producer configuration, one minute by default, so the wait is 75 seconds.
+An `assignment_timeout` you set is kept as it is.
+A start that runs out of time fails with an error that names two ways out: raise `assignment_timeout` above the transaction's time, or start again once the transaction has ended.
+Set it yourself also when the pipeline's `transaction_timeout` is longer than the broker's, or the cluster looks for expired transactions less often than every 10 seconds.
+
 While a partition's leader moves, the cluster does not say where the partition starts: a fresh topic is still electing its leaders, or a broker is restarting.
 Opening a subscription of either kind asks again until the leader answers, within the same `assignment_timeout`.
 

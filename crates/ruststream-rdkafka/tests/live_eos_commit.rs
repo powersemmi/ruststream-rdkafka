@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ use ruststream_rdkafka::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::task;
 use tokio::time::timeout;
 
@@ -65,6 +66,12 @@ pub(crate) enum Fault {
     /// Never answers a commit, for the process that sent it to be killed. `applied` says whether
     /// the coordinator got the first one.
     Abandon { applied: bool },
+    /// Keeps every `EndTxn` of one kind, commits or aborts, from the coordinator until the test
+    /// releases them.
+    Gate { commit: bool },
+    /// Keeps the produce requests carrying this payload from the leader until the test releases
+    /// them, while every other request goes on.
+    Delay { payload: &'static str },
 }
 
 /// A TCP proxy in front of the cluster: it advertises itself in place of the broker's port and
@@ -79,6 +86,13 @@ pub(crate) struct Proxy {
     /// Keeps the group's offsets from being read once the producer is fenced.
     mute_offsets: AtomicBool,
     offset_requests: AtomicU64,
+    /// The requests [`Fault::Gate`] holds, and whether it let go of them.
+    pub(crate) held: AtomicU64,
+    gate: (Mutex<bool>, Condvar),
+    /// Told when [`Fault::Delay`] holds a request.
+    pub(crate) holding: Notify,
+    /// Told when the pipeline's replacement is initialized.
+    pub(crate) replacing: Notify,
 }
 
 /// What becomes of one client request.
@@ -86,6 +100,8 @@ enum Verdict {
     Forward,
     Answer(Vec<u8>),
     Swallow,
+    /// Sends it on once the test releases it, past the requests that follow.
+    Later,
     /// Sends it on or not, then cuts the connection so its answer never arrives.
     Cut {
         forward: bool,
@@ -107,6 +123,10 @@ impl Proxy {
             pipeline: pipeline.to_owned(),
             mute_offsets: AtomicBool::new(false),
             offset_requests: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            gate: (Mutex::new(false), Condvar::new()),
+            holding: Notify::new(),
+            replacing: Notify::new(),
         });
         let (shared, backend) = (Arc::clone(&proxy), backend.to_owned());
         let advertised = |port: u16| [host.as_bytes(), &i32::from(port).to_be_bytes()].concat();
@@ -147,12 +167,22 @@ impl Proxy {
                 .unwrap_or_else(PoisonError::into_inner)
                 .shutdown(Shutdown::Both);
         });
-        let (mut from_client, mut to_server) = (client, server);
+        let mut from_client = client;
+        let to_server = Arc::new(Mutex::new(server));
         thread::spawn(move || {
             while let Ok(frame) = read_frame(&mut from_client) {
                 let (forward, last) = match self.intercept(&frame) {
                     Verdict::Forward => (true, false),
                     Verdict::Swallow => (false, false),
+                    Verdict::Later => {
+                        let (proxy, to_server) = (Arc::clone(&self), Arc::clone(&to_server));
+                        let frame = frame.clone();
+                        thread::spawn(move || {
+                            proxy.hold();
+                            let _ = write_frame(&to_server, &frame);
+                        });
+                        (false, false)
+                    }
                     Verdict::Answer(answer) => {
                         if write_frame(&to_client, &answer).is_err() {
                             break;
@@ -164,15 +194,7 @@ impl Proxy {
                         (forward, true)
                     }
                 };
-                let len = u32::try_from(frame.len())
-                    .expect("frame length")
-                    .to_be_bytes();
-                if forward
-                    && to_server
-                        .write_all(&len)
-                        .and_then(|()| to_server.write_all(&frame))
-                        .is_err()
-                {
+                if forward && write_frame(&to_server, &frame).is_err() {
                     break;
                 }
                 if last {
@@ -182,12 +204,17 @@ impl Proxy {
                     break;
                 }
             }
-            let _ = to_server.shutdown(Shutdown::Both);
+            let _ = to_server
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shutdown(Shutdown::Both);
         });
     }
 
     /// Applies the fault to one request.
     fn intercept(&self, request: &[u8]) -> Verdict {
+        const PRODUCE: i16 = 0;
+        const INIT_PRODUCER_ID: i16 = 22;
         const END_TXN: i16 = 26;
         const OFFSET_FETCH: i16 = 9;
         let api = i16::from_be_bytes([request[0], request[1]]);
@@ -197,7 +224,27 @@ impl Proxy {
             self.offset_requests.fetch_add(1, Ordering::SeqCst);
             return Verdict::Swallow;
         }
-        if api != END_TXN || request[request.len() - if version >= 3 { 2 } else { 1 }] == 0 {
+        let carries = |bytes: &[u8]| request.windows(bytes.len()).any(|at| at == bytes);
+        if api == INIT_PRODUCER_ID && carries(format!("{}.r", self.pipeline).as_bytes()) {
+            self.replacing.notify_one();
+        }
+        if api == PRODUCE
+            && let Fault::Delay { payload } = self.fault
+            && !*self.gate.0.lock().expect("gate")
+            && carries(payload.as_bytes())
+        {
+            return Verdict::Later;
+        }
+        let commit =
+            api == END_TXN && request[request.len() - if version >= 3 { 2 } else { 1 }] != 0;
+        if api == END_TXN
+            && let Fault::Gate { commit: gated } = self.fault
+            && gated == commit
+        {
+            self.hold();
+            return Verdict::Forward;
+        }
+        if !commit {
             return Verdict::Forward;
         }
         let earlier = self.commits.fetch_add(1, Ordering::Relaxed);
@@ -244,12 +291,35 @@ impl Proxy {
                 Verdict::Forward
             }
             Fault::Abandon { .. } => Verdict::Swallow,
-            Fault::Refuse | Fault::Lose { .. } | Fault::LoseAndMute => Verdict::Forward,
+            Fault::Delay { .. }
+            | Fault::Gate { .. }
+            | Fault::Refuse
+            | Fault::Lose { .. }
+            | Fault::LoseAndMute => Verdict::Forward,
         }
     }
 
+    /// Waits for [`Self::release`].
+    fn hold(&self) {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        self.holding.notify_one();
+        let (open, opened) = &self.gate;
+        drop(
+            opened
+                .wait_while(open.lock().expect("gate"), |open| !*open)
+                .expect("gate"),
+        );
+    }
+
+    /// Lets the gated requests through, and every later one.
+    pub(crate) fn release(&self) {
+        let (open, opened) = &self.gate;
+        *open.lock().expect("gate") = true;
+        opened.notify_all();
+    }
+
     /// Takes the pipeline's transactional id over, as a second instance of the service would.
-    fn fence(&self) {
+    pub(crate) fn fence(&self) {
         let successor: BaseProducer = ClientConfig::new()
             .set("bootstrap.servers", &self.backend)
             .set("transactional.id", &self.pipeline)
@@ -310,6 +380,8 @@ pub(crate) struct Forwarded;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Script {
     Forward,
+    /// Answers `retry()` to the first delivery of the second record, after publishing for it.
+    RetryOnce,
     /// Seeks back to the first record while it handles the second one.
     SeekBack,
     /// Seeks back, and answers `retry()` to the replay of the second record.
@@ -363,6 +435,13 @@ pub(crate) async fn forward(
         refusals.push(format!("{err:?}"));
         drop(refusals);
         return HandlerOutcome::retry();
+    }
+    if state.script == Script::RetryOnce {
+        return if chunk.id == 1 && earlier == 0 {
+            HandlerOutcome::retry()
+        } else {
+            HandlerOutcome::ack()
+        };
     }
     if chunk.id == 1 && state.script != Script::Forward {
         if earlier == 0 && seeker.seek(KafkaPosition::offset(0, 0)).await.is_err() {
@@ -775,7 +854,8 @@ async fn a_lost_answer_of_an_applied_commit_delivers_nothing_again() {
     }
 }
 
-/// The same with the commit never applied: nothing is out, and the window is delivered again.
+/// The same with the commit never applied: the window is delivered again, and each result is
+/// there once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_commit_is_delivered_again() {
     let Some(url) = live::url("KAFKA_TEST_URL") else {
@@ -792,18 +872,11 @@ async fn a_lost_commit_is_delivered_again() {
         Duration::from_secs(60),
     )
     .await;
-    assert_eq!(outcome.ids, [0_u64; 0]);
-    assert_ne!(outcome.committed, Offset::Offset(3));
+    // The dead producer is followed by one under a derived id, which takes the replay.
+    assert_eq!(outcome.ids, [0, 1, 2]);
+    assert_eq!(outcome.committed, Offset::Offset(3));
     let firsts = outcome.delivered.iter().filter(|seen| **seen == 0).count();
-    println!("deliveries to the dead publisher: {firsts}");
-    assert!(
-        firsts > 1,
-        "{:?}",
-        &outcome.delivered[..outcome.delivered.len().min(16)]
-    );
-    // The handler answers `retry()`, and each try waits for the dead publisher's pause: about one
-    // delivery a second for as long as the output is watched.
-    assert!(firsts < 40, "{firsts} deliveries of one record");
+    assert_eq!(firsts, 2, "{:?}", outcome.delivered);
 }
 
 /// How long a service whose commit or whose question about it is unanswered may take to stop.
@@ -919,7 +992,8 @@ async fn a_lost_replay_at_an_offset_already_committed_is_delivered_again() {
         return;
     };
     let outcome = lose_the_commit_of_a_replay(&url, false).await;
-    assert_eq!(outcome.ids, [0]);
-    assert!(outcome.delivered.len() > 2, "{}", outcome.delivered.len());
+    // The first output and the replayed one, which the replaced producer commits.
+    assert_eq!(outcome.ids, [0, 0]);
+    assert_eq!(outcome.delivered, [0, 0, 0]);
     assert_eq!(outcome.committed, Offset::Offset(1));
 }

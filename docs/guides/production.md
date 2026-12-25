@@ -41,7 +41,7 @@ The broker has timeouts of its own:
 
 - [`connect_timeout`](../components/broker/startup.md) bounds the check that the cluster is reachable at startup.
 - [`flush_timeout`](../components/broker/shutdown.md) bounds the flush of unsent records at shutdown.
-- [`assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout) bounds how long startup waits for the group to assign a subscription its partitions.
+- [`assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout) bounds how long startup waits for the group to assign a subscription its partitions; [startup](../components/broker/startup.md) says what an exactly-once subscription waits for by default.
 
 ## The service
 

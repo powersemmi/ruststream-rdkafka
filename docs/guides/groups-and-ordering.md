@@ -77,7 +77,7 @@ That is the case on its first run and after retention deleted its offset.
 [`Assignment`](../components/subscriptions/assignment.md) picks how the group shares partitions among its members.
 `CooperativeSticky` moves only the partitions that change owner when a member joins or leaves, so the others keep running.
 
-Startup waits until the group has assigned this member its partitions, up to [`assignment_timeout`](../components/broker/startup.md) (60 seconds by default).
+Startup waits until the group has assigned this member its partitions, up to [`assignment_timeout`](../components/broker/startup.md) (60 seconds by default; an exactly-once subscription [may wait longer](../components/broker/startup.md)).
 After that, every record published to the topic reaches the subscription.
 Give each subscription of a service its own group.
 Two subscriptions of different topics in one group rebalance each other: when the second joins, the first loses its partitions for a moment.

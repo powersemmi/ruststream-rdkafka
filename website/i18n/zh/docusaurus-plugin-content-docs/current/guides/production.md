@@ -42,7 +42,7 @@ Broker 有自己的超时：
 
 - [`connect_timeout`](../components/broker/startup.md) 限制启动时检查集群是否可达的时间。
 - [`flush_timeout`](../components/broker/shutdown.md) 限制关闭时刷出未发送记录的时间。
-- [`assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout) 限制启动时等待组为订阅分配分区的时间。
+- [`assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout) 限制启动时等待组为订阅分配分区的时间；精确一次订阅默认等待多久，见[启动](../components/broker/startup.md)。
 
 ## 服务 {/* #the-service */}
 

@@ -33,6 +33,39 @@ fn recover(cluster: &Cluster) {
     stall(cluster, Duration::ZERO);
 }
 
+/// A broker whose producer queue holds one record, which stays in it for `linger`.
+// A test runs on one task, and the mock cluster is not `Sync`.
+#[allow(clippy::future_not_send)]
+async fn with_one_record_queue(cluster: &Cluster, linger: &str) -> ConnectedKafkaBroker {
+    KafkaBroker::new([cluster.bootstrap_servers()])
+        .producer_config("queue.buffering.max.messages", "1")
+        .producer_config("linger.ms", linger)
+        .connect()
+        .await
+        .expect("connect")
+}
+
+/// A publisher that waits `queue_timeout` for room in the producer queue.
+async fn waiting_publisher(
+    broker: &ConnectedKafkaBroker,
+    id: &str,
+    queue_timeout: Duration,
+) -> KafkaTransactionalPublisher {
+    broker
+        .transactional_publisher(
+            KafkaPublish::default()
+                .queue_timeout(queue_timeout)
+                .transactional_id(id)
+                .transaction_timeout(Duration::from_secs(10)),
+        )
+        .await
+        .expect("transactional publisher")
+}
+
+fn record(payload: &[u8]) -> OutgoingMessage<'_> {
+    OutgoingMessage::new(TOPIC, payload)
+}
+
 async fn connected(bootstrap: String) -> ConnectedKafkaBroker {
     KafkaBroker::new([bootstrap])
         .connect()
@@ -223,7 +256,7 @@ async fn a_flush_outlasting_the_work_time_is_aborted_before_the_transaction_ends
 /// A commit the client cannot recover from closes the transaction, and every later begin reports
 /// why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fatal_commit_leaves_a_dead_publisher() {
+async fn a_fatal_commit_leaves_the_publisher_dead_until_a_replacement_works() {
     let cluster = cluster();
     let broker = connected(cluster.bootstrap_servers()).await;
     let publisher = publisher(&broker, "fatal", Duration::from_secs(10)).await;
@@ -234,6 +267,7 @@ async fn a_fatal_commit_leaves_a_dead_publisher() {
     );
 
     publisher.commit().await.expect_err("refused for good");
+    refuse_replacements(&cluster, 2);
 
     let again = publisher.commit().await;
     assert!(
@@ -249,9 +283,19 @@ async fn a_fatal_commit_leaves_a_dead_publisher() {
         matches!(refused, Err(KafkaError::NoTransaction { .. })),
         "{refused:?}"
     );
+    publisher.begin_transaction().await.expect("replaced");
+    publisher.commit().await.expect("commit");
 }
 
-/// A publisher whose commit was refused for good.
+/// Makes the cluster refuse the next `count` producers that replace a dead one.
+fn refuse_replacements(cluster: &Cluster, count: usize) {
+    cluster.request_errors(
+        RDKafkaApiKey::InitProducerId,
+        &vec![RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED; count],
+    );
+}
+
+/// A publisher whose commit was refused for good, and which no replacement follows.
 // The test awaits it on its own task, and the mock cluster's handle is not `Sync`.
 #[allow(clippy::future_not_send)]
 async fn dead(broker: &ConnectedKafkaBroker, cluster: &Cluster) -> KafkaTransactionalPublisher {
@@ -262,6 +306,7 @@ async fn dead(broker: &ConnectedKafkaBroker, cluster: &Cluster) -> KafkaTransact
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
     );
     publisher.commit().await.expect_err("refused for good");
+    refuse_replacements(cluster, 8);
     publisher
 }
 
@@ -343,6 +388,54 @@ async fn shutdown_ends_a_commit_that_is_being_resumed() {
     recover(&cluster);
 }
 
+/// A replacement answered later than one call waits goes on in the next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_answered_late_goes_through() {
+    let cluster = cluster();
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "slow-replacement", Duration::from_secs(20)).await;
+    begin_and_publish(&publisher).await;
+    cluster.request_errors(
+        RDKafkaApiKey::EndTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
+    );
+    publisher.commit().await.expect_err("refused for good");
+
+    stall(&cluster, Duration::from_millis(1500));
+    publisher.begin_transaction().await.expect("replaced");
+    recover(&cluster);
+    publisher.commit().await.expect("commit");
+}
+
+/// Shutdown ends a replacement the cluster does not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_ends_a_replacement() {
+    let cluster = cluster();
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "replacing", Duration::from_secs(10)).await;
+    begin_and_publish(&publisher).await;
+    cluster.request_errors(
+        RDKafkaApiKey::EndTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
+    );
+    publisher.commit().await.expect_err("refused for good");
+
+    stall(&cluster, Duration::from_secs(30));
+    let mut begin = pin!(publisher.begin_transaction());
+    timeout(Duration::from_millis(1500), &mut begin)
+        .await
+        .expect_err("the cluster does not answer");
+    broker.shutdown().await.expect("shutdown");
+    let outcome = timeout(Duration::from_secs(2), begin)
+        .await
+        .expect("the replacement ends with the shutdown");
+    assert!(
+        matches!(outcome, Err(KafkaError::Closed { .. })),
+        "{outcome:?}"
+    );
+    recover(&cluster);
+}
+
 /// Commits, shuts the broker down `after` the commit started, and returns what the commit
 /// answered, which has to happen soon after the shutdown.
 async fn shut_down_during_commit(
@@ -358,4 +451,76 @@ async fn shut_down_during_commit(
     timeout(Duration::from_secs(2), commit)
         .await
         .expect("the commit ends with the shutdown")
+}
+
+/// A record that finds the producer queue full is queued once there is room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_is_waited_for() {
+    let cluster = cluster();
+    let broker = with_one_record_queue(&cluster, "300").await;
+    let publisher = waiting_publisher(&broker, "waited", Duration::from_secs(10)).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    let mut first = pin!(publisher.publish(record(b"first"), None));
+    assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
+    publisher
+        .publish(record(b"second"), None)
+        .await
+        .expect("queued after the first one left");
+
+    first.await.expect("delivered");
+    publisher.commit().await.expect("commit");
+}
+
+/// A queue that stays full for the whole `queue_timeout` hands the record back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_full_past_the_queue_timeout_refuses_the_record() {
+    let cluster = cluster();
+    let broker = with_one_record_queue(&cluster, "5000").await;
+    let publisher = waiting_publisher(&broker, "full", Duration::from_millis(300)).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    let mut first = pin!(publisher.publish(record(b"first"), None));
+    assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
+    let asked = Instant::now();
+    let refused = publisher
+        .publish(record(b"second"), None)
+        .await
+        .expect_err("no room");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        asked.elapsed()
+    );
+    let (error, returned) = refused.into_parts();
+    assert!(error.to_string().contains("QueueFull"), "{error}");
+    assert_eq!(returned.expect("handed back").payload(), b"second");
+}
+
+/// A record still waiting for room when its transaction ends goes into no other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_waiting_for_room_does_not_join_the_next_transaction() {
+    let cluster = cluster();
+    let broker = with_one_record_queue(&cluster, "5000").await;
+    let publisher = waiting_publisher(&broker, "ended", Duration::from_secs(10)).await;
+    publisher.begin_transaction().await.expect("begin");
+    let mut first = pin!(publisher.publish(record(b"first"), None));
+    assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
+    let mut waiting = pin!(publisher.publish(record(b"waiting"), None));
+    assert!(timeout(Duration::ZERO, waiting.as_mut()).await.is_err());
+
+    publisher.abort().await.expect("abort");
+    publisher.begin_transaction().await.expect("begin the next");
+    first.await.expect_err("aborted with its transaction");
+    let refused = timeout(Duration::from_secs(15), waiting)
+        .await
+        .expect("answered")
+        .expect_err("its transaction is over");
+    let (error, returned) = refused.into_parts();
+    assert!(
+        matches!(error, KafkaError::NoTransaction { .. }),
+        "{error:?}"
+    );
+    assert_eq!(returned.expect("handed back").payload(), b"waiting");
+    publisher.abort().await.expect("abort the next");
 }

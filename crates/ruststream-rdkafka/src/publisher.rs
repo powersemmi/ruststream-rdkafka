@@ -10,15 +10,19 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, ready};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant as StdInstant};
 
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::ConsumerGroupMetadata;
-use rdkafka::error::KafkaError as ClientError;
-use rdkafka::producer::{BaseProducer, FutureProducer, FutureRecord, Producer as _};
+use rdkafka::error::{KafkaError as ClientError, RDKafkaErrorCode};
+use rdkafka::message::OwnedHeaders;
+use rdkafka::producer::future_producer::OwnedDeliveryResult;
+use rdkafka::producer::{
+    BaseProducer, DeliveryFuture, FutureProducer, FutureRecord, Producer as _,
+};
 use rdkafka::util::Timeout;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -29,7 +33,7 @@ use ruststream::{
 };
 use tokio::sync::OnceCell;
 use tokio::task;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tracing::{error, warn};
 
 #[cfg(feature = "testing")]
@@ -43,8 +47,9 @@ use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, ProducerId, create_offline};
 
-/// The longest one commit or abort call blocks. One that is not answered by then is made again,
-/// which resumes it, until its time is over or the broker handle is closed.
+/// The longest one commit, abort or replacement's initialization call blocks. One that is not
+/// answered by then is made again, which resumes it, until its time is over or the broker handle
+/// is closed.
 pub(crate) const CALL_SLICE: Duration = Duration::from_secs(1);
 /// How long a dead publisher holds back the caller of `begin_transaction`.
 const DEAD_PAUSE: Duration = Duration::from_secs(1);
@@ -303,10 +308,16 @@ impl KafkaPublish {
     /// Turns this into a transactional publish policy fenced by `id` (Kafka's
     /// `transactional.id`).
     ///
-    /// The id must be stable and unique per concurrent producer: Kafka uses it to fence
-    /// zombies, so two live producers sharing an id abort each other. Pair distinct policies
-    /// for concurrent transactional flows, or take one publisher per source partition with
-    /// [`KafkaTransactionalPublish::per_partition`].
+    /// The id is unique per running instance. A producer that initializes it aborts the previous
+    /// holder's open transaction and fences that producer. The fenced publisher goes on under a
+    /// derived id (see [`KafkaTransactionalPublisher`]), so a shared id does not keep two
+    /// instances from both writing. For concurrent transactional flows pair distinct policies, or
+    /// take one publisher per source partition with [`KafkaTransactionalPublish::per_partition`].
+    ///
+    /// A plain transactional publisher does not commit the input its service reads, so that
+    /// service is at-least-once. The exactly-once pipeline commits its offsets with the consumer
+    /// group's membership, which protects it. With ACLs the service needs `Write` and `Describe`
+    /// on the id as a prefix, for the derived ids.
     ///
     /// # Examples
     ///
@@ -495,6 +506,37 @@ pub(crate) fn refused(error: KafkaError, msg: OutgoingMessage<'_>) -> KafkaOutco
     Err(PublishMessageError::with_message(error, msg))
 }
 
+/// The pause between two tries at a full producer queue, the client's own.
+const QUEUE_FULL_PAUSE: Duration = Duration::from_millis(100);
+
+/// The record librdkafka is handed for `msg`, with the key and headers split off it.
+fn future_record<'a>(
+    msg: &'a OutgoingMessage<'_>,
+    key: Option<&'a [u8]>,
+    headers: Option<OwnedHeaders>,
+    options: Option<&KafkaOptions>,
+) -> FutureRecord<'a, [u8], [u8]> {
+    let mut record = FutureRecord::<[u8], [u8]>::to(msg.name()).payload(msg.payload());
+    if let Some(key) = key {
+        record = record.key(key);
+    }
+    if let Some(partition) = options.and_then(|options| options.partition_setting()) {
+        // An explicit partition wins over the partitioner and the record key.
+        record = record.partition(partition);
+    }
+    if let Some(headers) = headers {
+        record = record.headers(headers);
+    }
+    record
+}
+
+/// What a delivery report says of the record.
+fn delivered(report: OwnedDeliveryResult) -> Result<(), KafkaError> {
+    report
+        .map(|_delivery| ())
+        .map_err(|(err, _record)| KafkaError::publish(err))
+}
+
 /// Sends one record through `producer` and awaits its delivery report.
 async fn send_via<'msg>(
     producer: &FutureProducer,
@@ -504,24 +546,26 @@ async fn send_via<'msg>(
 ) -> KafkaOutcome<'msg> {
     let sent = {
         let parts = convert::headers_for_publish(msg.headers());
-        let mut record = FutureRecord::<[u8], [u8]>::to(msg.name()).payload(msg.payload());
-        if let Some(key) = &parts.key {
-            record = record.key(key.as_ref());
-        }
-        if let Some(partition) = options.and_then(|options| options.partition_setting()) {
-            // An explicit partition wins over the partitioner and the record key.
-            record = record.partition(partition);
-        }
-        if let Some(headers) = parts.headers {
-            record = record.headers(headers);
-        }
+        let record = future_record(&msg, parts.key.as_deref(), parts.headers, options);
         let queue_timeout = queue_timeout.map_or(Timeout::Never, Timeout::After);
         producer.send(record, queue_timeout).await
     };
-    match sent {
-        Ok(_delivery) => Ok(()),
-        Err((err, _record)) => refused(KafkaError::publish(err), msg),
+    match delivered(sent) {
+        Ok(()) => Ok(()),
+        Err(error) => refused(error, msg),
     }
+}
+
+/// What one try at queuing a record into the open transaction found.
+enum Attempt<'a> {
+    /// No transaction was begun, or the last one settled.
+    Idle,
+    /// The record is in the producer's queue.
+    Queued(DeliveryFuture),
+    /// The producer's queue is full, and the record comes back.
+    Full(FutureRecord<'a, [u8], [u8]>),
+    /// The record was answered at once: refused, or written by the in-process cluster.
+    Answered(Result<(), KafkaError>),
 }
 
 impl Publisher for KafkaPublisher {
@@ -588,6 +632,10 @@ fn produce_in_process(
 /// Pairing it is where Kafka does the real work: the transactional producer is created and its
 /// transactions initialized (the call that fences earlier producers with the same id), so a
 /// misconfigured transactional id fails at startup rather than at the first transaction.
+///
+/// During a rolling restart a new instance therefore takes the id over as it starts, even if it
+/// then fails to start. The running one goes on under a derived id from its next transaction;
+/// the one open at that moment fails.
 ///
 /// # Examples
 ///
@@ -684,6 +732,10 @@ impl KafkaTransactionalPublish {
     /// Turns this into a per-partition policy: the id becomes the base of one transactional id
     /// per source partition (`"{base}-p{partition}"`), pairing into
     /// [`TransactionalPartitions`].
+    ///
+    /// Each partition is isolated in a transaction of its own, and the same partition is always
+    /// handed the same publisher. A lane whose producer dies goes on under a derived id; what a
+    /// rebalance allows is said on [`TransactionalPartitions`].
     ///
     /// # Examples
     ///
@@ -931,6 +983,7 @@ pub(crate) fn transaction_time(config: &ClientConfig) -> Result<Duration, KafkaE
 /// under the `testing` feature, a producer id paired with the in-process cluster.
 ///
 /// Without the feature there is one variant, so the type is the producer itself.
+#[derive(Clone)]
 enum TxProducer {
     Kafka(FutureProducer),
     #[cfg(feature = "testing")]
@@ -943,9 +996,28 @@ enum TxProducer {
 #[cfg(not(feature = "testing"))]
 const _: () = assert!(size_of::<TxProducer>() == size_of::<FutureProducer>());
 
+/// The producer in use and where its transaction stands: one lock, so that a publish takes both
+/// at once.
+///
+/// A record is queued while a reader of this lock sees the transaction open, so it cannot slip in
+/// after a commit was asked for. Readers, the publishes, copy their payloads side by side; a state
+/// change waits for them.
+struct Current {
+    state: TxState,
+    producer: TxProducer,
+}
+
+/// What the blocking calls on the producer leave behind, one at a time.
+#[derive(Default)]
+struct Calls {
+    /// The last transaction a commit or abort ended: its begin, and whether it committed.
+    ended: Option<(Instant, bool)>,
+    /// How many times the producer was replaced, which numbers the derived id in use.
+    replaced: u32,
+}
+
 struct TxInner {
     state: Arc<ConnState>,
-    producer: TxProducer,
     queue_timeout: Option<Duration>,
     /// `transaction.timeout.ms` in force: the cluster's limit on one transaction, and the limit
     /// of every call about one.
@@ -954,11 +1026,10 @@ struct TxInner {
     /// Where the transaction stands. Interleaving `publish` with
     /// `begin_transaction`/`commit` from concurrent tasks is not supported: which side of the
     /// transaction boundary a concurrent publish lands on would be a race either way.
-    transaction: Mutex<TxState>,
-    /// Held across a blocking commit or abort call, so that a second caller waits for the first
-    /// instead of colliding with it. Records the last transaction such a call ended: its begin,
-    /// and whether it committed.
-    ended: Mutex<Option<(Instant, bool)>>,
+    transaction: RwLock<Current>,
+    /// Held across a blocking commit, abort or replacement, so that a second caller waits for the
+    /// first instead of colliding with it.
+    calls: Mutex<Calls>,
 }
 
 /// Where a publisher's transaction stands.
@@ -1006,12 +1077,13 @@ enum Sent {
     Abort,
 }
 
-/// The producer a publish goes through.
-enum Route {
-    /// The broker's shared plain producer.
-    Plain,
-    /// The transactional producer, into its open transaction.
-    Transaction,
+/// What an attempt to open a transaction found.
+enum Next {
+    Opened,
+    /// An end of the transaction begun at this instant is not answered.
+    Settle(Sent, Instant),
+    /// The producer is dead, and to be replaced.
+    Replace(Cause),
 }
 
 /// What the client says a failed commit or abort leaves to do.
@@ -1037,10 +1109,16 @@ impl Failure {
 }
 
 impl TxInner {
-    fn transaction(&self) -> MutexGuard<'_, TxState> {
+    fn transaction(&self) -> RwLockWriteGuard<'_, Current> {
         self.transaction
-            .lock()
-            .expect("transaction state mutex poisoned")
+            .write()
+            .expect("transaction state lock poisoned")
+    }
+
+    fn current(&self) -> RwLockReadGuard<'_, Current> {
+        self.transaction
+            .read()
+            .expect("transaction state lock poisoned")
     }
 
     fn no_transaction(&self) -> KafkaError {
@@ -1049,19 +1127,108 @@ impl TxInner {
         }
     }
 
-    /// Leaves the publisher dead. The one place that says so in the log: what follows on it is
+    fn calls(&self) -> MutexGuard<'_, Calls> {
+        self.calls.lock().expect("transaction call mutex poisoned")
+    }
+
+    /// The transactional id of the producer in use once it was replaced `replaced` times.
+    fn id_after(&self, replaced: u32) -> String {
+        match replaced {
+            0 => self.id.clone(),
+            _ => format!("{}.r{replaced}", self.id),
+        }
+    }
+
+    /// Leaves the producer dead. The one place that says so in the log: what follows on it is
     /// only the callers' own retries.
-    fn die(&self, transaction: &mut TxState, cause: Cause, commit_in_doubt: bool) {
+    fn die(&self, transaction: &mut Current, cause: Cause, commit_in_doubt: bool) {
         error!(
             target: "ruststream_rdkafka",
             transactional_id = %self.id,
             error = %cause.error(),
-            "the transactional publisher is dead: every later transaction on it is refused",
+            "the transactional producer is dead: the next begin_transaction replaces it",
         );
-        *transaction = TxState::Dead {
+        transaction.state = TxState::Dead {
             cause,
             commit_in_doubt,
         };
+    }
+
+    /// Gives a dead publisher a new producer under the next derived id, and drops the dead one.
+    /// A second caller waits here and finds the work done. A failure leaves the publisher dead and
+    /// the number unused, for the next begin. Blocks (the new producer is initialized, and the
+    /// dead one flushes as it drops), so it runs on the blocking pool.
+    // The lock is held across the calls on purpose: it is what keeps the replacement single.
+    #[allow(clippy::significant_drop_tightening)]
+    fn replace(&self) -> Result<(), KafkaError> {
+        let mut calls = self.calls();
+        let (dead, cause) = match &*self.current() {
+            Current {
+                state: TxState::Dead { cause, .. },
+                producer,
+            } => (producer.clone(), cause.clone()),
+            _ => return Ok(()),
+        };
+        self.state.ensure_open(&self.id)?;
+        let next = calls.replaced + 1;
+        let new_id = self.id_after(next);
+        let producer = self.successor(&dead, &new_id)?;
+        {
+            let mut transaction = self.transaction();
+            transaction.producer = producer;
+            transaction.state = TxState::Idle;
+        }
+        let old_id = self.id_after(calls.replaced);
+        calls.replaced = next;
+        drop(calls);
+        warn!(
+            target: "ruststream_rdkafka",
+            old_transactional_id = %old_id,
+            transactional_id = %new_id,
+            cause = %cause.error(),
+            "the dead transactional producer is replaced",
+        );
+        drop(dead);
+        Ok(())
+    }
+
+    /// Creates and initializes a producer under `id`, of the same kind as `dead`.
+    fn successor(&self, dead: &TxProducer, id: &str) -> Result<TxProducer, KafkaError> {
+        match dead {
+            TxProducer::Kafka(_) => {
+                let mut config = self.state.producer_config().clone();
+                config.set("transactional.id", id);
+                config.set(
+                    "transaction.timeout.ms",
+                    self.transaction_time.as_millis().to_string(),
+                );
+                let producer: FutureProducer = config.create().map_err(KafkaError::publish)?;
+                self.initialize(&producer)?;
+                Ok(TxProducer::Kafka(producer))
+            }
+            #[cfg(feature = "testing")]
+            TxProducer::InProcess { cluster, .. } => Ok(TxProducer::InProcess {
+                id: cluster.init_transactions(id, self.transaction_time),
+                cluster: Arc::clone(cluster),
+            }),
+        }
+    }
+
+    /// Initializes a replacement within one transaction's time, in calls of [`CALL_SLICE`] so
+    /// that a closed broker ends the wait. Blocks.
+    fn initialize(&self, producer: &FutureProducer) -> Result<(), KafkaError> {
+        let deadline = Instant::now() + self.transaction_time;
+        loop {
+            self.state.ensure_open(&self.id)?;
+            let turn = Instant::now();
+            let Err(err) = producer.init_transactions(CALL_SLICE) else {
+                return Ok(());
+            };
+            if !matches!(Failure::of(&err), Failure::Unanswered) || Instant::now() >= deadline {
+                return Err(KafkaError::publish(err));
+            }
+            pace(turn);
+        }
     }
 
     fn unknown(&self) -> KafkaError {
@@ -1093,14 +1260,14 @@ impl TxInner {
         since: Instant,
         deadline: Instant,
     ) -> Result<(), KafkaError> {
-        let mut ended = self.ended.lock().expect("transaction call mutex poisoned");
+        let mut calls = self.calls();
         let sent = {
             let mut transaction = self.transaction();
-            match *transaction {
+            match transaction.state {
                 TxState::Flushing(current) if current == since => {
                     // With no commit sent there is nothing to settle before an abort.
                     if asked == Sent::Abort {
-                        *transaction = TxState::Unresolved { sent: asked, since };
+                        transaction.state = TxState::Unresolved { sent: asked, since };
                     }
                     Some(asked)
                 }
@@ -1113,7 +1280,7 @@ impl TxInner {
         };
         let Some(sent) = sent else {
             // Another call ended it while this one waited for the lock.
-            return match (asked, *ended == Some((since, true))) {
+            return match (asked, calls.ended == Some((since, true))) {
                 (Sent::Commit, true) | (Sent::Abort, false) => Ok(()),
                 (Sent::Abort, true) => Err(self.went_through()),
                 (Sent::Commit, false) => Err(self.no_transaction()),
@@ -1124,11 +1291,11 @@ impl TxInner {
             Sent::Abort => self.send_abort(producer, deadline),
         };
         let unanswered = matches!(
-            *self.transaction(),
+            self.current().state,
             TxState::Flushing(_) | TxState::Unresolved { .. }
         );
         if !unanswered {
-            *ended = Some((since, sent == Sent::Commit && result.is_ok()));
+            calls.ended = Some((since, sent == Sent::Commit && result.is_ok()));
         }
         match (asked, sent) {
             (Sent::Abort, Sent::Commit) if !unanswered => match result {
@@ -1150,9 +1317,9 @@ impl TxInner {
     ) -> Result<(), KafkaError> {
         // Only the first call of a transaction gets here with its records unflushed: a flush
         // that failed on a resumed commit would abort a commit already sent.
-        if matches!(*self.transaction(), TxState::Flushing(_)) {
+        if matches!(self.current().state, TxState::Flushing(_)) {
             self.flush(producer, since)?;
-            *self.transaction() = TxState::Unresolved {
+            self.transaction().state = TxState::Unresolved {
                 sent: Sent::Commit,
                 since,
             };
@@ -1160,7 +1327,7 @@ impl TxInner {
         loop {
             let turn = Instant::now();
             let Err(err) = producer.commit_transaction(CALL_SLICE) else {
-                *self.transaction() = TxState::Idle;
+                self.transaction().state = TxState::Idle;
                 return Ok(());
             };
             match Failure::of(&err) {
@@ -1217,7 +1384,7 @@ impl TxInner {
 
     /// Aborts the transaction a commit could not go through with.
     fn abandon(&self, producer: &FutureProducer, since: Instant) {
-        *self.transaction() = TxState::Unresolved {
+        self.transaction().state = TxState::Unresolved {
             sent: Sent::Abort,
             since,
         };
@@ -1235,7 +1402,7 @@ impl TxInner {
         loop {
             let turn = Instant::now();
             let Err(err) = producer.abort_transaction(CALL_SLICE) else {
-                *self.transaction() = TxState::Idle;
+                self.transaction().state = TxState::Idle;
                 return Ok(());
             };
             if matches!(Failure::of(&err), Failure::Final) {
@@ -1260,8 +1427,17 @@ impl TxInner {
 /// [`KafkaTransactionalPublish`] policy pairs, so nothing is lazy here: the handle is fenced
 /// from the moment it exists. Clones share one producer and one transaction state.
 ///
+/// When the cluster fences the producer (another instance took its id, or its transaction ran past
+/// its time) or the client declares it dead for another reason, nothing of that transaction is
+/// sent again. The next `begin_transaction` creates a new producer under the configured id with
+/// `.r1` appended, then `.r2` and so on, which fences nobody, and logs a warning naming both ids
+/// and the cause. A replacement that fails answers after a second and is tried again by the next
+/// call. The id has to be unique per running instance: a shared one does not keep two instances
+/// from both writing. A lane of [`TransactionalPartitions`] is replaced the same way.
+///
 /// Outside an open transaction the handle publishes like a plain one, unless the last
-/// `begin_transaction` failed, a commit is unanswered or the publisher is dead. A second
+/// `begin_transaction` failed, a commit is still flushing, a commit or an abort is unanswered or
+/// the producer is dead. A second
 /// `begin_transaction` reports [`KafkaError::TransactionBusy`], and a `commit` or `abort` with
 /// nothing open reports [`KafkaError::NoTransaction`].
 ///
@@ -1360,17 +1536,20 @@ impl KafkaTransactionalPublisher {
         Self {
             inner: Arc::new(TxInner {
                 state: Arc::clone(state),
-                producer,
                 queue_timeout: policy.queue_timeout,
                 transaction_time,
                 id: policy.id.clone(),
-                transaction: Mutex::new(TxState::Idle),
-                ended: Mutex::new(None),
+                transaction: RwLock::new(Current {
+                    state: TxState::Idle,
+                    producer,
+                }),
+                calls: Mutex::new(Calls::default()),
             }),
         }
     }
 
-    /// The transactional id fencing this publisher.
+    /// The configured transactional id. A producer that replaced a dead one runs under a derived
+    /// id (`{id}.r1`, `{id}.r2`, ..); this keeps returning the configured one.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.inner.id
@@ -1389,26 +1568,108 @@ impl KafkaTransactionalPublisher {
         &self.inner.state
     }
 
-    /// Where a publish goes. A record that may have been meant for a transaction never leaves
-    /// outside one.
-    fn route(&self) -> Result<Route, KafkaError> {
-        match &*self.inner.transaction() {
-            TxState::Idle => Ok(Route::Plain),
-            TxState::Open(_) => Ok(Route::Transaction),
+    /// Why a record meant for a transaction is not taken in `state`. It never leaves outside one.
+    fn refusal(&self, state: &TxState) -> KafkaError {
+        match state {
             TxState::Unresolved {
                 sent: Sent::Commit, ..
-            } => Err(self.inner.unknown()),
-            TxState::Refused
-            | TxState::Flushing(_)
-            | TxState::Unresolved { .. }
-            | TxState::Dead { .. } => Err(self.no_transaction()),
+            } => self.inner.unknown(),
+            _ => self.no_transaction(),
+        }
+    }
+
+    /// Tries once to queue `record` into the transaction begun at `began`, which a first try takes
+    /// from the one open.
+    fn try_queue<'a>(
+        &self,
+        record: FutureRecord<'a, [u8], [u8]>,
+        began: &mut Option<Instant>,
+        #[cfg(feature = "testing")] msg: &OutgoingMessage<'_>,
+        #[cfg(feature = "testing")] options: Option<&KafkaOptions>,
+    ) -> Attempt<'a> {
+        // Held over the queuing: the state seen is the one the record is queued in.
+        let current = self.inner.current();
+        match (&current.state, *began) {
+            (TxState::Open(since), None) => *began = Some(*since),
+            (TxState::Open(since), Some(first)) if *since == first => {}
+            (TxState::Idle, None) => return Attempt::Idle,
+            (state, _) => return Attempt::Answered(Err(self.refusal(state))),
+        }
+        match &current.producer {
+            TxProducer::Kafka(producer) => match producer.send_result(record) {
+                Ok(delivery) => Attempt::Queued(delivery),
+                Err((ClientError::MessageProduction(RDKafkaErrorCode::QueueFull), record)) => {
+                    Attempt::Full(record)
+                }
+                Err((err, _record)) => Attempt::Answered(Err(KafkaError::publish(err))),
+            },
+            #[cfg(feature = "testing")]
+            TxProducer::InProcess { cluster, id } => {
+                Attempt::Answered(produce_in_process(cluster, msg, options, Some(id)))
+            }
+        }
+    }
+
+    /// Publishes `msg` into the open transaction, waiting for room in the producer's queue for
+    /// at most `queue_timeout`. Hands `msg` back, unsent, when none was begun or the last one
+    /// settled.
+    async fn send_transactional<'msg>(
+        &self,
+        msg: OutgoingMessage<'msg>,
+        options: Option<&KafkaOptions>,
+    ) -> Result<KafkaOutcome<'msg>, OutgoingMessage<'msg>> {
+        let sent = {
+            let parts = convert::headers_for_publish(msg.headers());
+            let mut record = future_record(&msg, parts.key.as_deref(), parts.headers, options);
+            let mut began = None;
+            let mut full_since = None;
+            loop {
+                let attempt = self.try_queue(
+                    record,
+                    &mut began,
+                    #[cfg(feature = "testing")]
+                    &msg,
+                    #[cfg(feature = "testing")]
+                    options,
+                );
+                match attempt {
+                    Attempt::Idle => break None,
+                    Attempt::Answered(answer) => break Some(answer),
+                    Attempt::Queued(delivery) => {
+                        break Some(delivery.await.map_or_else(
+                            // The producer went away without a report.
+                            |_canceled| Err(KafkaError::publish(ClientError::Canceled)),
+                            delivered,
+                        ));
+                    }
+                    Attempt::Full(back) => {
+                        let since = *full_since.get_or_insert_with(Instant::now);
+                        if self
+                            .inner
+                            .queue_timeout
+                            .is_some_and(|limit| since.elapsed() >= limit)
+                        {
+                            break Some(Err(KafkaError::publish(ClientError::MessageProduction(
+                                RDKafkaErrorCode::QueueFull,
+                            ))));
+                        }
+                        record = back;
+                        sleep(QUEUE_FULL_PAUSE).await;
+                    }
+                }
+            }
+        };
+        match sent {
+            None => Err(msg),
+            Some(Ok(())) => Ok(Ok(())),
+            Some(Err(error)) => Ok(refused(error, msg)),
         }
     }
 
     /// Whether the publisher died on a commit it cannot tell the outcome of.
     pub(crate) fn commit_in_doubt(&self) -> bool {
         matches!(
-            *self.inner.transaction(),
+            self.inner.current().state,
             TxState::Dead {
                 commit_in_doubt: true,
                 ..
@@ -1416,8 +1677,13 @@ impl KafkaTransactionalPublisher {
         )
     }
 
-    fn is_open(&self) -> bool {
-        matches!(*self.inner.transaction(), TxState::Open(_))
+    /// The producer of the open transaction.
+    fn in_transaction(&self) -> Result<TxProducer, KafkaError> {
+        let transaction = self.inner.transaction();
+        match transaction.state {
+            TxState::Open(_) => Ok(transaction.producer.clone()),
+            _ => Err(self.no_transaction()),
+        }
     }
 
     /// Runs the call the transaction begun at `since` waits for on the blocking pool.
@@ -1441,7 +1707,7 @@ impl KafkaTransactionalPublisher {
 
     /// The moment the work of the transaction under way has to be over. Now, when none is.
     pub(crate) fn work_deadline(&self) -> Instant {
-        match *self.inner.transaction() {
+        match self.inner.transaction().state {
             TxState::Open(since) | TxState::Flushing(since) | TxState::Unresolved { since, .. } => {
                 self.inner.work_by(since)
             }
@@ -1454,35 +1720,32 @@ impl KafkaTransactionalPublisher {
     #[allow(clippy::significant_drop_tightening)]
     async fn end(&self, asked: Sent) -> Result<(), KafkaError> {
         self.inner.state.ensure_open(&self.inner.id)?;
-        let producer = match &self.inner.producer {
-            TxProducer::Kafka(producer) => producer.clone(),
-            #[cfg(feature = "testing")]
-            TxProducer::InProcess { cluster, id } => {
-                {
-                    let mut transaction = self.inner.transaction();
-                    if !matches!(*transaction, TxState::Open(_)) {
+        let (producer, since) = {
+            let mut transaction = self.inner.transaction();
+            let producer = match transaction.producer.clone() {
+                TxProducer::Kafka(producer) => producer,
+                #[cfg(feature = "testing")]
+                TxProducer::InProcess { cluster, id } => {
+                    if !matches!(transaction.state, TxState::Open(_)) {
                         return Err(self.inner.no_transaction());
                     }
                     // A failed commit closes the transaction too, as on the live path.
-                    *transaction = TxState::Idle;
+                    transaction.state = TxState::Idle;
+                    let ended = match asked {
+                        Sent::Commit => cluster.commit(&id),
+                        Sent::Abort => cluster.abort(&id),
+                    };
+                    // The cluster refuses an end only to a producer it has fenced.
+                    if let Err(err) = &ended {
+                        let cause = Cause::InProcess(err.to_string().into());
+                        self.inner.die(&mut transaction, cause, false);
+                    }
+                    return ended;
                 }
-                let ended = match asked {
-                    Sent::Commit => cluster.commit(id),
-                    Sent::Abort => cluster.abort(id),
-                };
-                // The cluster refuses an end only to a producer it has fenced.
-                if let Err(err) = &ended {
-                    let cause = Cause::InProcess(err.to_string().into());
-                    self.inner.die(&mut self.inner.transaction(), cause, false);
-                }
-                return ended;
-            }
-        };
-        let since = {
-            let mut transaction = self.inner.transaction();
-            match *transaction {
+            };
+            let since = match transaction.state {
                 TxState::Open(since) => {
-                    *transaction = match asked {
+                    transaction.state = match asked {
                         Sent::Commit => TxState::Flushing(since),
                         Sent::Abort => TxState::Unresolved { sent: asked, since },
                     };
@@ -1492,7 +1755,8 @@ impl KafkaTransactionalPublisher {
                 TxState::Idle | TxState::Refused | TxState::Dead { .. } => {
                     return Err(self.inner.no_transaction());
                 }
-            }
+            };
+            (producer, since)
         };
         let deadline = match asked {
             Sent::Commit => since + self.inner.transaction_time,
@@ -1505,81 +1769,102 @@ impl KafkaTransactionalPublisher {
     /// dead publisher, for a caller that holds something others wait for.
     pub(crate) async fn begin(&self) -> Result<(), KafkaError> {
         self.inner.state.ensure_open(&self.inner.id)?;
-        let Some((sent, since)) = self.try_begin()? else {
-            return Ok(());
-        };
-        let producer = match &self.inner.producer {
-            TxProducer::Kafka(producer) => producer.clone(),
-            // The in-process cluster answers every call at once.
-            #[cfg(feature = "testing")]
-            TxProducer::InProcess { .. } => return Err(self.inner.unknown()),
-        };
-        let deadline = Instant::now() + self.inner.transaction_time;
-        let settled = self.settle(producer, sent, since, deadline).await;
-        if sent == Sent::Commit && settled.is_ok() {
-            warn!(
-                target: "ruststream_rdkafka",
-                transactional_id = %self.inner.id,
-                "an earlier commit that was not answered in time went through",
-            );
+        // One recovery per call: an unanswered end is settled, or a dead producer is replaced.
+        // What it leaves behind is answered to the caller.
+        match self.try_begin()? {
+            Next::Opened => return Ok(()),
+            Next::Replace(_) => self.replace().await?,
+            Next::Settle(sent, since) => {
+                let producer = self.inner.current().producer.clone();
+                let producer = match producer {
+                    TxProducer::Kafka(producer) => producer,
+                    // The in-process cluster answers every call at once.
+                    #[cfg(feature = "testing")]
+                    TxProducer::InProcess { .. } => return Err(self.inner.unknown()),
+                };
+                let deadline = Instant::now() + self.inner.transaction_time;
+                let settled = self.settle(producer, sent, since, deadline).await;
+                if sent == Sent::Commit && settled.is_ok() {
+                    warn!(
+                        target: "ruststream_rdkafka",
+                        transactional_id = %self.inner.id,
+                        "an earlier commit that was not answered in time went through",
+                    );
+                }
+            }
         }
         match self.try_begin()? {
-            None => Ok(()),
-            Some(_) => Err(self.inner.unknown()),
+            Next::Opened => Ok(()),
+            Next::Replace(cause) => Err(cause.error()),
+            Next::Settle(..) => Err(self.inner.unknown()),
         }
+    }
+
+    /// Replaces the dead producer on the blocking pool, where it also completes when the caller's
+    /// future is dropped.
+    async fn replace(&self) -> Result<(), KafkaError> {
+        // The in-process cluster answers at once, so the harness sees no work off the runtime.
+        #[cfg(feature = "testing")]
+        if self.inner.state.in_process().is_some() {
+            return self.inner.replace();
+        }
+        let inner = Arc::clone(&self.inner);
+        task::spawn_blocking(move || inner.replace())
+            .await
+            .map_err(|err| KafkaError::Publish(Box::new(err)))?
     }
 
     /// Holds back the caller of a dead publisher, so that a handler that answers `retry()` tries
     /// about once a second. Ends early when the broker closes.
     pub(crate) async fn pause_if_dead(&self) {
-        let dead = matches!(*self.inner.transaction(), TxState::Dead { .. });
+        let dead = matches!(self.inner.current().state, TxState::Dead { .. });
         if dead {
             // Elapsed is the ordinary end: the broker is still open.
             let _ = timeout(DEAD_PAUSE, self.inner.state.closed()).await;
         }
     }
 
-    /// Opens a transaction if nothing stands in the way, or names the unanswered call that does.
+    /// Opens a transaction if nothing stands in the way, or names what does.
     // The guard spans the begin call on purpose, so clippy's earlier drop would be a race.
     #[allow(clippy::significant_drop_tightening)]
-    fn try_begin(&self) -> Result<Option<(Sent, Instant)>, KafkaError> {
+    fn try_begin(&self) -> Result<Next, KafkaError> {
         // The guard spans the begin call: check-and-begin must be atomic so two concurrent
         // begins cannot both pass the check.
         let mut transaction = self.inner.transaction();
-        match &*transaction {
+        match &transaction.state {
             TxState::Idle | TxState::Refused => {}
             TxState::Open(_) => {
                 return Err(KafkaError::TransactionBusy {
                     id: self.inner.id.clone(),
                 });
             }
-            TxState::Flushing(since) => return Ok(Some((Sent::Commit, *since))),
-            TxState::Unresolved { sent, since } => return Ok(Some((*sent, *since))),
-            TxState::Dead { cause, .. } => return Err(cause.error()),
+            TxState::Flushing(since) => return Ok(Next::Settle(Sent::Commit, *since)),
+            TxState::Unresolved { sent, since } => return Ok(Next::Settle(*sent, *since)),
+            TxState::Dead { cause, .. } => return Ok(Next::Replace(cause.clone())),
         }
-        match &self.inner.producer {
+        match transaction.producer.clone() {
             TxProducer::Kafka(producer) => {
                 if let Err(err) = producer.begin_transaction() {
                     if matches!(&err, ClientError::Transaction(err) if err.is_fatal()) {
                         self.inner
                             .die(&mut transaction, Cause::Client(err.clone()), false);
                     } else {
-                        *transaction = TxState::Refused;
+                        transaction.state = TxState::Refused;
                     }
                     return Err(KafkaError::publish(err));
                 }
             }
             #[cfg(feature = "testing")]
             TxProducer::InProcess { cluster, id } => {
-                if let Err(err) = cluster.begin(id, self.inner.state.runtime()) {
+                if let Err(err) = cluster.begin(&id, self.inner.state.runtime()) {
                     let cause = Cause::InProcess(err.to_string().into());
                     self.inner.die(&mut transaction, cause, false);
                     return Err(err);
                 }
             }
         }
-        *transaction = TxState::Open(Instant::now());
-        Ok(None)
+        transaction.state = TxState::Open(Instant::now());
+        Ok(Next::Opened)
     }
 
     fn no_transaction(&self) -> KafkaError {
@@ -1596,29 +1881,9 @@ impl KafkaTransactionalPublisher {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        if !self.is_open() {
-            return refused(self.no_transaction(), msg);
-        }
-        self.send_transactional(msg, options).await
-    }
-
-    /// Hands `msg` to the transactional producer, whose transaction the caller saw open.
-    async fn send_transactional<'msg>(
-        &self,
-        msg: OutgoingMessage<'msg>,
-        options: Option<&KafkaOptions>,
-    ) -> KafkaOutcome<'msg> {
-        match &self.inner.producer {
-            TxProducer::Kafka(producer) => {
-                send_via(producer, self.inner.queue_timeout, msg, options).await
-            }
-            #[cfg(feature = "testing")]
-            TxProducer::InProcess { cluster, id } => {
-                match produce_in_process(cluster, &msg, options, Some(id)) {
-                    Ok(()) => Ok(()),
-                    Err(error) => refused(error, msg),
-                }
-            }
+        match self.send_transactional(msg, options).await {
+            Ok(outcome) => outcome,
+            Err(msg) => refused(self.no_transaction(), msg),
         }
     }
 
@@ -1631,11 +1896,8 @@ impl KafkaTransactionalPublisher {
         metadata: ConsumerGroupMetadata,
     ) -> Result<(), KafkaError> {
         self.inner.state.ensure_open(&self.inner.id)?;
-        if !self.is_open() {
-            return Err(self.no_transaction());
-        }
-        let producer = match &self.inner.producer {
-            TxProducer::Kafka(producer) => producer.clone(),
+        let producer = match self.in_transaction()? {
+            TxProducer::Kafka(producer) => producer,
             #[cfg(feature = "testing")]
             TxProducer::InProcess { .. } => {
                 return Err(KafkaError::InvalidOptions(
@@ -1665,11 +1927,8 @@ impl KafkaTransactionalPublisher {
         positions: &[((Str, i32), i64)],
     ) -> Result<(), KafkaError> {
         self.inner.state.ensure_open(&self.inner.id)?;
-        if !self.is_open() {
-            return Err(self.no_transaction());
-        }
-        match &self.inner.producer {
-            TxProducer::InProcess { cluster, id } => cluster.send_offsets(id, group, positions),
+        match self.in_transaction()? {
+            TxProducer::InProcess { cluster, id } => cluster.send_offsets(&id, group, positions),
             TxProducer::Kafka(_) => Err(KafkaError::InvalidOptions(
                 "in-process offsets reached a librdkafka transaction".to_owned(),
             )),
@@ -1690,10 +1949,15 @@ impl Publisher for KafkaTransactionalPublisher {
     /// # Errors
     ///
     /// Returns [`KafkaError::Closed`] once the connection this handle aliases has been shut
-    /// down, [`KafkaError::NoTransaction`] after a failed `begin_transaction` and on a publisher a
-    /// failed commit or abort left dead, [`KafkaError::TransactionOutcomeUnknown`] while a
+    /// down, [`KafkaError::NoTransaction`] after a failed `begin_transaction` and while the producer
+    /// is dead (until the next `begin_transaction` replaces it),
+    /// [`KafkaError::TransactionOutcomeUnknown`] while a
     /// commit is unanswered, and [`KafkaError::Publish`] when the cluster rejects the record or
-    /// the delivery times out. The record comes back with the error.
+    /// the delivery times out. A record that still waits for room in the producer queue when a
+    /// concurrent task calls `commit` or `abort` is not sent, neither in a later transaction nor
+    /// outside one: its publish returns [`KafkaError::NoTransaction`], or
+    /// [`KafkaError::TransactionOutcomeUnknown`] while that commit is unanswered. The record
+    /// comes back with the error.
     ///
     /// # Cancel safety
     ///
@@ -1706,13 +1970,12 @@ impl Publisher for KafkaTransactionalPublisher {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        match self.route() {
-            Ok(Route::Plain) => {}
-            Ok(Route::Transaction) => return self.send_transactional(msg, options).await,
-            Err(error) => return refused(error, msg),
-        }
+        let msg = match self.send_transactional(msg, options).await {
+            Ok(outcome) => return outcome,
+            Err(msg) => msg,
+        };
         #[cfg(feature = "testing")]
-        if let TxProducer::InProcess { cluster, .. } = &self.inner.producer {
+        if let Some(cluster) = self.inner.state.in_process() {
             return match produce_in_process(cluster, &msg, options, None) {
                 Ok(()) => Ok(()),
                 Err(error) => refused(error, msg),
@@ -1739,17 +2002,18 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// [`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout). A commit that
     /// turns out to have gone through is logged as a warning.
     ///
-    /// A dead publisher answers after a second, so a handler that answers `retry()` tries about
-    /// once a second; closing the broker ends that wait. Its death is logged once, as an error
-    /// that names the cause.
+    /// A dead producer is replaced here, under a derived id, for at most the transaction's time.
+    /// A replacement that fails answers after a second, so a handler that answers `retry()` tries
+    /// about once a second; closing the broker ends that wait. The death is logged once, as an
+    /// error that names the cause, and the replacement once, as a warning.
     ///
     /// # Errors
     ///
     /// Returns [`KafkaError::TransactionBusy`] when a transaction is already open on this
     /// publisher (or a clone sharing it), [`KafkaError::TransactionOutcomeUnknown`] when an
     /// earlier call stays unanswered, [`KafkaError::Closed`] after the broker shut down, and
-    /// [`KafkaError::Publish`] when the begin call fails or an earlier commit or abort failed for
-    /// good.
+    /// [`KafkaError::Publish`] when the begin call fails, an earlier commit or abort it settles
+    /// failed for good, or the replacement of a dead producer fails.
     async fn begin_transaction(&self) -> Result<(), Self::Error> {
         let begun = self.begin().await;
         if begun.is_err() {
@@ -1769,8 +2033,8 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// [`KafkaError::TransactionOutcomeUnknown`]: there the commit was sent and may still be
     /// applied, and calling `commit` again resumes it. An error the client cannot recover from
     /// (a fenced producer, for one, which is also what the cluster makes of a producer whose
-    /// transaction outlived its time) leaves the publisher dead: every later `begin_transaction`
-    /// reports it.
+    /// transaction outlived its time) leaves the producer dead: the next `begin_transaction`
+    /// replaces it (see [`KafkaTransactionalPublisher`]).
     ///
     /// A transaction dropped without `commit` or `abort` stays open until someone aborts it.
     /// After a record the server refused for good, the next transaction to that partition may
@@ -1910,8 +2174,16 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaPartitionedPublish {
 /// [`LaneKey::Partition`](crate::LaneKey::Partition) worker pool a partition's deliveries
 /// process serially on one lane, so a publisher per partition gives every lane an independent
 /// transaction with no coordination. The id set (`"{base}-p{partition}"`) follows the topic's
-/// partitions rather than the worker count: changing `workers(n)` neither changes the ids nor
-/// weakens zombie fencing - the scheme Kafka Streams uses for its per-task producers.
+/// partitions rather than the worker count: changing `workers(n)` does not change the ids.
+///
+/// What is promised is isolation, one partition's transaction being its own, and the same handler
+/// for the same partition. A lane whose producer the cluster declared dead goes on under
+/// `"{base}-p{partition}.r1"`, then `.r2` and so on, at its next `begin_transaction`. During a
+/// rebalance the previous owner finishes the records it has already received, and the new owner
+/// handles them too: both may commit results for the same records, and the previous owner's may
+/// come last. On a compacted topic the one written last stays. Where each input must have one
+/// result, take the [exactly-once pipeline](crate::KafkaEosPublish): there the consumer group
+/// refuses the previous owner's commit.
 ///
 /// Not for [`LaneKey::RecordKey`](crate::LaneKey::RecordKey) pools: record-key lanes spread
 /// one partition across lanes, so two lanes would share a partition's publisher and collide
@@ -1946,7 +2218,8 @@ impl TransactionalPartitions {
     ///
     /// `partition` is the delivery's source partition (`KafkaContext`'s `Partition` field in a
     /// handler); passing anything else still works but forfeits the serialization argument
-    /// that makes the per-partition scope safe.
+    /// that makes the per-partition scope safe. The same `partition` is handed the same publisher
+    /// on every call, also after its producer was replaced under a derived id.
     ///
     /// # Errors
     ///
@@ -2054,7 +2327,8 @@ pub trait PartitionLanes: Send + Sync {
     /// the mount site decides the publisher.
     type Publisher: TransactionalPublisher<Error = KafkaError>;
 
-    /// The publisher owning `partition`'s transactional id.
+    /// The publisher owning `partition`'s transaction: isolated from the other partitions', and
+    /// the same one on every call for this `partition`.
     ///
     /// # Errors
     ///
@@ -2104,9 +2378,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+    use std::pin::pin;
+
     use rdkafka::Offset;
+    use rdkafka::client::ClientContext;
     use rdkafka::consumer::{BaseConsumer, Consumer as _};
     use rdkafka::mocking::MockCluster;
+    use rdkafka::producer::DefaultProducerContext;
     use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
     use ruststream::{Broker as _, ConnectedBroker as _};
 
@@ -2115,6 +2394,196 @@ mod tests {
 
     /// The offsets are asked for until the work of the transaction has to be over, not for the
     /// whole time again.
+    /// A transactional publisher on a mock cluster whose producer the coordinator fenced at a
+    /// commit, so the client declared it dead.
+    // A test runs on one task, and the mock cluster is not `Sync`.
+    #[allow(clippy::future_not_send)]
+    async fn fenced(
+        cluster: &MockCluster<'_, impl ClientContext>,
+        publisher: &KafkaTransactionalPublisher,
+    ) {
+        publisher.begin().await.expect("begin");
+        // Without a record the client ends its transaction without asking anyone.
+        publisher
+            .publish(OutgoingMessage::new("records", b"one".as_slice()), None)
+            .await
+            .expect("publish");
+        cluster.request_errors(
+            RDKafkaApiKey::EndTxn,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED],
+        );
+        publisher.commit().await.expect_err("fenced");
+    }
+
+    fn current_id(publisher: &KafkaTransactionalPublisher) -> String {
+        let replaced = publisher.inner.calls().replaced;
+        publisher.inner.id_after(replaced)
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn on_mock(
+        id: &str,
+    ) -> (
+        MockCluster<'static, DefaultProducerContext>,
+        KafkaTransactionalPublisher,
+    ) {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let publisher = broker
+            .transactional_publisher(
+                KafkaPublish::default()
+                    .transactional_id(id)
+                    .transaction_timeout(Duration::from_secs(10)),
+            )
+            .await
+            .expect("publisher");
+        (cluster, publisher)
+    }
+
+    /// A lane asked for again after its first caller went away mid-start waits for that start, so
+    /// that it is the last producer of its id, and commits under the id it was given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_asked_for_after_a_dropped_caller_commits_under_its_id() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("records", 1, 1).expect("topic");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let lanes = KafkaPublish::default()
+            .transactional_id("abandoned")
+            .transaction_timeout(Duration::from_secs(5))
+            .per_partition()
+            .pair(&broker)
+            .await
+            .expect("pair");
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(1))
+            .expect("delay");
+        timeout(Duration::from_millis(200), lanes.for_partition(0))
+            .await
+            .map(drop)
+            .expect_err("the lane is still starting");
+        // The mock cluster does not fence, so what is checked is that the abandoned start keeps
+        // the id to itself until it is over: the cluster hands an id to whichever asks last.
+        assert!(
+            broker.state().taken_id("abandoned-p0").try_lock().is_err(),
+            "the abandoned start still holds the id"
+        );
+        cluster
+            .broker_round_trip_time(1, Duration::ZERO)
+            .expect("recover");
+
+        let lane = lanes.for_partition(0).await.expect("the lane starts");
+        lane.begin_transaction().await.expect("begin");
+        lane.publish(OutgoingMessage::new("records", b"x".as_slice()), None)
+            .await
+            .expect("publish");
+        lane.commit().await.expect("commit");
+        assert_eq!(current_id(&lane), "abandoned-p0");
+        broker.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replacement_that_fails_is_tried_again() {
+        let (cluster, publisher) = on_mock("retried").await;
+        fenced(&cluster, &publisher).await;
+        cluster.request_errors(
+            RDKafkaApiKey::InitProducerId,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
+        );
+        let asked = Instant::now();
+        publisher
+            .begin_transaction()
+            .await
+            .expect_err("the replacement is refused");
+        assert!(asked.elapsed() >= DEAD_PAUSE, "{:?}", asked.elapsed());
+        publisher.begin_transaction().await.expect("the next try");
+        publisher.commit().await.expect("commit");
+        assert_eq!(current_id(&publisher), "retried.r1");
+
+        // A derived id that dies is followed by the next number, under the same configured id.
+        fenced(&cluster, &publisher).await;
+        publisher.begin_transaction().await.expect("replaced again");
+        assert_eq!(current_id(&publisher), "retried.r2");
+        assert_eq!(publisher.id(), "retried");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clones_that_begin_at_once_make_one_replacement() {
+        let (cluster, publisher) = on_mock("shared").await;
+        fenced(&cluster, &publisher).await;
+        let clone = publisher.clone();
+        let (first, second) = tokio::join!(publisher.begin(), clone.begin());
+        let busy = [&first, &second]
+            .iter()
+            .filter(|begun| matches!(begun, Err(KafkaError::TransactionBusy { .. })))
+            .count();
+        assert_eq!(
+            (first.is_ok() || second.is_ok(), busy),
+            (true, 1),
+            "{first:?} {second:?}"
+        );
+        publisher.commit().await.expect("commit");
+        assert_eq!(current_id(&publisher), "shared.r1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_lane_goes_on_under_a_derived_id() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let lanes = KafkaPublish::default()
+            .transactional_id("lanes")
+            .per_partition()
+            .pair(&broker)
+            .await
+            .expect("lanes");
+        let lane = lanes.for_partition(0).await.expect("lane");
+        fenced(&cluster, &lane).await;
+        lane.begin().await.expect("replaced");
+        lane.commit().await.expect("commit");
+        assert_eq!(current_id(&lane), "lanes-p0.r1");
+    }
+
+    /// The producer can be replaced while a record is in flight: the publish keeps no handle on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_producer_dropped_with_a_record_in_flight_answers_an_error() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("records", 1, 1).expect("topic");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .producer_config("linger.ms", "10000")
+            .connect()
+            .await
+            .expect("connect");
+        let publisher = broker
+            .transactional_publisher(KafkaPublish::default().transactional_id("in-flight"))
+            .await
+            .expect("publisher");
+        publisher.begin().await.expect("begin");
+        let mut publish =
+            pin!(publisher.publish(OutgoingMessage::new("records", b"one".as_slice()), None,));
+        assert!(timeout(Duration::ZERO, publish.as_mut()).await.is_err());
+
+        let dead = publisher.inner.transaction().producer.clone();
+        let fresh = publisher
+            .inner
+            .successor(&dead, "in-flight.r1")
+            .expect("successor");
+        let replaced = mem::replace(&mut publisher.inner.transaction().producer, fresh);
+        drop((replaced, dead));
+
+        let answer = timeout(Duration::from_secs(5), publish)
+            .await
+            .expect("answered");
+        answer.expect_err("the record went with its producer");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn offsets_are_not_waited_for_past_the_work_time() {
         let cluster = MockCluster::new(1).expect("mock cluster");

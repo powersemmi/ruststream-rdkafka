@@ -42,7 +42,7 @@ Kerberos (`GSSAPI`) - это фича `gssapi` крейта [rust-rdkafka](https
 
 - [`connect_timeout`](../components/broker/startup.md) ограничивает проверку доступности кластера при запуске.
 - [`flush_timeout`](../components/broker/shutdown.md) ограничивает дописывание неотправленных записей при остановке.
-- [`assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout) ограничивает, сколько запуск ждёт, пока группа назначит подписке её партиции.
+- [`assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout) ограничивает, сколько запуск ждёт, пока группа назначит подписке её партиции; сколько по умолчанию ждёт подписка exactly-once, сказано на странице [о запуске](../components/broker/startup.md).
 
 ## Сервис
 
