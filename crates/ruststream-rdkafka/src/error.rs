@@ -71,9 +71,9 @@ pub enum KafkaError {
     /// it opens the next one: `commit` or `abort` again resumes the call, and so does
     /// `begin_transaction`.
     #[error(
-        "the commit on publisher {id} was sent but not answered within the transaction's time; \
-         its records may or may not become visible, and the next `begin_transaction` settles it \
-         first"
+        "the commit or abort on publisher {id} was sent but not answered within the transaction's \
+         time; the records of a commit may or may not become visible, and the next \
+         `begin_transaction` settles it first"
     )]
     TransactionOutcomeUnknown {
         /// The transactional id of the publisher the transaction runs on.

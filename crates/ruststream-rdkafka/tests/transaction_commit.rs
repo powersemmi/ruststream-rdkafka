@@ -168,6 +168,40 @@ async fn an_abort_after_an_unknown_commit_that_went_through_says_so() {
     runs_another_transaction(&publisher).await;
 }
 
+/// A publisher that dies on a sent commit cannot say it was undone: the cluster may have applied
+/// it before it fenced the producer. Neither the abort that settles the commit nor one that waited
+/// for that says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_after_a_commit_the_publisher_died_on_does_not_succeed() {
+    let cluster = cluster();
+    let broker = connected(cluster.bootstrap_servers()).await;
+    let publisher = publisher(&broker, "in-doubt", Duration::from_secs(3)).await;
+    begin_and_publish(&publisher).await;
+
+    // The coordinator fences the producer, and says so after the commit gave up. It says so every
+    // time: the client may send the commit again when the first answer is late.
+    cluster.request_errors(
+        RDKafkaApiKey::EndTxn,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED; 20],
+    );
+    stall(&cluster, Duration::from_secs(5));
+    let outcome = publisher.commit().await;
+    assert!(
+        matches!(outcome, Err(KafkaError::TransactionOutcomeUnknown { .. })),
+        "{outcome:?}"
+    );
+    recover(&cluster);
+    let clone = publisher.clone();
+    let aborts = tokio::join!(publisher.abort(), clone.abort());
+    cluster.clear_request_errors(RDKafkaApiKey::EndTxn);
+
+    for aborted in <[_; 2]>::from(aborts) {
+        let refused = aborted.expect_err("the commit may have gone through");
+        assert!(refused.to_string().contains("may have gone"), "{refused}");
+    }
+    runs_another_transaction(&publisher).await;
+}
+
 /// A commit whose future is dropped finishes anyway, and the next begin waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_commit_leaves_the_publisher_usable() {

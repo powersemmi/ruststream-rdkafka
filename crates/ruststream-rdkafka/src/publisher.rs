@@ -54,8 +54,15 @@ pub(crate) const CALL_SLICE: Duration = Duration::from_secs(1);
 /// The longest transaction time the producer that takes an id over asks for. It runs no transaction,
 /// and a cluster refuses a time above its own `transaction.max.timeout.ms`.
 const TAKEOVER_TIME: Duration = Duration::from_secs(10);
-/// How long a dead publisher holds back the caller of `begin_transaction`.
+/// How long a dead publisher holds back the caller of `begin_transaction`, and a lane that cannot
+/// start the caller of `for_partition`.
 const DEAD_PAUSE: Duration = Duration::from_secs(1);
+
+/// Holds a caller back for [`DEAD_PAUSE`], or until the broker closes.
+async fn pause(state: &ConnState) {
+    // Elapsed is the ordinary end: the broker is still open.
+    let _ = timeout(DEAD_PAUSE, state.closed()).await;
+}
 
 /// The least a turn of a retried call takes: the client can answer long before the call's time
 /// is up, and asking again at once would spin the thread.
@@ -1277,6 +1284,26 @@ impl TxInner {
         )
     }
 
+    /// Answers an abort whose transaction ended on a failed commit: nothing of it is visible,
+    /// unless the producer died on that commit, which the cluster may have applied before.
+    fn undone(&self) -> Result<(), KafkaError> {
+        match &self.current().state {
+            TxState::Dead {
+                cause,
+                commit_in_doubt: true,
+            } => Err(KafkaError::Publish(
+                format!(
+                    "the commit on publisher {} may have gone through before the abort: the \
+                     producer died on it ({})",
+                    self.id,
+                    cause.error()
+                )
+                .into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Finishes the call the transaction begun at `since` waits for, on behalf of a caller that
     /// asked for `asked`, waiting for the answer until `deadline`. Blocks, so it runs on the
     /// blocking pool, where it also completes when the caller's future is dropped.
@@ -1310,6 +1337,7 @@ impl TxInner {
         let Some(sent) = sent else {
             // Another call ended it while this one waited for the lock.
             return match (asked, calls.ended == Some((since, true))) {
+                (Sent::Abort, false) if calls.ended == Some((since, false)) => self.undone(),
                 (Sent::Commit, true) | (Sent::Abort, false) => Ok(()),
                 (Sent::Abort, true) => Err(self.went_through()),
                 (Sent::Commit, false) => Err(self.no_transaction()),
@@ -1329,7 +1357,7 @@ impl TxInner {
         match (asked, sent) {
             (Sent::Abort, Sent::Commit) if !unanswered => match result {
                 Ok(()) => Err(self.went_through()),
-                Err(_) => Ok(()),
+                Err(_) => self.undone(),
             },
             (Sent::Commit, Sent::Abort) if !unanswered => {
                 result.and_then(|()| Err(self.no_transaction()))
@@ -1851,8 +1879,7 @@ impl KafkaTransactionalPublisher {
     pub(crate) async fn pause_if_dead(&self) {
         let dead = matches!(self.inner.current().state, TxState::Dead { .. });
         if dead {
-            // Elapsed is the ordinary end: the broker is still open.
-            let _ = timeout(DEAD_PAUSE, self.inner.state.closed()).await;
+            pause(&self.inner.state).await;
         }
     }
 
@@ -2093,7 +2120,8 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// The call waits for the cluster for at most the policy's
     /// [`transaction_timeout`](KafkaTransactionalPublish::transaction_timeout). One not answered
     /// by then is resumed by the next call on the publisher. Called while an earlier commit is
-    /// unanswered, it settles that commit first and reports an error if the commit went through.
+    /// unanswered, it settles that commit first and reports an error if the commit went through, or
+    /// may have: the producer died on it.
     ///
     /// A transaction dropped without `commit` or `abort` stays open until someone aborts it.
     /// After a record the server refused for good, the next transaction to that partition may
@@ -2105,7 +2133,7 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
     /// Returns [`KafkaError::NoTransaction`] when no transaction is open on this publisher,
     /// [`KafkaError::TransactionOutcomeUnknown`] when an earlier commit stays unanswered,
     /// [`KafkaError::Closed`] after the broker shut down, and [`KafkaError::Publish`] when the
-    /// abort fails or the commit it was asked to undo went through.
+    /// abort fails, or the commit it was asked to undo went through or may have.
     ///
     /// # Cancel safety
     ///
@@ -2253,6 +2281,9 @@ impl TransactionalPartitions {
     /// that makes the per-partition scope safe. The same `partition` is handed the same publisher
     /// on every call, also after its producer was replaced under a derived id.
     ///
+    /// A producer that cannot start answers after a second, so a handler that answers `retry()`
+    /// tries about once a second; closing the broker ends that wait.
+    ///
     /// # Errors
     ///
     /// Returns [`KafkaError::Closed`] once the broker has shut down and
@@ -2279,9 +2310,14 @@ impl TransactionalPartitions {
             .inner
             .template
             .with_id(format!("{}-p{partition}", self.inner.template.id()));
-        cell.get_or_try_init(|| open_transactional(&self.inner.state, &policy))
+        let lane = cell
+            .get_or_try_init(|| open_transactional(&self.inner.state, &policy))
             .await
-            .cloned()
+            .cloned();
+        if lane.is_err() {
+            pause(&self.inner.state).await;
+        }
+        lane
     }
 }
 
@@ -2424,8 +2460,6 @@ mod tests {
     use super::*;
     use crate::KafkaBroker;
 
-    /// The offsets are asked for until the work of the transaction has to be over, not for the
-    /// whole time again.
     /// A transactional publisher on a mock cluster whose producer the coordinator fenced at a
     /// commit, so the client declared it dead.
     // A test runs on one task, and the mock cluster is not `Sync`.
@@ -2583,6 +2617,35 @@ mod tests {
         assert_eq!(current_id(&lane), "lanes-p0.r1");
     }
 
+    /// A lane that cannot start answers after a pause, as a dead publisher does, so that a handler
+    /// that answers `retry()` does not go round as fast as it can.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_that_cannot_start_answers_after_a_pause() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let lanes = KafkaPublish::default()
+            .transactional_id("refused")
+            .per_partition()
+            .pair(&broker)
+            .await
+            .expect("lanes");
+        cluster.request_errors(
+            RDKafkaApiKey::InitProducerId,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
+        );
+        let asked = Instant::now();
+        lanes
+            .for_partition(0)
+            .await
+            .map(drop)
+            .expect_err("the id is refused");
+        assert!(asked.elapsed() >= DEAD_PAUSE, "{:?}", asked.elapsed());
+        lanes.for_partition(0).await.expect("the next try");
+    }
+
     /// The producer can be replaced while a record is in flight: the publish keeps no handle on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_producer_dropped_with_a_record_in_flight_answers_an_error() {
@@ -2616,6 +2679,8 @@ mod tests {
         answer.expect_err("the record went with its producer");
     }
 
+    /// The offsets are asked for until the work of the transaction has to be over, not for the
+    /// whole time again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn offsets_are_not_waited_for_past_the_work_time() {
         let cluster = MockCluster::new(1).expect("mock cluster");
