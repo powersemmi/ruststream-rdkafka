@@ -190,9 +190,15 @@ async fn an_abort_after_a_commit_the_publisher_died_on_does_not_succeed() {
         matches!(outcome, Err(KafkaError::TransactionOutcomeUnknown { .. })),
         "{outcome:?}"
     );
-    recover(&cluster);
     let clone = publisher.clone();
-    let aborts = tokio::join!(publisher.abort(), clone.abort());
+    // The answer is held until both aborts are asked for: one asked for after the other has
+    // settled the commit finds no transaction.
+    let mut first = pin!(publisher.abort());
+    let mut second = pin!(clone.abort());
+    assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
+    assert!(timeout(Duration::ZERO, second.as_mut()).await.is_err());
+    recover(&cluster);
+    let aborts = tokio::join!(first, second);
     cluster.clear_request_errors(RDKafkaApiKey::EndTxn);
 
     for aborted in <[_; 2]>::from(aborts) {
