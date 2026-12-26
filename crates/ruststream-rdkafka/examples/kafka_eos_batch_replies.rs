@@ -8,7 +8,6 @@
 // A plain build compiles the service; the tests that use it exist only in the test build.
 #![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
-use ruststream_rdkafka::context::KafkaBatchContext;
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +31,7 @@ struct LedgerEntry {
     KafkaTopic::new("payments").commit(Commit::Transactional("ledger-1".into())),
     reply
 )]
-async fn book(payments: &[Payment], _ctx: &mut Context<'_, KafkaBatchContext>) -> Vec<LedgerEntry> {
+async fn book(payments: &[Payment], _: Ctx<BatchPosition>) -> Vec<LedgerEntry> {
     payments
         .iter()
         .map(|payment| LedgerEntry {

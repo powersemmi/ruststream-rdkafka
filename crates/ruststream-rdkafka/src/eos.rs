@@ -1048,8 +1048,8 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 ///
 /// A position built with [`RecordPosition::new`](crate::RecordPosition::new) does not say which
 /// read of the record it means, nor which batch it heads. A subscription that hands out batches
-/// refuses it: a batch handler names its batch with `ctx.context(Position)`. Elsewhere it is
-/// accepted.
+/// refuses it: a batch handler names its batch with
+/// [`Ctx<BatchPosition>`](crate::context::keys::BatchPosition). Elsewhere it is accepted.
 ///
 /// Every record names the delivery it comes from: a slot's publish with the
 /// [`source`](EosPublishSteps::source) step, a reply through the [`EosReplies`] transform.
@@ -1224,7 +1224,7 @@ impl EosPipeline {
         } else {
             "mount a reply with `.transform(EosReplies)` (`.batch_transform(EosReplies)` for a \
              batch's replies), and give a slot's publish `.source(position)`, read with \
-             `Ctx(position): Ctx<Position>` (in a batch body, `ctx.context(Position)`)"
+             `Ctx(position): Ctx<Position>` (in a batch body, `Ctx<BatchPosition>`)"
                 .to_owned()
         };
         let message = format!(
@@ -1450,8 +1450,8 @@ impl EosPipeline {
                 Some(((tracker.id(), slot), tracker.hands_batches()))
             });
         // The line that hands over the delivery's own position.
-        let own = "pass the delivery's own position, `Ctx(position): Ctx<Position>` or a batch \
-                   body's `ctx.context(Position)`, to `.source(..)`";
+        let own = "pass the delivery's own position, `Ctx(position): Ctx<Position>` (in a batch \
+                   body, `Ctx<BatchPosition>`), to `.source(..)`";
         let (refused, fix) = match readers.next() {
             // A subscription listed twice is one reader.
             Some((only, batched)) if readers.all(|(other, _)| other == only) => {
@@ -1462,7 +1462,8 @@ impl EosPipeline {
                 // the rest of the batch would be committed without its result.
                 (
                     "is read in batches by a subscription",
-                    "name the batch with `.source(ctx.context(Position))`",
+                    "name the batch with `.source(position)`, `position` taken as \
+                     `Ctx(position): Ctx<BatchPosition>`",
                 )
             }
             Some(_) => ("is read by several subscriptions", own),
@@ -2453,8 +2454,11 @@ fn decode_source(value: &str) -> Option<RecordPosition> {
 ///
 /// A batch body's replies take the batch's [`Position`](crate::context::keys::Position) and
 /// commit with every record of the batch. Their mount names the step
-/// `.batch_transform(EosReplies)`, and the body names
-/// [`KafkaBatchContext`](crate::context::KafkaBatchContext), which carries the position:
+/// `.batch_transform(EosReplies)`, and the body takes
+/// [`Ctx<BatchPosition>`](crate::context::keys::BatchPosition) as `_: Ctx<BatchPosition>`; the
+/// key's example is the whole mount. A body that also takes the seek handle names the whole
+/// `ctx: &mut Context<'_, KafkaBatchContext>` instead. A batch body that names neither does not
+/// mount:
 ///
 /// ```compile_fail,E0277
 /// use ruststream_rdkafka::prelude::*;
@@ -2511,7 +2515,8 @@ impl<C> PublishTransform<ForReply<C>, EosOptions> for EosReplies {
 #[diagnostic::on_unimplemented(
     message = "`EosReplies` reads a batch's position from `KafkaBatchContext`, which this batch handler does not name",
     label = "this batch handler names no `KafkaBatchContext`",
-    note = "take `ctx: &mut Context<'_, KafkaBatchContext>` in the batch handler"
+    note = "take `_: Ctx<BatchPosition>` in the batch handler, or \
+            `ctx: &mut Context<'_, KafkaBatchContext>` where it also takes the seek handle"
 )]
 trait NamesBatch: Sized {
     fn position(cx: &PublishContext<'_, Self>) -> RecordPosition;
@@ -3569,7 +3574,7 @@ mod tests {
             .await
             .expect_err("it names no batch");
         assert!(
-            refused.contains("`.source(ctx.context(Position))`"),
+            refused.contains("`Ctx(position): Ctx<BatchPosition>`"),
             "{refused}"
         );
         assert!(!refused.contains("Ctx<Position>"), "{refused}");

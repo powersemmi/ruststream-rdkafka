@@ -134,7 +134,8 @@ impl KafkaPosition {
 ///
 /// A handler takes its delivery's own as `Ctx(position): Ctx<Position>`, or reads the
 /// [`keys::Position`](crate::context::keys::Position) field off a declared context parameter.
-/// Two things take it from there:
+/// A batch handler takes its batch's as `Ctx(position): Ctx<BatchPosition>`
+/// ([`keys::BatchPosition`](crate::context::keys::BatchPosition)). Two things take it from there:
 ///
 /// - the [`source`](crate::EosPublishSteps::source) step of an exactly-once publish, which commits
 ///   the published record together with this one's offset;
@@ -221,7 +222,9 @@ impl RecordPosition {
     /// Names a record by hand, as a test does to compare with one a handler read. In a handler
     /// take the [`keys::Position`](crate::context::keys::Position) key, whose value also says
     /// which read of the record the delivery was. An exactly-once publish of a batch handler
-    /// takes only that key's position, and refuses one built by hand.
+    /// takes only its batch's position
+    /// ([`keys::BatchPosition`](crate::context::keys::BatchPosition)), and refuses one built by
+    /// hand.
     #[must_use]
     pub fn new(topic: impl Into<Str>, partition: i32, offset: i64) -> Self {
         Self {

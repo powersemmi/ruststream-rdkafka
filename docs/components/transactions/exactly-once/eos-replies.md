@@ -77,7 +77,9 @@ A payment is booked on a pool of four lanes; a payment of zero is dropped.
 ## Replies of a batch
 
 A batch body's replies take the batch's position and commit with every record of the batch.
-The body names [`KafkaBatchContext`](api:ruststream_rdkafka::context::KafkaBatchContext), which carries that position.
+The body takes `_: Ctx<BatchPosition>`, the [`BatchPosition`](api:ruststream_rdkafka::context::keys::BatchPosition) key, so the batch's position is there for the replies.
+A body that also takes the seek handle names the whole `ctx: &mut Context<'_, KafkaBatchContext>` instead.
+The manual form writes the [`KafkaBatchContext`](api:ruststream_rdkafka::context::KafkaBatchContext) type in its signature.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

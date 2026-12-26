@@ -13,7 +13,7 @@ use ruststream::runtime::{AppInfo, Ctx, HandlerOutcome, Out, RustStream, Subscri
 use ruststream::subscriber;
 use ruststream::testing::TestApp;
 use ruststream::{OutSlot, Outgoing, Publisher, TransactionalPublisher};
-use ruststream_rdkafka::context::keys::Position;
+use ruststream_rdkafka::context::keys::{BatchPosition, Position};
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
@@ -97,6 +97,71 @@ async fn a_batch_reply_commits_with_its_batch_and_comes_back_after_an_abort() {
         .collect();
     billed.sort_unstable();
     assert_eq!(billed, [1, 2], "every input has its result once");
+    assert_eq!(tries.load(Ordering::SeqCst), 2, "the batch came back");
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[derive(OutSlot)]
+#[publishes(Billed)]
+struct Totals;
+
+/// One total for a whole batch, published through a slot under the batch's position.
+#[subscriber(
+    KafkaTopics::new(["tally-left", "tally-right"])
+        .commit(Commit::Transactional("tally-1".to_owned()))
+)]
+async fn tally(
+    orders: &[Order],
+    ctx: &mut Context<'_, KafkaBatchContext, Tries>,
+    Ctx(position): Ctx<BatchPosition>,
+    Out(totals): Out<impl Publisher<Options = EosOptions>, Totals>,
+) -> HandlerOutcome {
+    let first_try = ctx.state().fetch_add(1, Ordering::SeqCst) == 0;
+    let total = Billed {
+        id: orders.iter().map(|order| order.id).sum(),
+        // Larger than the producer accepts, so the publish fails and the window aborts.
+        pad: "x".repeat(if first_try { 2_000_000 } else { 0 }),
+    };
+    let sent = totals.message(&total).source(position).publish().await;
+    if sent.is_err() {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_publish_under_the_batch_position_commits_with_the_whole_batch() {
+    let tries = Tries::default();
+    let state = tries.clone();
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(move |()| async move { Ok::<_, Infallible>(state) })
+        .with_broker(broker(), |b| {
+            b.include(tally.batch(nonzero!(16)))
+                .out(Totals, KafkaEosPublish::new("tally-1"))
+                .out_retry(KafkaPublish::default())
+                .to("tally.deferred")
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    let kafka = tb.broker::<KafkaBroker>();
+
+    let (left, right) = tokio::join!(
+        kafka.message(&Order { id: 1 }).to("tally-left").publish(),
+        kafka.message(&Order { id: 2 }).to("tally-right").publish(),
+    );
+    left.expect("publish");
+    right.expect("publish");
+
+    let totals: Vec<u64> = kafka
+        .published::<Billed>("billed")
+        .decoded()
+        .into_iter()
+        .map(|billed| billed.id)
+        .collect();
+    assert_eq!(totals, [3], "one total of the whole batch");
+    kafka
+        .subscriber("tally-left,tally-right")
+        .assert_batch_sizes(&[2, 2]);
     assert_eq!(tries.load(Ordering::SeqCst), 2, "the batch came back");
     tb.shutdown().await.expect("shutdown");
 }
@@ -303,10 +368,7 @@ async fn bill(order: &Order) -> Billed {
     KafkaTopic::new("orders-in").commit(Commit::Transactional("fenced-1".to_owned())),
     reply
 )]
-async fn bill_in_batches(
-    orders: &[Order],
-    _ctx: &mut Context<'_, KafkaBatchContext>,
-) -> Vec<Billed> {
+async fn bill_in_batches(orders: &[Order], _: Ctx<BatchPosition>) -> Vec<Billed> {
     orders
         .iter()
         .map(|order| Billed {
