@@ -1165,3 +1165,70 @@ async fn a_producer_fenced_by_a_newer_one_goes_on_beside_it() {
         .expect("the newer one still works");
     newer.commit().await.expect("the newer one commits");
 }
+
+/// The counts a delivery reports before and after `retry()` brought its record back.
+async fn counts_around_a_retry<S>(stream: &mut S) -> [Option<u64>; 2]
+where
+    S: Stream<Item = Result<KafkaMessage, KafkaError>> + Unpin,
+{
+    let first = ready(stream).expect("the record");
+    let before = first.redelivery_count();
+    first.nack(true).await.expect("retry");
+    let back = ready(stream).expect("the record again");
+    let after = back.redelivery_count();
+    back.nack(true).await.expect("retry");
+    [before, after]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seek_starts_the_count_of_a_retried_record_over() {
+    let broker = connected().await;
+    publish(&broker, "seek-count", b"a").await;
+    let mut subscriber = eos_source(&broker, "seek-count", "seek-count").await;
+    let seeker = subscriber.seeker();
+    let mut stream = Box::pin(subscriber.stream());
+    assert_eq!(counts_around_a_retry(&mut stream).await, [Some(1), Some(2)]);
+    seeker
+        .seek(KafkaPosition::earliest())
+        .await
+        .expect("seek back");
+    let again = ready(&mut stream).expect("the record after the seek");
+    assert_eq!(again.redelivery_count(), Some(1));
+    again.ack().await.expect("ack");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoke_starts_the_count_of_a_retried_record_over() {
+    let broker = connected().await;
+    publish(&broker, "revoke-count", b"a").await;
+    let mut first = eos_source(&broker, "revoke-count", "revoke-count").await;
+    let mut stream = Box::pin(first.stream());
+    assert_eq!(counts_around_a_retry(&mut stream).await, [Some(1), Some(2)]);
+    // A second member comes and goes: each rebalance takes the partition from the first.
+    let second = eos_source(&broker, "revoke-count", "revoke-count").await;
+    drop(second);
+    let again = ready(&mut stream).expect("the record after the rebalance");
+    assert_eq!(again.redelivery_count(), Some(1));
+    again.ack().await.expect("ack");
+}
+
+#[tokio::test(start_paused = true)]
+async fn tracked_and_auto_commits_report_no_count() {
+    let broker = connected().await;
+    for (topic, commit) in [
+        ("tracked-count", Commit::Tracked),
+        ("auto-count", Commit::Auto),
+    ] {
+        publish(&broker, topic, b"a").await;
+        let mut subscriber = KafkaTopic::new(topic)
+            .group(topic)
+            .start(StartOffset::Earliest)
+            .commit(commit)
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        let mut stream = Box::pin(subscriber.stream());
+        let msg = ready(&mut stream).expect("the record");
+        assert_eq!(msg.redelivery_count(), None, "{topic}");
+    }
+}
