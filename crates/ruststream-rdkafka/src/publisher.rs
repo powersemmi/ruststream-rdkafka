@@ -75,6 +75,26 @@ fn pace(turn: Instant) {
     }
 }
 
+/// Repeats `end`, a commit or an abort that succeeded, until the client answers that it has no
+/// transaction to end. librdkafka can take the result of an earlier step of a resumed call for the
+/// one of its last step: it then reports success, stays in `CommitNotAcked` or `AbortedNotAcked`
+/// and refuses every later begin. The repeated call takes the step left out, and asks the cluster
+/// nothing. Blocks.
+fn acknowledge(deadline: Instant, mut end: impl FnMut() -> Result<(), ClientError>) {
+    loop {
+        let turn = Instant::now();
+        match end() {
+            Ok(()) => {}
+            Err(err) if matches!(Failure::of(&err), Failure::Unanswered) => pace(turn),
+            // Nothing is left to end. A producer that died meanwhile says so to the next begin.
+            Err(_) => return,
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
 /// What one Kafka record carries beyond its topic, payload and headers.
 ///
 /// A publish builder writes these through the steps of [`KafkaPublishSteps`]; nothing else needs
@@ -1374,7 +1394,8 @@ impl TxInner {
     ) -> Result<(), KafkaError> {
         // Only the first call of a transaction gets here with its records unflushed: a flush
         // that failed on a resumed commit would abort a commit already sent.
-        if matches!(self.current().state, TxState::Flushing(_)) {
+        let mut resumed = !matches!(self.current().state, TxState::Flushing(_));
+        if !resumed {
             self.flush(producer, since)?;
             self.transaction().state = TxState::Unresolved {
                 sent: Sent::Commit,
@@ -1384,6 +1405,11 @@ impl TxInner {
         loop {
             let turn = Instant::now();
             let Err(err) = producer.commit_transaction(CALL_SLICE) else {
+                if resumed {
+                    acknowledge(Instant::now() + CALL_SLICE, || {
+                        producer.commit_transaction(CALL_SLICE)
+                    });
+                }
                 self.transaction().state = TxState::Idle;
                 return Ok(());
             };
@@ -1393,6 +1419,7 @@ impl TxInner {
                     return Err(KafkaError::publish(err));
                 }
                 Failure::Unanswered => {
+                    resumed = true;
                     // Before the checks: a caller that resumes past the transaction's time
                     // must not spin either.
                     pace(turn);
@@ -1458,6 +1485,10 @@ impl TxInner {
         loop {
             let turn = Instant::now();
             let Err(err) = producer.abort_transaction(CALL_SLICE) else {
+                // Always: whether an earlier call left this abort unanswered is not recorded.
+                acknowledge(Instant::now() + CALL_SLICE, || {
+                    producer.abort_transaction(CALL_SLICE)
+                });
                 self.transaction().state = TxState::Idle;
                 return Ok(());
             };
@@ -2487,6 +2518,34 @@ mod tests {
             &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED],
         );
         publisher.commit().await.expect_err("fenced");
+    }
+
+    /// An end that reports success and leaves the client in the transaction is asked again, until
+    /// the client can begin the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_success_that_left_the_transaction_unfinished_is_asked_again() {
+        for sent in [Sent::Commit, Sent::Abort] {
+            let (_cluster, publisher) = on_mock("unfinished").await;
+            let TxProducer::Kafka(producer) = publisher.inner.current().producer.clone() else {
+                panic!("a mock cluster is reached through librdkafka");
+            };
+            producer.begin_transaction().expect("begin");
+
+            // The first success is the one librdkafka reports too early: it ends nothing.
+            let mut answers = Vec::new();
+            acknowledge(Instant::now() + Duration::from_secs(10), || {
+                let answer = match (answers.len(), sent) {
+                    (0, _) => Ok(()),
+                    (_, Sent::Commit) => producer.commit_transaction(CALL_SLICE),
+                    (_, Sent::Abort) => producer.abort_transaction(CALL_SLICE),
+                };
+                answers.push(answer.is_ok());
+                answer
+            });
+
+            assert_eq!(answers, [true, true, false], "{sent:?}");
+            producer.begin_transaction().expect("the next transaction");
+        }
     }
 
     fn current_id(publisher: &KafkaTransactionalPublisher) -> String {
