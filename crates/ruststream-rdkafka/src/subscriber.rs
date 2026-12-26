@@ -691,6 +691,25 @@ fn attended(
         .map(Ahead::Read)
 }
 
+/// Fills a batch that opened with a handed-back delivery with the others that wait, up to its
+/// size, and then with the record read ahead: what was handed back goes before anything new, so
+/// a new record joins the batch only once none of them is left.
+fn gather_handed_back(tracker: &CommitTracker, batch: &mut Vec<KafkaMessage>, size: usize) {
+    while batch.len() < size
+        && let Some(delivery) = tracker.attention.take_requeued()
+    {
+        if delivery.is_current() {
+            batch.push(delivery);
+        }
+    }
+    if batch.len() < size
+        && let Some(delivery) = tracker.attention.take_ahead()
+        && delivery.is_current()
+    {
+        batch.push(delivery);
+    }
+}
+
 /// Moves one partition of a live consumer back, after an aborted exactly-once window.
 fn seek_back(cart: &Cart, rewind: &Rewind) -> Result<(), KafkaError> {
     cart.consumer
@@ -888,7 +907,7 @@ impl BatchSubscriber for KafkaSubscriber {
             async move |(sub, tracker, cart, size), mut batch: Vec<KafkaMessage>| {
                 // Wait for the batch's first delivery, or for what waits ahead of the fetch
                 // queue - see `stream` for why the wait is a select and not a check.
-                let first = loop {
+                let (first, handed_back) = loop {
                     let woken = tracker.attention.waiter();
                     let waiting = if tracker.attention.raised() {
                         attended(
@@ -900,7 +919,8 @@ impl BatchSubscriber for KafkaSubscriber {
                         None
                     };
                     match waiting {
-                        Some(Ahead::Returned(delivery) | Ahead::Read(delivery)) => break delivery,
+                        Some(Ahead::Returned(delivery)) => break (delivery, true),
+                        Some(Ahead::Read(delivery)) => break (delivery, false),
                         Some(Ahead::Failed(err)) => {
                             drop(woken);
                             return (Some(Err(err)), (sub, tracker, cart, size), batch);
@@ -913,7 +933,7 @@ impl BatchSubscriber for KafkaSubscriber {
                         received = HeldRecord::next(&cart) => received,
                     };
                     match received {
-                        Ok(record) => break sub.map_delivery(record),
+                        Ok(record) => break (sub.map_delivery(record), false),
                         Err(err) if is_transient(&err) => sub.note_transient(&err),
                         Err(err) => {
                             let failed = Some(Err(KafkaError::consume(err)));
@@ -924,12 +944,8 @@ impl BatchSubscriber for KafkaSubscriber {
                 sub.note_recovered();
 
                 batch.push(first);
-                // The record read ahead was fetched before anything the drain can take.
-                if batch.len() < size
-                    && let Some(delivery) = tracker.attention.take_ahead()
-                    && delivery.is_current()
-                {
-                    batch.push(delivery);
+                if handed_back {
+                    gather_handed_back(&tracker, &mut batch, size);
                 }
                 // Drain what is already fetched, stopping at the batch size; recv is cancel safe,
                 // so dropping the probe future loses nothing.
@@ -971,7 +987,7 @@ mod in_process {
     use futures::Stream;
     use ruststream::BatchStream;
 
-    use super::{Ahead, KafkaSubscriber, attended};
+    use super::{Ahead, KafkaSubscriber, attended, gather_handed_back};
     use crate::batch::Refill;
     use crate::error::KafkaError;
     use crate::in_process::{InProcessRecord, Member};
@@ -1066,14 +1082,17 @@ mod in_process {
                 if let Some(err) = failed {
                     return (Some(Err(err)), (sub, member, shared, size, None), batch);
                 }
-                let first = match turn(&member, &shared.tracker).await {
-                    Turn::Attended(Ok(delivery)) => delivery,
-                    Turn::Fetched(Ok(record)) => deliver(sub, &shared, record),
+                let (first, handed_back) = match turn(&member, &shared.tracker).await {
+                    Turn::Attended(Ok(delivery)) => (delivery, true),
+                    Turn::Fetched(Ok(record)) => (deliver(sub, &shared, record), false),
                     Turn::Attended(Err(err)) | Turn::Fetched(Err(err)) => {
                         return (Some(Err(err)), (sub, member, shared, size, None), batch);
                     }
                 };
                 batch.push(first);
+                if handed_back {
+                    gather_handed_back(&shared.tracker, &mut batch, size);
+                }
                 let mut failed = None;
                 while batch.len() < size {
                     match member.fetch() {
@@ -1112,6 +1131,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "testing")]
     use crate::{KafkaBroker, KafkaPublish, KafkaTopic};
+    #[cfg(feature = "testing")]
+    use rdkafka::types::RDKafkaErrorCode;
 
     #[test]
     fn a_seek_back_that_fails_is_asked_for_again_with_the_next_record() {
@@ -1144,6 +1165,73 @@ mod tests {
             tracker.read_position(tracker.delivered(&topic, 0, 4)),
             replay
         );
+    }
+
+    /// The error of a poll is yielded once, and what waits comes after it in order: what was
+    /// handed back, then the record read ahead.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn the_record_read_ahead_goes_out_after_what_was_handed_back() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        for _ in 0..3 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let mut subscriber = KafkaTopic::new("in")
+            .group("ahead")
+            .start(crate::StartOffset::Earliest)
+            .commit(Commit::Tracked)
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        let mut taken = Vec::new();
+        {
+            let mut stream = pin!(subscriber.stream());
+            for _ in 0..3 {
+                let next = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+                taken.push(next.expect("a delivery").expect("readable"));
+            }
+        }
+        let tracker = Arc::clone(&subscriber.tracker);
+        tracker
+            .attention
+            .read_ahead(taken.pop().expect("the third"));
+        for delivery in taken {
+            tracker.attention.requeue(delivery);
+        }
+        let failed = attended(
+            &tracker,
+            |_| Ok(()),
+            || {
+                Some(rdkafka::error::KafkaError::MessageConsumption(
+                    RDKafkaErrorCode::Fail,
+                ))
+            },
+        );
+        assert!(matches!(failed, Some(Ahead::Failed(_))));
+        let Some(Ahead::Returned(first)) = attended(&tracker, |_| Ok(()), || None) else {
+            panic!("a handed-back delivery goes first");
+        };
+        let mut batch = vec![first];
+        gather_handed_back(&tracker, &mut batch, 4);
+        let offsets: Vec<i64> = batch.iter().map(KafkaMessage::offset).collect();
+        assert_eq!(offsets, [0, 1, 2]);
+        assert!(!tracker.attention.raised());
+
+        // One whose partition is to be read again meanwhile is dropped: the replay brings it.
+        let last = batch.pop().expect("the third");
+        tracker.attention.read_ahead(last);
+        tracker
+            .rewind(&Str::from_static("in"), 0)
+            .expect("the partition rewinds");
+        assert!(attended(&tracker, |_| Ok(()), || None).is_none());
+        assert!(!tracker.attention.raised());
     }
 
     /// A batch's block is written over once its first delivery and every position of it are
