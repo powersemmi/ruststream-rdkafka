@@ -3,8 +3,8 @@
 //! partitions of their topic with one partition kept for urgent ones.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_groups_and_ordering -- run
+//! just brokers-up
+//! cargo run --example guide_groups_and_ordering --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_rdkafka::context::keys::Offset;
@@ -38,7 +38,9 @@ struct Entry {
 struct Entries;
 
 #[subscriber(
-    KafkaTopic::new("transfers").lane_key(LaneKey::RecordKey),
+    KafkaTopic::new("transfers")
+        .lane_key(LaneKey::RecordKey)
+        .commit(Commit::Tracked),
     workers(8, by_key)
 )]
 async fn post(
@@ -124,7 +126,11 @@ struct Case {
 #[publishes(Case)]
 struct Cases;
 
-#[subscriber(KafkaTopic::new("card-disputes").group("case-intake"))]
+/// A refused case is retried as a copy at the end of `card-disputes`, and the third failure moves
+/// the dispute to `card-disputes.dlq`.
+#[subscriber(KafkaTopic::new("card-disputes")
+    .group("case-intake")
+    .commit(Commit::Tracked))]
 async fn open_case(
     dispute: &Dispute,
     Out(cases): Out<impl Publisher<Options = KafkaOptions>, Cases>,
@@ -162,6 +168,8 @@ fn service(broker: KafkaBroker) -> impl App<State = ()> {
             .transform(ToSourceTopic)
             // Partitions 0 and 1 share the regular cases evenly; partition 2 stays for urgent ones.
             .include(open_case)
+            .max_attempts(nonzero!(3u32))
+            .dead_letter("card-disputes.dlq")
             .out(Cases, Publish::default())
             .transform(RoundRobin::partitions(2))
             .build()
@@ -184,7 +192,7 @@ mod tests {
     use ruststream_rdkafka::prelude::*;
     use serde::Serialize;
 
-    use super::{AccountKey, Archived, Case, Cases, Entry, Transfer, app, live, service};
+    use super::{AccountKey, Archived, Case, Cases, Dispute, Entry, Transfer, app, live, service};
 
     /// A transfer as the payments service publishes it, keyed by its account.
     #[derive(Serialize, Outgoing)]
@@ -314,6 +322,36 @@ mod tests {
             .decoded_as::<Case>()
             .with(&Case { transfer_id: 5 })
             .with_options(&KafkaOptions::default().partition(0));
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    /// In process every topic has one partition, so an urgent case is refused, as a cluster
+    /// refuses a partition its topic does not have. The dispute is tried three times and then
+    /// dead-lettered.
+    #[tokio::test]
+    async fn a_refused_case_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+
+        tb.broker::<KafkaBroker>()
+            .message(&Raised {
+                transfer_id: 6,
+                urgent: true,
+            })
+            .publish()
+            .await?;
+
+        tb.broker::<KafkaBroker>()
+            .subscriber("card-disputes")
+            .assert_called(3)
+            .settled(HandlerOutcome::retry());
+        tb.broker::<KafkaBroker>()
+            .published::<Dispute>("card-disputes.dlq")
+            .assert_called_once()
+            .with(&Dispute {
+                transfer_id: 6,
+                urgent: true,
+            });
         tb.shutdown().await?;
         Ok(())
     }

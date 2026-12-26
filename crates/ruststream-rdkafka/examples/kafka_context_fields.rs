@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example kafka_context_fields --features testing
-//! cargo run --example kafka_context_fields -- run
+//! cargo run --example kafka_context_fields --features testing,ruststream/logging -- run
 //! ```
 
 use bytes::Bytes;

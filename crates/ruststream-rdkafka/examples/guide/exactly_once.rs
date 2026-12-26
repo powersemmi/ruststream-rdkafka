@@ -2,8 +2,8 @@
 //! transaction per partition under a worker pool, and an exactly-once pipeline.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_exactly_once -- run
+//! just brokers-up
+//! cargo run --example guide_exactly_once --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_rdkafka::prelude::*;

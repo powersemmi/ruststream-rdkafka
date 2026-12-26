@@ -141,6 +141,7 @@ fn service(broker: KafkaBroker) -> impl App<State = ()> {
 }
 
 fn app() -> impl App<State = ()> {
+    // `asyncapi gen` builds the app where the secret does not exist, so it may be empty.
     let password = env::var("KAFKA_PASSWORD").unwrap_or_default();
     service(broker(&password))
 }

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example kafka_settlement_commit --features testing
-//! cargo run --example kafka_settlement_commit -- run
+//! cargo run --example kafka_settlement_commit --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

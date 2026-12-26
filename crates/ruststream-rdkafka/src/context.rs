@@ -156,20 +156,17 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 /// # struct Order { id: u64, resume_at: Option<i64>, partition: i32 }
 ///
 /// /// The batch is settled first; the reposition then opens the next batch at the target the
-/// /// producer marked on one of the elements.
-/// #[subscriber(KafkaTopic::new("orders").group("orders-svc"))]
+/// /// producer marked on one of the elements. The target lies past the record that names it:
+/// /// an earlier one would read that record again, and it would ask again. A seek this member
+/// /// cannot make, to a partition another one holds, is logged: a retry would ask for it forever.
+/// #[subscriber(KafkaTopic::new("orders").group("orders-svc").commit(Commit::Tracked))]
 /// async fn reprocess(orders: &[Order], ctx: &mut Context<'_, KafkaBatchContext>) -> HandlerOutcome {
-///     let target = orders
-///         .iter()
-///         .find_map(|order| order.resume_at.map(|at| (order.partition, at)));
-///     if let Some((partition, at)) = target
-///         && ctx
-///             .context(SeekHandle)
-///             .seek(KafkaPosition::offset(partition, at))
-///             .await
-///             .is_err()
-///     {
-///         return HandlerOutcome::retry();
+///     for order in orders {
+///         let Some(at) = order.resume_at else { continue };
+///         let target = KafkaPosition::offset(order.partition, at);
+///         if let Err(error) = ctx.context(SeekHandle).seek(target).await {
+///             tracing::warn!(order.id, order.partition, %error, "not repositioned");
+///         }
 ///     }
 ///     HandlerOutcome::ack()
 /// }
@@ -403,17 +400,24 @@ pub mod keys {
     /// # #[derive(serde::Deserialize)]
     /// # struct Order { id: u64 }
     ///
-    /// /// Rewinds to the record it is holding when a downstream dependency is unavailable, so
-    /// /// the partition resumes here rather than from the group's committed position.
-    /// #[subscriber("orders")]
+    /// # async fn reserve(order: &Order) -> Result<(), ()> { Ok(()) }
+    ///
+    /// /// Rewinds to the record it is holding when a downstream dependency fails for a moment,
+    /// /// so the partition resumes here with this record and everything after it. While the
+    /// /// dependency stays down, the rewind loops without a pause.
+    /// #[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
     /// async fn place(
     ///     order: &Order,
     ///     Ctx(position): Ctx<Position>,
     ///     Ctx(seeker): Ctx<SeekHandle>,
     /// ) -> HandlerOutcome {
-    ///     if order.id == 0 && seeker.seek(position.into()).await.is_err() {
+    ///     if reserve(order).await.is_ok() {
+    ///         return HandlerOutcome::ack();
+    ///     }
+    ///     if seeker.seek(position.into()).await.is_err() {
     ///         return HandlerOutcome::retry();
     ///     }
+    ///     // The rewind brings the record back, and the ack of this delivery commits nothing.
     ///     HandlerOutcome::ack()
     /// }
     /// ```
@@ -477,7 +481,7 @@ pub mod keys {
     /// # struct Job { id: u64, resume_at: Option<i64> }
     ///
     /// /// Jumps the partition past a run the producer marked unprocessable.
-    /// #[subscriber("jobs")]
+    /// #[subscriber(KafkaTopic::new("jobs").group("jobs-svc").commit(Commit::Tracked))]
     /// async fn work(
     ///     job: &Job,
     ///     Ctx(partition): Ctx<Partition>,

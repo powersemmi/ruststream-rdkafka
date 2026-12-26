@@ -3,7 +3,7 @@
 //! tests are the same: the harness drives the app whatever form it is written in.
 //!
 //! ```text
-//! cargo run --example manual_kafka_testing --features testing -- run
+//! cargo run --example manual_kafka_testing --features testing,ruststream/logging -- run
 //! cargo test --example manual_kafka_testing --features testing
 //! ```
 
@@ -140,8 +140,10 @@ fn app() -> impl App<State = ()> {
         |b| {
             let accept = subscriber("payments", Accept)
                 .map_source(|_| KafkaTopic::new("payments").group("payments-svc"));
+            let refunds = subscriber("refunds", Refunds)
+                .map_source(|_| KafkaTopic::new("refunds").commit(Commit::Tracked));
             b.include(accept.build())
-                .include(subscriber("refunds", Refunds).build())
+                .include(refunds.build())
                 .out(Lines, Publish::default().transactional_id("refunds-svc-1"))
                 .build()
         },

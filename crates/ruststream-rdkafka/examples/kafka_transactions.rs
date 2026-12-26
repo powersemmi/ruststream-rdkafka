@@ -33,7 +33,7 @@ struct Shipment {
 struct Shipments;
 
 /// One shipment per item, published in one transaction.
-#[subscriber("orders")]
+#[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
 async fn ship(
     order: &Order,
     Out(shipments): Out<impl TransactionalPublisher, Shipments>,

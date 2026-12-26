@@ -37,7 +37,7 @@ struct Audit {
 struct Journal;
 
 /// Records every order in the audit journal; the app's layer frames the record.
-#[subscriber("orders")]
+#[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
 async fn audit(order: &Order, Out(journal): Out<impl Publisher, Journal>) -> HandlerOutcome {
     let record = Audit { order_id: order.id };
     if journal.message(&record).publish().await.is_err() {

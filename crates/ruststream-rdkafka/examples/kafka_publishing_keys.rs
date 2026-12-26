@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example kafka_publishing_keys --features testing
-//! cargo run --example kafka_publishing_keys -- run
+//! cargo run --example kafka_publishing_keys --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_rdkafka::prelude::*;
@@ -35,7 +35,7 @@ struct Shipment {
 #[publishes(Shipment)]
 struct Shipments;
 
-#[subscriber(KafkaTopic::new("orders").group("shipping"))]
+#[subscriber(KafkaTopic::new("orders").group("shipping").commit(Commit::Tracked))]
 async fn ship(order: &Order, Out(shipments): Out<impl Publisher, Shipments>) -> HandlerOutcome {
     let key = ShipmentKey {
         customer: order.customer.clone(),
@@ -48,6 +48,7 @@ async fn ship(order: &Order, Out(shipments): Out<impl Publisher, Shipments>) -> 
         .await
         .is_err()
     {
+        // The order comes back before the next one, so its customer's shipments keep their order.
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()

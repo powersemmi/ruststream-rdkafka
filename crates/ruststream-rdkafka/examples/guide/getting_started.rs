@@ -2,8 +2,8 @@
 //! consumer group `orders-svc`.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_getting_started -- run
+//! just brokers-up
+//! cargo run --example guide_getting_started --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_rdkafka::prelude::*;
