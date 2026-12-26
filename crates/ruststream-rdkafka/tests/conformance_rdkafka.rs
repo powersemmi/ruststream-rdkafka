@@ -9,10 +9,6 @@
 
 use std::time::Duration;
 
-use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 use ruststream::conformance::harness::InProcessBroker;
 use ruststream::conformance::helpers::unique_subject;
 use ruststream::conformance::in_process::Refusal;
@@ -36,34 +32,14 @@ fn kafka_url() -> Option<String> {
     live::url("KAFKA_TEST_URL")
 }
 
-/// Creates `topic` with `partitions` partitions on the cluster, accepting a topic that is
-/// already there.
-async fn create_topic_with(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    for result in results {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
-}
-
 /// Creates `topic` on the cluster with one partition, accepting a topic that is already there.
 async fn create_topic(url: &str, topic: &str) {
-    create_topic_with(url, topic, 1).await;
+    live::create_topic(url, topic, 1).await;
 }
 
 /// Creates `topic` from inside a synchronous suite factory.
 fn create_topic_now(url: &str, topic: &str, partitions: i32) {
-    task::block_in_place(|| Handle::current().block_on(create_topic_with(url, topic, partitions)));
+    task::block_in_place(|| Handle::current().block_on(live::create_topic(url, topic, partitions)));
 }
 
 /// The production broker as a service configures it.

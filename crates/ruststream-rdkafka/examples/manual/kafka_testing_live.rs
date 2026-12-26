@@ -77,10 +77,6 @@ mod tests {
     use std::process;
     use std::time::Duration;
 
-    use rdkafka::ClientConfig;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
-    use rdkafka::error::RDKafkaErrorCode;
     use ruststream::testing::TestApp;
     use ruststream_rdkafka::prelude::*;
 
@@ -125,16 +121,7 @@ mod tests {
     /// Creates `topic` unless the cluster has it: a group assigned a topic created after it
     /// subscribed reads it from `auto.offset.reset`, the end of the log by default.
     async fn ensure_topic(servers: &str, topic: &str) -> Result<(), Box<dyn Error>> {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", servers)
-            .create()?;
-        let topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-        for created in admin.create_topics([&topic], &AdminOptions::new()).await? {
-            match created {
-                Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-                Err((name, code)) => return Err(format!("creating {name} failed: {code}").into()),
-            }
-        }
+        live::create_topic(servers, topic, 1).await;
         Ok(())
     }
 }

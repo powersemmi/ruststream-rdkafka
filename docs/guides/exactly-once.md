@@ -38,6 +38,7 @@ The handler takes its slot as `Out<impl TransactionalPublisher, Shipments>`: it 
 Records published between [`begin_transaction`](api:ruststream::TransactionalPublisher::begin_transaction) and [`commit`](api:ruststream::TransactionalPublisher::commit) become visible together.
 [`abort`](api:ruststream::TransactionalPublisher::abort) discards them, so the first line of the order with an empty line never reaches a reader.
 Outside an open transaction the slot publishes like a plain one.
+It [refuses the record instead](../components/transactions/index.md#after-a-failure) after a failed begin, on a dead producer, while a commit is flushing, and while a commit or an abort is unanswered.
 A second `begin_transaction` while one is open reports [`KafkaError::TransactionBusy`](api:ruststream_rdkafka::KafkaError::TransactionBusy), and a `commit` or `abort` with nothing open reports [`KafkaError::NoTransaction`](api:ruststream_rdkafka::KafkaError::NoTransaction).
 
 The transaction covers the published lines and not the consumed order.
@@ -118,14 +119,19 @@ The mount site names the policy behind each slot and reply.
 </Tabs>
 
 [`transactional_id`](api:ruststream_rdkafka::KafkaPublish::transactional_id) turns the plain policy into a transactional one.
-One transactional id belongs to one live producer: a second producer that starts with the same id fences the first, and the first can no longer commit.
+One transactional id belongs to one live producer: a second producer that starts with the same id fences the first.
+The first then goes on under a derived id, `enrichment-1.r1`, so a shared id does not keep two instances from both writing.
 Give every running instance of the service its own id, for example from the pod's ordinal.
 
 [`per_partition`](../components/transactions/per-partition.md) makes the id a base: the publishers of `invoice` take the ids `invoicing-1-p0`, `invoicing-1-p1` and so on.
 
 [`EosPublish::new("enrichment-1")`](api:ruststream_rdkafka::KafkaEosPublish::new) is the pipeline, and its id is the one the subscription's commit mode names.
+Naming one id in several places of the service, on several slots or replies, shares one pipeline: one producer and one window.
+Give every such place the same settings, or the start refuses them.
 [`EosReplies`](../components/transactions/exactly-once/eos-replies.md) carries each delivery's source position onto its reply, which is how the pipeline pairs the two.
-Without it the first reply fails instead of leaving outside the transaction.
+Write it on every reply mount, and name the same id on the mount and in the subscription's commit mode.
+Where either is missing the reply is not published, and [the input can be lost](../components/transactions/exactly-once/eos-replies.md).
+A `TestApp` test that checks the reply catches this at once.
 
 ## The commit window
 
@@ -134,14 +140,25 @@ At the end of a window it waits for every delivery that published into it to set
 So a reply becomes visible at least one commit interval after the handler returned it.
 
 A failed publish, a failed commit or a delivery that does not settle in time aborts the window.
+The work of a window has nine tenths of the transaction's time, 54 seconds by default.
+A commit that was sent and not yet answered has not failed: the window waits for the answer before it does anything else.
 The consumers then seek back to the last committed offsets, and the whole window is handled again in a fresh transaction.
 The committed output still holds each reply once.
+
+A publish can also fail before it gets into a window, when the window cannot be opened or the commit before it has no answer.
+Its record is then read again once no window is open, even though its handler has settled it.
+While windows do not open, the next try comes no sooner than a second later.
+A handler that gives up a publish, under a timeout of its own or in `select!`, answers `retry()` if it still wants the result.
+
+A process killed before it asked for its commit leaves the transaction to the cluster: the replies stay invisible, the offsets do not move, and the orders are read again.
+At shutdown a handler may wait behind an unanswered commit for up to the transaction's time, which [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) shortens.
+Kubernetes kills a pod 30 seconds after `SIGTERM` by default, and under this pipeline nothing is lost or doubled by that.
 
 A `retry()` from a handler brings its record back at once.
 A record that has already published into the window takes the whole window with it: the window aborts and is handled again.
 
 The pipeline limits what its handlers can return and how they read:
 
-- The position never passes a record that is still being retried, so a window that holds later records of its partition waits for it. The wait ends at the transaction timeout, 30 seconds unless [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) sets another, and then the window replays.
-- [`retry_after`](../components/settlement/retries.md) does not belong in a pipeline handler: its delayed copy is published outside the window and breaks the pairing of records and offsets.
+- The position never passes a record that is still being retried, so a window that holds later records of its partition waits for it. The wait ends shortly before the transaction's time is over, after 54 seconds by default, and then the window replays. [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) sets the time.
+- `max_attempts(..)`, a dead letter and [`retry_after`](../components/settlement/retries.md) publish a copy outside the transaction, so a record that also comes back with an aborted window is processed twice; where that must not happen, a plain `retry()` without them makes no such copy.
 - [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) does not combine with `Commit::Transactional`, and such a subscription fails to start: the pipeline commits through the consumer group, and a reader of fixed partitions takes no part in one.

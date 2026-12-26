@@ -2,8 +2,8 @@
 //! starts at a moment, and handlers that move their own subscription.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_replay -- run
+//! just brokers-up
+//! cargo run --example guide_replay --features testing,ruststream/logging -- run
 //! ```
 
 // A test drives the app on its own task; the app's cold path carries no Send.
@@ -44,16 +44,36 @@ struct Projection {
 }
 
 impl Projection {
-    /// Applies `entry`, or clears the model and answers `false` when the entry belongs to a newer
-    /// revision, which the model has to be rebuilt for from the start of the log.
+    /// Applies `entry`, or leaves the model as it is and answers `false` when the entry belongs
+    /// to a newer revision, which the model has to be rebuilt for from the start of the log.
     fn apply(&mut self, entry: &Entry) -> bool {
         if entry.revision > self.revision {
-            self.revision = entry.revision;
-            self.balances.clear();
             return false;
         }
         *self.balances.entry(entry.account.clone()).or_default() += entry.amount_cents;
         true
+    }
+
+    /// Applies a whole batch, or none of it: the newer revision one of its entries belongs to is
+    /// answered instead.
+    fn apply_batch(&mut self, entries: &[Entry]) -> Option<u32> {
+        let newer = entries
+            .iter()
+            .map(|entry| entry.revision)
+            .find(|revision| *revision > self.revision);
+        if newer.is_none() {
+            for entry in entries {
+                self.apply(entry);
+            }
+        }
+        newer
+    }
+
+    /// Clears the model for `revision`. Called once the seek that reads the log again is
+    /// accepted, so a refused seek leaves the rebuild to be asked for again.
+    fn rebuild(&mut self, revision: u32) {
+        self.revision = revision;
+        self.balances.clear();
     }
 }
 
@@ -93,31 +113,35 @@ async fn project_balance(
     if seeker.seek(KafkaPosition::earliest()).await.is_err() {
         return HandlerOutcome::retry();
     }
+    ctx.state()
+        .balances
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .rebuild(entry.revision);
     HandlerOutcome::ack()
 }
 // --8<-- [end:balance]
 
 // --8<-- [start:batch]
-#[subscriber(KafkaTopic::new("card-entries")
-        .group("card-spend")
-        .commit(Commit::Tracked))]
+#[subscriber(
+    KafkaTopic::new("card-entries").group("card-spend").commit(Commit::Tracked),
+    start_at(KafkaPosition::earliest())
+)]
 async fn project_spend(
     entries: &[Entry],
     ctx: &mut Context<'_, KafkaBatchContext, Projections>,
 ) -> HandlerOutcome {
-    let applied = {
-        let mut spend = ctx
-            .state()
-            .spend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        entries.iter().all(|entry| spend.apply(entry))
-    };
-    if applied {
+    let newer = ctx
+        .state()
+        .spend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .apply_batch(entries);
+    let Some(revision) = newer else {
         tracing::info!(entries = entries.len(), "card spend updated");
         return HandlerOutcome::ack();
-    }
-    tracing::info!("new revision, rebuilding the card spend");
+    };
+    tracing::info!(revision, "new revision, rebuilding the card spend");
     if ctx
         .context(SeekHandle)
         .seek(KafkaPosition::earliest())
@@ -126,6 +150,11 @@ async fn project_spend(
     {
         return HandlerOutcome::retry();
     }
+    ctx.state()
+        .spend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .rebuild(revision);
     HandlerOutcome::ack()
 }
 // --8<-- [end:batch]
@@ -180,17 +209,13 @@ fn app() -> impl App<State = Projections> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, SystemTime};
 
-    use rdkafka::ClientConfig;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
-    use rdkafka::error::RDKafkaErrorCode;
     use ruststream::testing::TestApp;
     use ruststream_rdkafka::prelude::*;
     use serde::Serialize;
 
-    use super::{Projections, REVIEW_WINDOW, app, live, service};
+    use super::{Entry, Projection, Projections, REVIEW_WINDOW, app, live, service};
 
     /// A posting as the ledger publishes it.
     #[derive(Serialize, Outgoing)]
@@ -230,6 +255,50 @@ mod tests {
             .into_iter()
             .map(|entry| entry.id)
             .collect()
+    }
+
+    /// An in-process seek to the start of the log is never refused, so the model is asked
+    /// directly: until it is rebuilt, the redelivered posting asks again.
+    #[test]
+    fn a_rebuild_is_asked_for_until_it_has_started() {
+        let corrected = Entry {
+            id: 3,
+            account: "acc-1".to_owned(),
+            amount_cents: 100,
+            revision: 1,
+        };
+        let mut balances = Projection::default();
+
+        assert!(!balances.apply(&corrected));
+        assert!(!balances.apply(&corrected), "the redelivery asks again");
+        balances.rebuild(1);
+        assert!(balances.apply(&corrected));
+    }
+
+    #[test]
+    fn a_batch_with_a_newer_posting_is_applied_whole_after_the_rebuild() {
+        let entry = |id, revision| Entry {
+            id,
+            account: "acc-1".to_owned(),
+            amount_cents: 100,
+            revision,
+        };
+        let batch = [entry(1, 0), entry(2, 1)];
+        let mut spend = Projection::default();
+
+        assert_eq!(spend.apply_batch(&batch), Some(1));
+        assert!(
+            spend.balances.is_empty(),
+            "none of the batch is applied yet"
+        );
+        assert_eq!(
+            spend.apply_batch(&batch),
+            Some(1),
+            "the redelivery asks again"
+        );
+        spend.rebuild(1);
+        assert_eq!(spend.apply_batch(&batch), None);
+        assert_eq!(spend.balances["acc-1"], 200);
     }
 
     #[tokio::test]
@@ -296,22 +365,32 @@ mod tests {
             .expect("start live")
     }
 
-    /// Two starts of the service on the stand, in the groups the descriptors name. The topic is
-    /// recreated first, so no earlier run's commit applies; the second start replays what the
-    /// first one handled and committed.
+    /// Both replays on the stand, in the groups the descriptors name. One test holds both: each
+    /// starts the whole service, so two at once would share its partitions. The topics are
+    /// recreated, so no earlier run's records or commits apply.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_the_balances_replay_the_whole_log_on_every_start() {
+    async fn live_the_start_positions_replay_across_restarts() {
         let Some(url) = live::url("KAFKA_TEST_URL") else {
             return;
         };
-        recreate_topic(&url, "ledger").await;
+        // The manual twin of this example runs the same service.
+        let _stand = live::exclusive("guide-replay");
+        live::recreate_topic(&url, "payouts", 1).await;
+        the_balances_replay_the_whole_log(&url).await;
+        the_spend_replays_the_whole_log(&url).await;
+        the_review_starts_at_its_moment(&url).await;
+    }
+
+    /// Two starts: the second replays what the first one handled and committed.
+    async fn the_balances_replay_the_whole_log(url: &str) {
+        live::recreate_topic(url, "ledger", 1).await;
         let window = SystemTime::now() - REVIEW_WINDOW;
 
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         post(&tb, 1).await;
         tb.shutdown().await.expect("shutdown");
 
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         post(&tb, 2).await;
         // The harness waits for one delivery per publish; on one partition, what the start
         // position replays arrives ahead of the record published now.
@@ -319,27 +398,42 @@ mod tests {
         tb.shutdown().await.expect("shutdown");
     }
 
-    /// Three starts of the service on the stand. The third starts the review between payout 1
-    /// and payout 2, so it replays payout 2, which the group has committed, and skips payout 1.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_the_review_starts_at_its_moment() {
-        let Some(url) = live::url("KAFKA_TEST_URL") else {
-            return;
-        };
-        recreate_topic(&url, "payouts").await;
+    /// The spend lives in memory as the balances do, so the second start replays its log too.
+    async fn the_spend_replays_the_whole_log(url: &str) {
+        // Every start replays the ledger, so it is emptied to leave the card entries alone.
+        live::recreate_topic(url, "ledger", 1).await;
+        live::recreate_topic(url, "card-entries", 1).await;
         let window = SystemTime::now() - REVIEW_WINDOW;
 
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
+        spend(&tb, 1).await;
+        tb.shutdown().await.expect("shutdown");
+
+        let tb = start_live(url, window).await;
+        spend(&tb, 2).await;
+        assert_eq!(ids(&tb, "card-entries")[0], 1);
+        tb.shutdown().await.expect("shutdown");
+    }
+
+    /// Three starts. The third starts the review between payout 1 and payout 2, so it replays
+    /// payout 2, which the group has committed, and skips payout 1.
+    async fn the_review_starts_at_its_moment(url: &str) {
+        // Both logs are replayed on every start, so they are emptied to leave the payouts alone.
+        live::recreate_topic(url, "ledger", 1).await;
+        live::recreate_topic(url, "card-entries", 1).await;
+        let window = SystemTime::now() - REVIEW_WINDOW;
+
+        let tb = start_live(url, window).await;
         pay_out(&tb, 1).await;
         tb.shutdown().await.expect("shutdown");
 
         // Payout 1 is stamped before this moment, payout 2 after it.
         let review_from = SystemTime::now();
-        let tb = start_live(&url, window).await;
+        let tb = start_live(url, window).await;
         pay_out(&tb, 2).await;
         tb.shutdown().await.expect("shutdown");
 
-        let tb = start_live(&url, review_from).await;
+        let tb = start_live(url, review_from).await;
         pay_out(&tb, 3).await;
         assert_eq!(ids(&tb, "payouts")[0], 2);
         tb.shutdown().await.expect("shutdown");
@@ -354,6 +448,15 @@ mod tests {
             .expect("publish the posting");
     }
 
+    async fn spend(tb: &TestApp<Projections>, id: u64) {
+        tb.broker::<KafkaBroker>()
+            .message(&posted(id, 0))
+            .to("card-entries")
+            .publish()
+            .await
+            .expect("publish the card posting");
+    }
+
     async fn pay_out(tb: &TestApp<Projections>, id: u64) {
         tb.broker::<KafkaBroker>()
             .message(&PaidOut {
@@ -363,47 +466,5 @@ mod tests {
             .publish()
             .await
             .expect("publish the payout");
-    }
-
-    /// Deletes and recreates `topic` with one partition, so the run reads only what it
-    /// publishes.
-    async fn recreate_topic(url: &str, topic: &str) {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", url)
-            .create()
-            .expect("admin client");
-        let _ = admin
-            .delete_topics(&[topic], &AdminOptions::new())
-            .await
-            .expect("delete_topics call");
-        // Deletion completes asynchronously; each metadata fetch waits for the cluster's answer,
-        // so the loop is paced by the condition it waits for.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let metadata = admin
-                .inner()
-                .fetch_metadata(None, Duration::from_millis(500))
-                .expect("fetch_metadata call");
-            let present = metadata
-                .topics()
-                .iter()
-                .any(|known| known.name() == topic && known.error().is_none());
-            if !present {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "topic {topic} outlived its delete"
-            );
-        }
-        let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-        let results = admin
-            .create_topics([&new_topic], &AdminOptions::new())
-            .await
-            .expect("create_topics call");
-        match &results[0] {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("recreating {name} failed: {code}"),
-        }
     }
 }

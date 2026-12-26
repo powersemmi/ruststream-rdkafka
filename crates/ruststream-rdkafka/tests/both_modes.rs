@@ -11,10 +11,6 @@
 use std::process;
 use std::time::Duration;
 
-use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 use ruststream::runtime::{App, AppInfo, HandlerOutcome, RETRY_COUNT_HEADER, RustStream};
 use ruststream::testing::{Outcome, TestApp};
 use ruststream::{Outgoing, subscriber};
@@ -99,52 +95,11 @@ async fn live() {
         return;
     };
     // A fresh topic and a group of this run's own: nothing an earlier run left is read.
-    recreate_topic(&url, ORDERS).await;
+    live::recreate_topic(&url, ORDERS, 1).await;
     let group = format!("both-modes-{}", process::id());
     // A group forms on the stand in seconds, which the default deadline leaves too little room.
     let tb = TestApp::start_live_within(app(&url, &group), Duration::from_secs(30))
         .await
         .expect("start live");
     a_deferred_order_is_taken_when_its_copy_comes_back(tb).await;
-}
-
-/// Deletes and recreates `topic`, so the run reads only what it publishes.
-async fn recreate_topic(url: &str, topic: &str) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let _ = admin
-        .delete_topics(&[topic], &AdminOptions::new())
-        .await
-        .expect("delete_topics call");
-    // Deletion completes asynchronously; each metadata fetch waits for the cluster's answer, so
-    // the loop is paced by the condition it waits for.
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let metadata = admin
-            .inner()
-            .fetch_metadata(None, Duration::from_millis(500))
-            .expect("fetch_metadata call");
-        let present = metadata
-            .topics()
-            .iter()
-            .any(|known| known.name() == topic && known.error().is_none());
-        if !present {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "topic {topic} outlived its delete request",
-        );
-    }
-    let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    match &results[0] {
-        Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-        Err((name, code)) => panic!("recreating {name} failed: {code}"),
-    }
 }

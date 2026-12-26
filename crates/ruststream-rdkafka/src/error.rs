@@ -65,7 +65,25 @@ pub enum KafkaError {
         id: String,
     },
 
-    /// `commit` or `abort` was called with no transaction open on this publisher.
+    /// A commit or an abort was sent and not answered within the time the call had for it.
+    ///
+    /// The cluster may still apply it. The publisher holds the transaction and settles it before
+    /// it opens the next one: `commit` or `abort` again resumes the call, and so does
+    /// `begin_transaction`.
+    #[error(
+        "the commit or abort on publisher {id} was sent but not answered within the transaction's \
+         time; the records of a commit may or may not become visible, and the next \
+         `begin_transaction` settles it first"
+    )]
+    TransactionOutcomeUnknown {
+        /// The transactional id of the publisher the transaction runs on.
+        id: String,
+    },
+
+    /// No transaction is open on this publisher: `commit` or `abort` was called without one, or
+    /// a record meant for a transaction was refused, because its `begin_transaction` failed, the
+    /// producer is dead, or the transaction ended while the record waited for room in the
+    /// producer's queue.
     #[error("no transaction is open on publisher {id}; `begin_transaction` opens one")]
     NoTransaction {
         /// The transactional id of the publisher the call was made on.

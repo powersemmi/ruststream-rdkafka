@@ -14,7 +14,7 @@ members = [
 exclude = ["templates"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -23,8 +23,8 @@ homepage = "https://powersemmi.github.io/ruststream-rdkafka/latest/"
 authors = ["RustStream contributors"]
 
 [workspace.dependencies]
-ruststream-rdkafka = { path = "crates/ruststream-rdkafka", version = "0.8.0" }
-ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-macros", version = "0.8.0" }
+ruststream-rdkafka = { path = "crates/ruststream-rdkafka", version = "0.8.1" }
+ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-macros", version = "0.8.1" }
 
 # The client runs on tokio, so every build names the core's tokio runner.
 ruststream = { version = "0.8", default-features = false, features = ["tokio"] }
@@ -35,6 +35,7 @@ bytes = "1"
 # The cart a delivery carries its record on (see `record`).
 yoke = { version = "0.8", features = ["derive"] }
 futures = "0.3"
+proptest = "1.12.0"
 # The batch stream's pinned step (see `batch`): a projection, no runtime cost.
 pin-project-lite = "0.2"
 thiserror = "2"

@@ -25,9 +25,6 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
@@ -75,25 +72,6 @@ fn unique(base: &str) -> String {
     )
 }
 
-/// Creates `topic` up front, so the first subscribe does not race topic auto-creation.
-async fn create_topic(url: &str, topic: &str) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    for result in results {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
-}
-
 /// Fills `topic` with `count` records of `body`, each carrying the [`TRACE`] header.
 async fn fill(url: &str, topic: &str, body: &[u8], count: usize) {
     let producer: FutureProducer = ClientConfig::new()
@@ -136,7 +114,7 @@ async fn a_delivery_reads_the_body_where_librdkafka_left_it() {
         return;
     };
     let topic = unique("held-delivery");
-    create_topic(&url, &topic).await;
+    live::create_topic(&url, &topic, 1).await;
     let body = body();
     fill(&url, &topic, &body, WARM + 1).await;
 
@@ -190,7 +168,7 @@ async fn a_held_delivery_outlives_the_consumer_that_fetched_it() {
         return;
     };
     let topic = unique("held-delivery");
-    create_topic(&url, &topic).await;
+    live::create_topic(&url, &topic, 1).await;
     let body = body();
     fill(&url, &topic, &body, POLLS + 2).await;
 

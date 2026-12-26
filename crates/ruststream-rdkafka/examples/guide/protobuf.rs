@@ -2,8 +2,8 @@
 //! each label leaves framed under the schema id of its subject.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_protobuf --features protobuf,testing -- run
+//! just brokers-up
+//! cargo run --example guide_protobuf --features protobuf,testing,ruststream/logging -- run
 //! ```
 
 use ruststream_rdkafka::prelude::*;

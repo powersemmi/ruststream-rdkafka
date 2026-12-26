@@ -26,6 +26,7 @@ The cluster refuses what a cluster refuses: a partition the topic lacks, an ille
 
 A publish through the harness returns once every handler it woke has settled, a reply or a committed transaction included.
 The assertions that follow read finished state.
+Under [`Commit::Tracked`](../settlement/tracked.md) a `retry()` comes back at once, so a test of a failure that never passes ends only when [`.max_attempts(..)`](../settlement/retries.md) caps the retries.
 What only a cluster has, such as a topic with several partitions or the timing of a real group join, is for a [live test](./live.md).
 
 ## Example

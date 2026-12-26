@@ -19,6 +19,7 @@ A descriptor goes where the name goes, as the attribute's first argument.
 The manual form passes the name to [`subscriber(name, body)`](api:ruststream::runtime::subscriber), and a descriptor joins the chain through [`map_source`](api:ruststream::runtime::SubscriberSettings::map_source).
 A subscription is open once its group has assigned it its partitions, so everything published after startup reaches it.
 Startup waits for that assignment up to [`KafkaBroker::assignment_timeout`](api:ruststream_rdkafka::KafkaBroker::assignment_timeout), 60 seconds by default.
+An exactly-once subscription [may wait longer](../broker/startup.md).
 
 ## Example
 

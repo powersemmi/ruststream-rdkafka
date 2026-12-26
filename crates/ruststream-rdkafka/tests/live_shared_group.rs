@@ -10,10 +10,6 @@
 use std::process;
 use std::time::Duration;
 
-use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 use ruststream::runtime::{AppInfo, HandlerOutcome, RustStream, SubscriberSettings as _};
 use ruststream::testing::TestApp;
 use ruststream::{Outgoing, subscriber};
@@ -42,24 +38,6 @@ async fn take_refund(order: &Order) -> HandlerOutcome {
     HandlerOutcome::ack()
 }
 
-async fn create_topic(url: &str, topic: &str) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-    for result in admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call")
-    {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
-}
-
 /// Two subscriptions in the broker's default group, on a fresh group with librdkafka's default
 /// `latest` reset: the second one joining hands the first its partition back, and a record
 /// published to either topic once the service is up is read.
@@ -71,8 +49,8 @@ async fn subscriptions_sharing_a_group_read_what_follows_startup() {
     let run = process::id();
     let orders = format!("shared-group-orders-{run}");
     let refunds = format!("shared-group-refunds-{run}");
-    create_topic(&url, &orders).await;
-    create_topic(&url, &refunds).await;
+    live::create_topic(&url, &orders, 1).await;
+    live::create_topic(&url, &refunds, 1).await;
     let (orders_source, refunds_source) = (KafkaTopic::new(&orders), KafkaTopic::new(&refunds));
     let app = RustStream::new(AppInfo::new("shared", "0.1.0")).with_broker(
         KafkaBroker::new([url.clone()]).default_group(format!("shared-group-{run}")),

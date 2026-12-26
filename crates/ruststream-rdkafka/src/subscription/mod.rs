@@ -164,6 +164,10 @@ pub enum Commit {
     /// and `enable.auto.offset.store` are switched off; `ack` advances the shared watermark
     /// exactly like [`Tracked`](Self::Tracked), and the pipeline picks the watermark up at its
     /// next window commit.
+    ///
+    /// The id needs a publisher that names it, a [`KafkaEosPublish`](crate::KafkaEosPublish)
+    /// mounted with the same id: without one the subscription's offsets are not committed, its
+    /// records are read again after a restart, and its close logs a warning.
     Transactional(String),
 }
 

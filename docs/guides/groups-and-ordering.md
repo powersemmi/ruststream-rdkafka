@@ -17,7 +17,9 @@ It posts transfers to account ledgers, screens them for fraud, keeps an index of
 
 Kafka keeps the order of records inside one partition.
 Records with the same key land on the same partition, so the order of each key holds.
-`post` reads transfers keyed by account and handles up to eight at once without breaking that order.
+`post` reads transfers keyed by account and handles up to eight at once without breaking that order, as long as nothing is retried.
+A transfer whose entry was not published comes back: under `Commit::Tracked`, `retry()` [delivers it again](../components/settlement/tracked.md).
+A later transfer of the same account that already waits on the same lane may run before it.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
@@ -77,7 +79,7 @@ That is the case on its first run and after retention deleted its offset.
 [`Assignment`](../components/subscriptions/assignment.md) picks how the group shares partitions among its members.
 `CooperativeSticky` moves only the partitions that change owner when a member joins or leaves, so the others keep running.
 
-Startup waits until the group has assigned this member its partitions, up to [`assignment_timeout`](../components/broker/startup.md) (60 seconds by default).
+Startup waits until the group has assigned this member its partitions, up to [`assignment_timeout`](../components/broker/startup.md) (60 seconds by default; an exactly-once subscription [may wait longer](../components/broker/startup.md)).
 After that, every record published to the topic reaches the subscription.
 Give each subscription of a service its own group.
 Two subscriptions of different topics in one group rebalance each other: when the second joins, the first loses its partitions for a moment.
@@ -135,6 +137,9 @@ That topic has three partitions: 0 and 1 share the regular cases evenly, and par
 It is a step of [`KafkaPublishSteps`](api:ruststream_rdkafka::KafkaPublishSteps), so the slot is bounded `Publisher<Options = KafkaOptions>` to offer it.
 A pinned partition wins over the record key, and the record key wins over librdkafka's partitioner.
 A partition the topic does not have fails the publish.
+
+`open_case` answers a refused case with `retry()`, and the app caps it: the dispute comes back as a copy at the end of `card-disputes`, and the third failure [moves it](../components/settlement/retries.md) to `card-disputes.dlq`.
+On a topic without partition 2 every urgent dispute ends up there.
 
 ## The app
 

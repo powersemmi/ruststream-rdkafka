@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example kafka_publishing_publish --features testing
-//! cargo run --example kafka_publishing_publish -- run
+//! cargo run --example kafka_publishing_publish --features testing,ruststream/logging -- run
 //! ```
 
 use std::time::Duration;

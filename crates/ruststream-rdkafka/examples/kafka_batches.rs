@@ -112,8 +112,11 @@ mod per_element {
     fn app() -> impl App<State = ()> {
         let broker = KafkaBroker::new(["localhost:9092"]);
         RustStream::new(AppInfo::new("payments", "0.1.0")).with_broker(broker, |b| {
-            // A delayed retry is a copy published back to the topic after the delay.
+            // A delayed retry is a copy published back to the topic after the delay. A payment
+            // still unsettled on the fifth check moves to the dead-letter topic.
             b.include(reconcile.batch(nonzero!(16)))
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("payments.unsettled")
                 .out_retry(Publish::default())
         })
     }
@@ -147,6 +150,34 @@ mod per_element {
             .map(|batch| batch.iter().map(|payment| payment.id).collect())
             .collect();
         assert_eq!(ids, [vec![1, 2, 3], vec![2]]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_payment_that_never_settles_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+
+        tb.broker::<KafkaBroker>()
+            .message(&Payment {
+                id: 7,
+                settled: false,
+            })
+            .publish()
+            .await?;
+        for _ in 0..8 {
+            tb.advance(RECHECK).await?;
+        }
+
+        tb.broker::<KafkaBroker>()
+            .subscriber("payments")
+            .assert_called(5);
+        tb.broker::<KafkaBroker>()
+            .published::<Payment>("payments.unsettled")
+            .assert_called_once()
+            .with(&Payment {
+                id: 7,
+                settled: false,
+            });
         Ok(())
     }
 }

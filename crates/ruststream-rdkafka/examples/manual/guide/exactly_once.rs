@@ -3,8 +3,8 @@
 //! is written by hand.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_exactly_once -- run
+//! just brokers-up
+//! cargo run --example manual_guide_exactly_once --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};
@@ -284,8 +284,7 @@ mod tests {
 
     use rdkafka::ClientConfig;
     use rdkafka::Message as _;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
+
     use rdkafka::consumer::{BaseConsumer, Consumer as _};
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_rdkafka::PARTITION_KEY_HEADER;
@@ -432,8 +431,8 @@ mod tests {
         let Some(url) = live::url("KAFKA_TEST_URL") else {
             return;
         };
-        recreate_topic(&url, "billable-orders", 2).await;
-        recreate_topic(&url, "invoice-items", 1).await;
+        live::recreate_topic(&url, "billable-orders", 2).await;
+        live::recreate_topic(&url, "invoice-items", 1).await;
         let tb = TestApp::start_live_within(
             service(KafkaBroker::new([url.as_str()])),
             Duration::from_secs(30),
@@ -499,35 +498,5 @@ mod tests {
             }
         }
         items
-    }
-
-    /// Deletes `topic` and creates it again with `partitions` partitions, so the run reads only
-    /// what it publishes.
-    async fn recreate_topic(url: &str, topic: &str, partitions: i32) {
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", url)
-            .create()
-            .expect("admin client");
-        let options = AdminOptions::new().operation_timeout(Some(Duration::from_secs(10)));
-        let _ = admin.delete_topics(&[topic], &options).await;
-        // Deletion completes asynchronously, and a create racing it fails with "already
-        // exists"; each attempt waits for the cluster's answer, so the loop is paced by it.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let created = admin
-                .create_topics(
-                    &[NewTopic::new(topic, partitions, TopicReplication::Fixed(1))],
-                    &options,
-                )
-                .await
-                .expect("create_topics call");
-            if created.iter().all(Result::is_ok) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{topic} was not recreated: {created:?}"
-            );
-        }
     }
 }

@@ -59,7 +59,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Keys](https://powersemmi.github.io/ruststream-rdkafka/latest/components/publishing/keys/): the partition-key header as the record's native key
 - [partition](https://powersemmi.github.io/ruststream-rdkafka/latest/components/publishing/partition/): one record pinned to a partition by a per-message setting
 - [RoundRobin](https://powersemmi.github.io/ruststream-rdkafka/latest/components/publishing/round-robin/): replies spread over a fixed partition count
-- [Durability](https://powersemmi.github.io/ruststream-rdkafka/latest/components/publishing/durability/): the producer's acks, and at-least-once from input to output
+- [Durability](https://powersemmi.github.io/ruststream-rdkafka/latest/components/publishing/durability/): the producer's acks, and at-least-once from input to an `Out` slot's output
 - [Transactions](https://powersemmi.github.io/ruststream-rdkafka/latest/components/transactions/): `transactional_id`, publishes that become visible together or not at all
 - [per_partition](https://powersemmi.github.io/ruststream-rdkafka/latest/components/transactions/per-partition/): a transactional publisher per source partition, for a worker pool
 - [Exactly once](https://powersemmi.github.io/ruststream-rdkafka/latest/components/transactions/exactly-once/): `EosPublish`, consumed offsets committed inside the producer's transaction

@@ -39,8 +39,8 @@ export const words = {
 велит [`auto.offset.reset`](../../components/subscriptions/start-offset.md): по умолчанию с конца журнала.
 
 Участник, который не присылает контрольные сигналы дольше `session.timeout.ms` (45 секунд в librdkafka),
-исключается из группы. Участник, который не берёт новую запись дольше `max.poll.interval.ms`
-(5 минут), тоже выходит из группы.
+исключается из группы. Участник, чей обработчик работает дольше `max.poll.interval.ms`
+(5 минут), всё это время не опрашивает Kafka и тоже выходит из группы.
 
 [`partition.assignment.strategy`](../../components/subscriptions/assignment.md) решает, как перебалансировка переносит партиции. Жадные
 стратегии, `range` и `roundrobin` (по умолчанию librdkafka берёт обе, `range` первой), отзывают

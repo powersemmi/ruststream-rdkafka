@@ -3,15 +3,15 @@
 //! `main` is written by hand.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_retries -- run
+//! just brokers-up
+//! cargo run --example manual_guide_retries --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;
 use std::future::{Future, ready};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ruststream::runtime::RETRY_COUNT_HEADER;
@@ -32,32 +32,27 @@ enum Refusal {
     Declined,
 }
 
-/// Stands in for the card processor's client.
+/// A card the processor is too busy for the first time it is asked.
+const BUSY_CARD: &str = "4000-busy";
+
+/// A card the processor never answers for.
+const SILENT_CARD: &str = "4000-silent";
+
+/// Stands in for the card processor's client: the card says how it answers.
 #[derive(Debug, Default)]
 struct Processor {
-    /// How many more calls find the processor busy.
-    busy_for: Mutex<u32>,
-    offline: AtomicBool,
+    /// Set by the first call for `BUSY_CARD`, which finds the processor busy.
+    was_busy: AtomicBool,
 }
 
 impl Processor {
-    async fn refund(&self, refund: &Refund) -> Result<(), Refusal> {
-        tokio::task::yield_now().await;
-        if self.offline.load(Ordering::Relaxed) {
-            return Err(Refusal::Unavailable);
-        }
-        if refund.card.is_empty() {
-            return Err(Refusal::Declined);
-        }
-        let busy = {
-            let mut busy_for = self.busy_for.lock().unwrap_or_else(PoisonError::into_inner);
-            let busy = *busy_for > 0;
-            if busy {
-                *busy_for -= 1;
-            }
-            busy
-        };
-        if busy { Err(Refusal::Busy) } else { Ok(()) }
+    fn refund(&self, refund: &Refund) -> impl Future<Output = Result<(), Refusal>> {
+        ready(match refund.card.as_str() {
+            "" => Err(Refusal::Declined),
+            SILENT_CARD => Err(Refusal::Unavailable),
+            BUSY_CARD if !self.was_busy.swap(true, Ordering::Relaxed) => Err(Refusal::Busy),
+            _ => Ok(()),
+        })
     }
 }
 
@@ -202,14 +197,12 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
 
     use ruststream::runtime::RETRY_COUNT_HEADER;
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_rdkafka::prelude::*;
 
-    use super::{BACKOFF, Clients, Processor, Refund, app};
+    use super::{BACKOFF, BUSY_CARD, Refund, SILENT_CARD, app};
 
     fn refund(id: u64) -> Refund {
         Refund {
@@ -219,21 +212,19 @@ mod tests {
         }
     }
 
-    fn with_processor(busy_for: u32, offline: bool) -> Clients {
-        Clients {
-            processor: Arc::new(Processor {
-                busy_for: Mutex::new(busy_for),
-                offline: AtomicBool::new(offline),
-            }),
+    fn refund_to(card: &str, id: u64) -> Refund {
+        Refund {
+            card: card.to_owned(),
+            ..refund(id)
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
+        let tb = TestApp::start(app()).await?;
 
         tb.broker::<KafkaBroker>()
-            .message(&refund(1))
+            .message(&refund_to(BUSY_CARD, 1))
             .to("refunds")
             .publish()
             .await?;
@@ -251,7 +242,7 @@ mod tests {
         tb.broker::<KafkaBroker>()
             .published::<Refund>("refunds")
             .assert_called(2)
-            .with(&refund(1))
+            .with(&refund_to(BUSY_CARD, 1))
             .with_header(RETRY_COUNT_HEADER, "1");
         tb.shutdown().await?;
         Ok(())
@@ -260,10 +251,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_processor_sends_the_refund_to_the_dead_letter_topic()
     -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
+        let tb = TestApp::start(app()).await?;
 
         tb.broker::<KafkaBroker>()
-            .message(&refund(2))
+            .message(&refund_to(SILENT_CARD, 2))
             .to("refunds")
             .publish()
             .await?;
@@ -274,7 +265,7 @@ mod tests {
         tb.broker::<KafkaBroker>()
             .published::<Refund>("refunds.dlq")
             .assert_called_once()
-            .with(&refund(2))
+            .with(&refund_to(SILENT_CARD, 2))
             .with_header(RETRY_COUNT_HEADER, "5");
         tb.broker::<KafkaBroker>()
             .subscriber("refunds.dlq")
@@ -311,10 +302,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_regional_copy_returns_to_its_own_topic() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
+        let tb = TestApp::start(app()).await?;
 
         tb.broker::<KafkaBroker>()
-            .message(&refund(4))
+            .message(&refund_to(BUSY_CARD, 4))
             .to("refunds.us")
             .publish()
             .await?;

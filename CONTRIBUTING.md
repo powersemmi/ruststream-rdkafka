@@ -53,7 +53,8 @@ just ci             # check and test, plus codespell, cargo deny and zizmor
 ```
 
 `just test` runs the suite in process; the live tests skip themselves there. `just test-brokers`
-starts the Compose stand, runs the whole suite against it with the live tests required, and stops
+starts the Compose stand, runs the whole suite against it with the live tests required, runs the
+integration suite once more without the `testing` feature, the build a service ships, and stops
 the stand.
 
 The broker contract is checked by the core's conformance suites in `tests/conformance_rdkafka.rs`.
@@ -85,7 +86,7 @@ cargo test --workspace --all-features --config "patch.crates-io.ruststream.path=
 
 From the core, `just brokers rdkafka` runs the same command against the core's working tree.
 
-For the live suite against the local core, start the stand, run the command `test-brokers` runs
+For the live suite against the local core, start the stand, run the suite as `test-brokers` does
 with the core patched in, and stop the stand:
 
 ```bash

@@ -27,7 +27,7 @@ The descriptors that set a group, several topics or exact partitions per subscri
 ## Example
 
 The service reads the topic `orders` in the group `orders-svc`.
-`cargo run --example kafka_quickstart --features testing -- run` starts it against a cluster on `localhost:9092`.
+`cargo run --example kafka_quickstart --features testing,ruststream/logging -- run` starts it against a cluster on `localhost:9092`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

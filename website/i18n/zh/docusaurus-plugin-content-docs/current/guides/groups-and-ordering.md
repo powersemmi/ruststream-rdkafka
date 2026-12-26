@@ -18,7 +18,9 @@ import TabItem from '@theme/TabItem';
 
 Kafka 在一个分区内保持记录的顺序。
 键相同的记录落到同一个分区，所以每个键的顺序得以保持。
-`post` 读取以账户为键的转账，最多同时处理八条，而且不打乱这个顺序。
+`post` 读取以账户为键的转账，最多同时处理八条，只要没有重试，就不会打乱这个顺序。
+账簿条目没有发布成功的转账会回来：在 `Commit::Tracked` 下，`retry()` [会再次投递它](../components/settlement/tracked.md)。
+同一账户中已经在同一个 worker 队列中排队的后续转账，可能会先于它处理。
 
 <Tabs groupId="api">
 <TabItem value="macros" label="宏">
@@ -78,7 +80,7 @@ Kafka 只在组内读取主题，所以两者都没有的服务会在启动时�
 [`Assignment`](../components/subscriptions/assignment.md) 选择组在成员之间分配分区的方式。
 有成员加入或离开时，`CooperativeSticky` 只移动换了主人的分区，其余分区继续运行。
 
-启动会等到组把分区分配给这个成员，最多等待 [`assignment_timeout`](../components/broker/startup.md)（默认 60 秒）。
+启动会等到组把分区分配给这个成员，最多等待 [`assignment_timeout`](../components/broker/startup.md)（默认 60 秒；精确一次订阅[可能等得更久](../components/broker/startup.md)）。
 此后，发布到该主题的每条记录都会到达订阅。
 给服务的每个订阅一个独立的组。
 同一个组里读取不同主题的两个订阅会互相触发再均衡：第二个加入时，第一个会短暂失去它的分区。
@@ -136,6 +138,9 @@ Kafka 只在组内读取主题，所以两者都没有的服务会在启动时�
 它是 [`KafkaPublishSteps`](api:ruststream_rdkafka::KafkaPublishSteps) 的一个步骤，所以槽位要以 `Publisher<Options = KafkaOptions>` 为约束才能提供它。
 固定的分区优先于记录键，记录键优先于 librdkafka 的分区器。
 主题中不存在的分区会让发布失败。
+
+案件发布失败时，`open_case` 返回 `retry()`，应用则限定了尝试次数：这条争议以副本形式回到 `card-disputes` 的末尾，第三次失败后[转入](../components/settlement/retries.md) `card-disputes.dlq`。
+如果主题没有分区 2，所有紧急争议最终都会进入那里。
 
 ## 应用 {/* #the-app */}
 

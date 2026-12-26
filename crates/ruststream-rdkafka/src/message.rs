@@ -13,8 +13,8 @@ use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, 
 use crate::convert;
 use crate::eos;
 use crate::record::{HeldRecord, Shared};
-use crate::seek::{KafkaPosition, KafkaSeeker};
-use crate::tracker::{CommitTracker, PartitionSlot, ReadPosition};
+use crate::seek::{KafkaPosition, KafkaSeeker, RecordPosition};
+use crate::tracker::{Batch, CommitTracker, PartitionSlot, ReadPosition};
 
 /// Header carrying a message's partition key, mapped onto Kafka's native record key.
 ///
@@ -39,8 +39,16 @@ pub(crate) enum Settlement {
     Tracked { slot: PartitionSlot },
     /// `Commit::Transactional`: an ack advances the shared watermark only - the EOS pipeline
     /// commits positions through the producer transaction, so nothing is stored here.
-    Transactional { slot: PartitionSlot },
+    Transactional {
+        slot: PartitionSlot,
+        /// The batch this delivery heads, when it is the first of one.
+        batch: Option<Batch>,
+    },
 }
+
+// The batch costs a delivery nothing: a settlement stays three words, as it is without one.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Settlement>() == 3 * size_of::<usize>());
 
 /// How a delivery answers [`IncomingMessage::partition_key`], which most deliveries are never
 /// asked.
@@ -211,6 +219,25 @@ impl KafkaMessage {
         self.record.shared().topic(self.topic.as_ref())
     }
 
+    /// This delivery's place in the log, for the context built off a batch: the topic is shared,
+    /// not copied.
+    pub(crate) fn record_position(&self) -> RecordPosition {
+        let batch = match &self.settlement {
+            Settlement::Transactional { batch, .. } => batch.clone(),
+            Settlement::Advisory | Settlement::Tracked { .. } => None,
+        };
+        RecordPosition::new(self.topic_name().clone(), self.partition(), self.offset)
+            .read_in(self.read_position())
+            .in_batch(batch)
+    }
+
+    /// Makes this delivery the first of `batch`.
+    pub(crate) fn head_batch(&mut self, head: Batch) {
+        if let Settlement::Transactional { batch, .. } = &mut self.settlement {
+            *batch = Some(head);
+        }
+    }
+
     /// The subscription's reposition handle, for the context built off a batch.
     pub(crate) fn seeker_handle(&self) -> Arc<KafkaSeeker> {
         Arc::clone(&self.record.shared().seeker)
@@ -227,16 +254,19 @@ impl KafkaMessage {
         &self.record.shared().tracker
     }
 
-    /// The partition this record was consumed from, under the name its pipeline enrolls it.
-    pub(crate) fn source_key(&self) -> (Str, i32) {
-        (self.topic_name().clone(), self.partition)
-    }
-
     /// The read position this delivery was pulled in, which an exactly-once pipeline tells it
     /// from a replay of its record by.
     pub(crate) fn read_position(&self) -> Option<ReadPosition> {
         match &self.settlement {
-            Settlement::Transactional { slot } => Some(self.tracker().read_position(*slot)),
+            Settlement::Transactional { slot, .. } => Some(self.tracker().read_position(*slot)),
+            Settlement::Advisory | Settlement::Tracked { .. } => None,
+        }
+    }
+
+    /// The slot and offset an exactly-once subscription's tracker knows this delivery by.
+    pub(crate) fn transactional_record(&self) -> Option<(PartitionSlot, i64)> {
+        match self.settlement {
+            Settlement::Transactional { slot, .. } => Some((slot, self.offset)),
             Settlement::Advisory | Settlement::Tracked { .. } => None,
         }
     }
@@ -292,13 +322,13 @@ impl KafkaMessage {
     pub(crate) fn is_current(&self) -> bool {
         match &self.settlement {
             Settlement::Advisory => true,
-            Settlement::Tracked { slot } | Settlement::Transactional { slot } => {
+            Settlement::Tracked { slot } | Settlement::Transactional { slot, .. } => {
                 self.record.shared().tracker.is_current(*slot)
             }
         }
     }
 
-    fn settle(self) -> Result<(), AckError> {
+    pub(crate) fn settle(self) -> Result<(), AckError> {
         match &self.settlement {
             Settlement::Advisory => Ok(()),
             Settlement::Tracked { slot } => self
@@ -309,7 +339,7 @@ impl KafkaMessage {
                     self.record.store(self.offset, position, target)
                 })
                 .map_err(|err| AckError::Broker(Box::new(err))),
-            Settlement::Transactional { slot } => {
+            Settlement::Transactional { slot, .. } => {
                 let infallible: Result<(), Infallible> = self.record.shared().tracker.settle_with(
                     *slot,
                     self.offset,
@@ -399,7 +429,7 @@ impl Settle for KafkaMessage {
                 Ok(())
             }
             // Handed back, or replayed with the window it published into (see `eos::retry`).
-            (true, Settlement::Transactional { slot }) => {
+            (true, Settlement::Transactional { slot, .. }) => {
                 let slot = *slot;
                 eos::retry(self, slot);
                 Ok(())

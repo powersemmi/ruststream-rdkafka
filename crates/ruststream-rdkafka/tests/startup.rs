@@ -2,15 +2,18 @@
 //! mock cluster: the cluster answers the requests that read where each partition starts with a
 //! retriable error first, as a real one does while a fresh topic elects its leaders or a broker
 //! hands its partitions over. The subscription opens once the leaders answer.
+//!
+//! A transactional publisher that cannot start says why.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
 use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
-use ruststream::{Broker, ConnectedBroker, Seekable as _, Seeker as _};
+use ruststream::{Broker, ConnectedBroker, PublishPolicy as _, Seekable as _, Seeker as _};
 use ruststream_rdkafka::{
-    ConnectedKafkaBroker, KafkaBroker, KafkaPartitions, KafkaPosition, KafkaTopic, StartOffset,
+    ConnectedKafkaBroker, KafkaBroker, KafkaPartitions, KafkaPosition, KafkaPublish, KafkaTopic,
+    StartOffset,
 };
 
 /// How many times in a row the mock cluster refuses to name where a partition ends. librdkafka
@@ -96,4 +99,62 @@ async fn a_seek_lands_while_a_leader_moves() {
 
     drop(subscriber);
     broker.shutdown().await.expect("shutdown");
+}
+
+/// Starting a transactional publisher with `timeout` on `broker`, and the error it fails with.
+async fn refused_start(broker: &ConnectedKafkaBroker, timeout: Duration) -> String {
+    KafkaPublish::default()
+        .transactional_id("refused")
+        .transaction_timeout(timeout)
+        .pair(broker)
+        .await
+        .expect_err("the publisher must not start")
+        .to_string()
+}
+
+/// A coordinator that does not answer fails the start after twice the transaction's time, naming
+/// the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coordinator_that_does_not_answer_fails_the_start() {
+    let cluster = Cluster::new(1).expect("mock cluster");
+    let broker = connected(cluster.bootstrap_servers()).await;
+    cluster
+        .broker_round_trip_time(1, Duration::from_secs(30))
+        .expect("delay");
+
+    let started = Instant::now();
+    let err = refused_start(&broker, Duration::from_secs(1)).await;
+    let took = started.elapsed();
+
+    assert!(err.contains("Timed out"), "{err}");
+    assert!(
+        (Duration::from_secs(2)..Duration::from_secs(10)).contains(&took),
+        "took {took:?}"
+    );
+}
+
+/// A time the client does not accept is refused before anything is sent, naming the property.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_timeout_below_the_clients_minimum_fails_the_start() {
+    let cluster = Cluster::new(1).expect("mock cluster");
+    let broker = connected(cluster.bootstrap_servers()).await;
+
+    let err = refused_start(&broker, Duration::from_millis(500)).await;
+
+    assert!(err.contains("transaction.timeout.ms"), "{err}");
+}
+
+/// A delivery report may not be waited for longer than the transaction lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_timeout_above_the_transaction_fails_the_start() {
+    let cluster = Cluster::new(1).expect("mock cluster");
+    let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+        .producer_config("message.timeout.ms", "20000")
+        .connect()
+        .await
+        .expect("connect");
+
+    let err = refused_start(&broker, Duration::from_secs(10)).await;
+
+    assert!(err.contains("message.timeout.ms"), "{err}");
 }

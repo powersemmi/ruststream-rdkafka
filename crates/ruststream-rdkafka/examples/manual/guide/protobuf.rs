@@ -3,8 +3,8 @@
 //! `main` is written by hand.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_protobuf --features protobuf,testing -- run
+//! just brokers-up
+//! cargo run --example manual_guide_protobuf --features protobuf,testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

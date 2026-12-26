@@ -23,6 +23,8 @@ A broker meets it in one of two ways.
 The codecs, [`AvroCodec`](../avro/index.md) and [`SchemaFramed`](./schema-framed.md), hold the format where a serializer belongs and take their schemas through a [`SchemaPrefetch`](./schema-prefetch.md).
 The [transcode](./json-transcode.md) converts at the broker's edges and leaves the handlers on plain JSON.
 The example holds the client as application state, and a handler asks it which schema a record was written with.
+A failed lookup is tried again after five seconds, as a copy at the end of `orders`.
+The fifth failure moves the record to `orders.dlq`.
 
 ## Example
 

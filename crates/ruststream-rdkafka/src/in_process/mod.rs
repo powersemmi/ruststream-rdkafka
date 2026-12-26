@@ -38,7 +38,7 @@ mod transaction;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use rdkafka::ClientConfig;
@@ -85,8 +85,6 @@ pub(crate) fn create_offline(config: &ClientConfig, kind: RDKafkaType) -> Result
 pub(crate) struct ProducerSettings {
     /// `message.max.bytes`: the largest record a producer hands the cluster.
     max_message_bytes: usize,
-    /// `transaction.timeout.ms`: how long the cluster lets a transaction stay open.
-    transaction_timeout: Duration,
 }
 
 impl ProducerSettings {
@@ -107,7 +105,6 @@ impl ProducerSettings {
         };
         Ok(Self {
             max_message_bytes: usize::try_from(number("message.max.bytes")?).unwrap_or(usize::MAX),
-            transaction_timeout: Duration::from_millis(number("transaction.timeout.ms")?),
         })
     }
 }
@@ -264,7 +261,7 @@ impl Cluster {
         }
         let mut state = self.lock();
         if let Some(producer) = transaction {
-            state.expire(self.settings.transaction_timeout);
+            state.expire();
             state.check_epoch(producer)?;
             if state.open_transaction(producer).is_none() {
                 return Err(KafkaError::Publish(
@@ -312,6 +309,24 @@ impl Cluster {
         drop(state);
         self.apply(changes);
         Ok(())
+    }
+
+    /// A topic of more partitions than one that comes into being by itself has.
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn create_partitioned(&self, topic: &str, partitions: usize) {
+        self.lock()
+            .topics
+            .insert(topic.to_owned(), Topic::new(partitions));
+    }
+
+    /// The offset `group` has committed for a partition.
+    #[cfg(test)]
+    pub(crate) fn committed(&self, group: &str, topic: &str, partition: i32) -> Option<i64> {
+        let state = self.lock();
+        let offsets = state.committed.get(group)?;
+        let committed = offsets.get(&(topic.to_owned(), partition)).copied();
+        drop(state);
+        committed
     }
 
     /// Every record visible on `topic`, in the order it was produced: what a `read_committed`
@@ -414,7 +429,7 @@ impl Cluster {
     /// nothing to hand out yet.
     fn fetch(&self, member: &Arc<Member>) -> Option<Result<InProcessRecord, KafkaError>> {
         let mut state = self.lock();
-        state.expire(self.settings.transaction_timeout);
+        state.expire();
         let fetched = state.fetch(member);
         let changes = state.reconcile();
         drop(state);

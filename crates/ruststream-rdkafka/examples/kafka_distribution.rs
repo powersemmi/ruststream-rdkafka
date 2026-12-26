@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! cargo test --example kafka_distribution --features testing
-//! cargo run --example kafka_distribution -- run
+//! cargo run --example kafka_distribution --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_rdkafka::prelude::*;

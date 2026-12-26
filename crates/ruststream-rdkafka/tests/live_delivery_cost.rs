@@ -22,10 +22,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{Consumer as _, StreamConsumer};
-use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::Message as _;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
@@ -68,25 +65,6 @@ fn unique(base: &str) -> String {
         process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-/// Creates `topic` up front, so the first subscribe does not race topic auto-creation.
-async fn create_topic(url: &str, topic: &str) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
-    let results = admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call");
-    for result in results {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
 }
 
 /// Fills `topic` with `count` keyless, header-free records: the shape whose per-delivery cost is
@@ -200,7 +178,7 @@ async fn a_delivery_allocates_only_its_payload_over_the_raw_loop() {
         return;
     };
     let topic = unique("delivery-cost");
-    create_topic(&url, &topic).await;
+    live::create_topic(&url, &topic, 1).await;
     fill(&url, &topic, WARM + 2 * STEP).await;
 
     let raw = raw_window(&url, &topic).await;
@@ -241,7 +219,7 @@ async fn a_delivery_context_is_built_without_allocating() {
         return;
     };
     let topic = unique("context-cost");
-    create_topic(&url, &topic).await;
+    live::create_topic(&url, &topic, 1).await;
     fill(&url, &topic, WARM).await;
 
     let broker = KafkaBroker::new([url.clone()])

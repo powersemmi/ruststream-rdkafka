@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example kafka_settlement_source_topic --features testing
-//! cargo run --example kafka_settlement_source_topic -- run
+//! cargo run --example kafka_settlement_source_topic --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

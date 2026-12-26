@@ -88,6 +88,9 @@ use crate::seek::RecordPosition;
 #[must_use]
 pub struct EosOptions {
     source: Option<RecordPosition>,
+    /// Set by `EosReplies` when the delivery it answers carries no source, so that the refusal
+    /// can name the subscription's commit mode rather than the transform that is already there.
+    uncommitted: bool,
     /// What the record carries as any Kafka record does.
     record: KafkaOptions,
 }
@@ -111,6 +114,14 @@ impl EosOptions {
     #[must_use]
     pub const fn source_setting(&self) -> Option<&RecordPosition> {
         self.source.as_ref()
+    }
+
+    pub(super) const fn mark_uncommitted(&mut self) {
+        self.uncommitted = true;
+    }
+
+    pub(super) const fn answers_uncommitted(&self) -> bool {
+        self.uncommitted
     }
 
     /// The partition this record is pinned to, or `None` when the partitioner places it.

@@ -30,7 +30,7 @@ use tokio::sync::futures::Notified;
 use tracing::warn;
 
 use crate::attention::Attention;
-use crate::eos::PipelineLink;
+use crate::eos::{PipelineInner, PipelineLink};
 use crate::error::KafkaError;
 use crate::seek::{self, KafkaPosition};
 use crate::startup::Startup;
@@ -41,10 +41,29 @@ use crate::startup::Startup;
 /// indexes the partition instead of hashing its name again. The generation is what makes a settle
 /// that arrives after a reposition (a seek, a revoke) a no-op rather than a move of a position
 /// that no longer describes what this consumer reads.
+///
+/// Packed to 12 bytes, so that a settlement's tag and this share three words with the batch a
+/// delivery heads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(Rust, packed(4))]
 pub(crate) struct PartitionSlot {
-    index: usize,
+    index: u32,
     generation: u64,
+}
+
+impl PartitionSlot {
+    fn new(index: usize, generation: u64) -> Self {
+        Self {
+            index: u32::try_from(index)
+                .expect("a subscription holds the state of fewer than 2^32 partitions in memory"),
+            generation,
+        }
+    }
+
+    /// Where the partition's state sits in its tracker.
+    const fn index(self) -> usize {
+        self.index as usize
+    }
 }
 
 /// One read position of one partition of one subscription: a [`PartitionSlot`] that also names
@@ -61,7 +80,7 @@ pub(crate) struct ReadPosition {
 impl ReadPosition {
     /// The partition this is a position of, among every partition of every subscription.
     pub(crate) const fn partition(self) -> (u64, usize) {
-        (self.tracker, self.slot.index)
+        (self.tracker, self.slot.index())
     }
 
     /// Which of the partition's positions this is; a later one is higher.
@@ -75,7 +94,9 @@ impl fmt::Display for ReadPosition {
         write!(
             f,
             "{}.{}.{}",
-            self.tracker, self.slot.index, self.slot.generation
+            self.tracker,
+            self.slot.index(),
+            self.generation()
         )
     }
 }
@@ -148,6 +169,31 @@ struct Assigned {
     last: Option<(Str, i32, usize)>,
 }
 
+/// The records one batch has of one partition, by the lowest and highest offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchPart {
+    index: usize,
+    generation: u64,
+    pub(crate) lowest: i64,
+    pub(crate) highest: i64,
+}
+
+impl BatchPart {
+    /// The partition's index among its subscription's.
+    pub(crate) const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The generation of the partition's read position its records were pulled in.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// What one batch holds of its subscription's partitions. Its first delivery carries it, and
+/// so does every position taken from that delivery.
+pub(crate) type Batch = Arc<Vec<BatchPart>>;
+
 impl Assigned {
     /// The slot of a partition, opening one the first time it is seen.
     fn slot(&mut self, topic: &Str, partition: i32) -> usize {
@@ -207,6 +253,20 @@ impl Outstanding {
     /// The lowest offset still open, which is what bounds the position that may be stored.
     fn lowest(&self) -> Option<i64> {
         self.0.front().copied()
+    }
+
+    /// Whether an offset within `lowest..=highest` is still open.
+    fn any_within(&self, lowest: i64, highest: i64) -> bool {
+        self.first_within(lowest, highest).is_some()
+    }
+
+    /// The lowest offset still open within `lowest..=highest`.
+    fn first_within(&self, lowest: i64, highest: i64) -> Option<i64> {
+        let from = self.0.partition_point(|&offset| offset < lowest);
+        self.0
+            .get(from)
+            .copied()
+            .filter(|&offset| offset <= highest)
     }
 
     /// Forgets every open offset, keeping the ring's capacity.
@@ -288,6 +348,13 @@ struct PartitionState {
     /// Offsets handed back with `nack(true)` that have not settled since. A window that covers
     /// one waits for its next try.
     retried: Vec<i64>,
+    /// The lowest offset a pipeline that does not commit this subscription refused a publish
+    /// for: the position never passes it, however its delivery and the later ones settle. A
+    /// reposition forgets it; the replay of an aborted window does not.
+    held: Option<i64>,
+    /// The lowest offset whose publish failed before any transaction could abort for it. The
+    /// partition is taken back to be read again once no window is open.
+    lost: Option<i64>,
 }
 
 impl PartitionState {
@@ -304,6 +371,8 @@ impl PartitionState {
             rewind: None,
             moved: false,
             retried: Vec::new(),
+            held: None,
+            lost: None,
         }
     }
 
@@ -318,6 +387,12 @@ impl PartitionState {
         self.highest = None;
         self.stored = None;
         self.rewind = None;
+        self.lost = None;
+    }
+
+    /// The lowest offset nothing may be committed at or past.
+    fn stop(&self) -> Option<i64> {
+        self.held.into_iter().chain(self.lost).min()
     }
 
     /// Starts the offset bookkeeping over at `offset` without touching the generation: a
@@ -341,6 +416,9 @@ pub(crate) struct CommitTracker {
     /// The exactly-once pipeline that commits this subscription's positions, under
     /// `Commit::Transactional`.
     pub(crate) pipeline: OnceLock<Arc<PipelineLink>>,
+    /// Holds that pipeline until the subscription closes: a service may drop its publishers
+    /// first, and the last positions are committed through it.
+    pub(crate) keeper: Mutex<Option<Arc<PipelineInner>>>,
     /// Woken whenever a stored position advances; the EOS committer waits on it for its
     /// settle condition.
     advanced: Notify,
@@ -358,6 +436,12 @@ pub(crate) struct CommitTracker {
     /// tracker is the one block the consumer's context, the stream and every delivery already
     /// share.
     pub(crate) attention: Attention,
+    /// Whether a batch was ever recorded, which is what tells a subscription that hands out
+    /// batches.
+    batched: AtomicBool,
+    /// Whether a partition is held or waits to be read again, which is all a publish of a well
+    /// mounted subscription reads of it.
+    holding: AtomicBool,
 }
 
 impl CommitTracker {
@@ -381,10 +465,7 @@ impl CommitTracker {
             // Pulled ahead of the seek that takes the partition back: the replay delivers this
             // record again, so this delivery settles into nothing.
             self.attention.call_rewind();
-            return PartitionSlot {
-                index,
-                generation: state.generation - 1,
-            };
+            return PartitionSlot::new(index, state.generation - 1);
         }
         match state.highest {
             Some(highest) if offset <= highest => state.replay_from(offset),
@@ -398,10 +479,94 @@ impl CommitTracker {
                 state.outstanding.insert(offset);
             }
         }
-        PartitionSlot {
-            index,
-            generation: state.generation,
+        PartitionSlot::new(index, state.generation)
+    }
+
+    /// Writes into `parts` what one batch whose collection ended holds, from each delivery's
+    /// slot and offset.
+    pub(crate) fn record_batch(
+        &self,
+        parts: &mut Vec<BatchPart>,
+        deliveries: impl Iterator<Item = (PartitionSlot, i64)>,
+    ) {
+        parts.clear();
+        for (slot, offset) in deliveries {
+            // A fetch hands over one partition's records in a run, so the last part matches.
+            let known = parts
+                .iter_mut()
+                .rev()
+                .find(|part| part.index == slot.index() && part.generation == slot.generation);
+            if let Some(part) = known {
+                part.lowest = part.lowest.min(offset);
+                part.highest = part.highest.max(offset);
+            } else {
+                parts.push(BatchPart {
+                    index: slot.index(),
+                    generation: slot.generation,
+                    lowest: offset,
+                    highest: offset,
+                });
+            }
         }
+        // The runtime's hand-over of a batch orders this before any publish of its handler.
+        self.batched.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this subscription ever recorded a batch.
+    pub(crate) fn hands_batches(&self) -> bool {
+        self.batched.load(Ordering::Relaxed)
+    }
+
+    /// The first partition of the batch that has been read again, or has gone to another owner,
+    /// since the batch was collected.
+    pub(crate) fn stale(&self, parts: &[BatchPart]) -> Option<(Str, i32)> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        parts
+            .iter()
+            .map(|part| (part, &partitions.states[part.index]))
+            .find(|(part, state)| part.generation != state.generation)
+            .map(|(_, state)| (state.topic.clone(), state.partition))
+    }
+
+    /// Calls `each` with every part of the batch and the name of its partition. `each` runs
+    /// while the tracker lock is held.
+    pub(crate) fn name_parts(
+        &self,
+        parts: &[BatchPart],
+        mut each: impl FnMut(&BatchPart, &Str, i32),
+    ) {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        for part in parts {
+            let state = &partitions.states[part.index];
+            each(part, &state.topic, state.partition);
+        }
+        drop(partitions);
+    }
+
+    /// Whether a part of the batch has an unsettled offset at or below what `held` names for its
+    /// partition.
+    pub(crate) fn open_within(
+        &self,
+        parts: &[BatchPart],
+        held: impl Fn(usize) -> Option<i64>,
+    ) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        parts.iter().any(|part| {
+            held(part.index).is_some_and(|held| {
+                partitions.states[part.index]
+                    .outstanding
+                    .any_within(part.lowest, part.highest.min(held))
+            })
+        })
     }
 
     /// Moves the bookkeeping of a partition to a fresh read position, as
@@ -421,6 +586,7 @@ impl CommitTracker {
         let index = partitions.slot(topic, partition);
         let state = &mut partitions.states[index];
         state.supersede();
+        state.held = None;
         state.resume = None;
         state.moved = true;
         drop(partitions);
@@ -435,7 +601,23 @@ impl CommitTracker {
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
-        partitions.states[slot.index].generation == slot.generation
+        partitions.states[slot.index()].generation == slot.generation
+    }
+
+    /// The first half of every [`ReadPosition::partition`] of this subscription.
+    pub(crate) const fn id(&self) -> u64 {
+        self.id.0
+    }
+
+    /// The slot of a partition this subscription has delivered from, unless a seek or a revoke
+    /// has moved it since the last delivery.
+    pub(crate) fn delivered_slot(&self, topic: &Str, partition: i32) -> Option<usize> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let index = *partitions.slots.get(&(topic.clone(), partition))?;
+        partitions.states[index].resume.map(|_| index)
     }
 
     /// The read position a delivery pulled under `slot` belongs to.
@@ -464,14 +646,26 @@ impl CommitTracker {
             .iter_mut()
             .enumerate()
             .filter_map(|(index, state)| {
-                mem::take(&mut state.moved).then(|| {
-                    self.read_position(PartitionSlot {
-                        index,
-                        generation: state.generation,
-                    })
-                })
+                mem::take(&mut state.moved)
+                    .then(|| self.read_position(PartitionSlot::new(index, state.generation)))
             })
             .collect()
+    }
+
+    /// Whether the partition still reads where this subscription left it: no seek and no revoke
+    /// has moved it since it last delivered.
+    pub(crate) fn holds(&self, topic: &Str, partition: i32) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .slots
+            .get(&(topic.clone(), partition))
+            .is_some_and(|index| {
+                let state = &partitions.states[*index];
+                !state.moved && state.resume.is_some()
+            })
     }
 
     /// Takes a partition back to where an aborted window has to read it again from, returning
@@ -497,9 +691,11 @@ impl CommitTracker {
         state.supersede();
         state.rewind = Some(target);
         let generation = state.generation;
+        let stopped = partitions.states.iter().any(|state| state.stop().is_some());
+        self.holding.store(stopped, Ordering::Relaxed);
         drop(partitions);
         self.attention.call_rewind();
-        Some(self.read_position(PartitionSlot { index, generation }))
+        Some(self.read_position(PartitionSlot::new(index, generation)))
     }
 
     /// The partitions the stream has yet to move back.
@@ -514,10 +710,7 @@ impl CommitTracker {
             .enumerate()
             .filter_map(|(index, state)| {
                 state.rewind.map(|offset| Rewind {
-                    slot: PartitionSlot {
-                        index,
-                        generation: state.generation,
-                    },
+                    slot: PartitionSlot::new(index, state.generation),
                     topic: state.topic.clone(),
                     partition: state.partition,
                     offset,
@@ -533,7 +726,7 @@ impl CommitTracker {
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
-        let state = &mut partitions.states[rewind.slot.index];
+        let state = &mut partitions.states[rewind.slot.index()];
         if state.generation == rewind.slot.generation {
             state.rewind = None;
         }
@@ -547,7 +740,7 @@ impl CommitTracker {
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
-        let state = &partitions.states[slot.index];
+        let state = &partitions.states[slot.index()];
         let current = (state.generation == slot.generation).then_some(state.moved);
         drop(partitions);
         current
@@ -559,7 +752,7 @@ impl CommitTracker {
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
-        let state = &mut partitions.states[slot.index];
+        let state = &mut partitions.states[slot.index()];
         if state.generation == slot.generation && !state.retried.contains(&offset) {
             state.retried.push(offset);
         }
@@ -585,13 +778,139 @@ impl CommitTracker {
             })
     }
 
+    /// Keeps the committed position of the partition at `index` behind the lowest offset of
+    /// `lowest..=highest` that has not settled, answering the offset the partition is held at.
+    ///
+    /// Nothing is held where all of them have settled, nor for a delivery of an earlier
+    /// `generation`: the replay or the partition's next owner delivers its record.
+    pub(crate) fn hold(
+        &self,
+        index: usize,
+        lowest: i64,
+        highest: i64,
+        generation: Option<u64>,
+    ) -> Option<i64> {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[index];
+        if generation.is_some_and(|generation| generation != state.generation) {
+            return None;
+        }
+        let open = state.outstanding.first_within(lowest, highest)?;
+        let held = state.held.map_or(open, |held| held.min(open));
+        state.held = Some(held);
+        // The hold wins: the record would be refused again however often it was read.
+        state.lost = state.lost.filter(|lost| *lost < held);
+        state.retried.retain(|retried| *retried < held);
+        self.holding.store(true, Ordering::Relaxed);
+        drop(partitions);
+        Some(held)
+    }
+
+    /// Marks the partition at `index` to be read again from the lowest delivery still open in
+    /// `lowest..=highest`, unless it is held there. Until then nothing is committed at or past
+    /// that offset. Answers whether it marked anything.
+    pub(crate) fn lose(
+        &self,
+        index: usize,
+        lowest: i64,
+        highest: i64,
+        generation: Option<u64>,
+    ) -> bool {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[index];
+        if generation.is_some_and(|generation| generation != state.generation) {
+            return false;
+        }
+        let Some(open) = state.outstanding.first_within(lowest, highest) else {
+            return false;
+        };
+        if state.held.is_some_and(|held| held <= open) {
+            return false;
+        }
+        let lost = state.lost.map_or(open, |lost| lost.min(open));
+        state.lost = Some(lost);
+        state.retried.retain(|retried| *retried < lost);
+        self.holding.store(true, Ordering::Relaxed);
+        drop(partitions);
+        true
+    }
+
+    /// Whether the record at `offset` of the partition at `index` is at or behind one marked to
+    /// be read again.
+    pub(crate) fn lost(&self, index: usize, offset: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions.states[index]
+            .lost
+            .is_some_and(|lost| lost <= offset)
+    }
+
+    /// Whether the record at `offset` is held or marked to be read again, or behind one that is.
+    pub(crate) fn stopped(&self, index: usize, offset: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions.states[index]
+            .stop()
+            .is_some_and(|stop| stop <= offset)
+    }
+
+    /// The partitions marked to be read again.
+    pub(crate) fn lost_partitions(&self) -> Vec<(Str, i32)> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .states
+            .iter()
+            .filter(|state| state.lost.is_some())
+            .map(|state| (state.topic.clone(), state.partition))
+            .collect()
+    }
+
+    /// Whether a partition is held or waits to be read again.
+    pub(crate) fn holds_back(&self) -> bool {
+        self.holding.load(Ordering::Relaxed)
+    }
+
+    /// The offset the partition at `index` is held at, when it is at or below `offset`.
+    pub(crate) fn held(&self, index: usize, offset: i64) -> Option<i64> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions.states[index].held.filter(|held| *held <= offset)
+    }
+
+    /// The lowest delivered offset of a partition that has not settled.
+    pub(crate) fn first_outstanding(&self, topic: &Str, partition: i32) -> Option<i64> {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions
+            .slots
+            .get(&(topic.clone(), partition))
+            .and_then(|index| partitions.states[*index].outstanding.lowest())
+    }
+
     /// Records that a pipeline committed `settled`: an abort from here on resumes after it.
     pub(crate) fn committed(&self, settled: &Settled) {
         let mut partitions = self
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
-        let state = &mut partitions.states[settled.slot.index];
+        let state = &mut partitions.states[settled.slot.index()];
         if state.generation == settled.slot.generation {
             state.resume = Some(settled.next);
         }
@@ -630,7 +949,7 @@ impl CommitTracker {
             .lock()
             .expect("commit tracker mutex poisoned");
         // A slot is only ever handed out by `delivered`, and the list it indexes never shrinks.
-        let state = &mut partitions.states[slot.index];
+        let state = &mut partitions.states[slot.index()];
         if state.generation != slot.generation {
             // The delivery was pulled before a reposition: its offset says nothing about the
             // position the subscription reads from now, so settling it must not move anything.
@@ -646,10 +965,13 @@ impl CommitTracker {
         let Some(highest) = state.highest else {
             return Ok(());
         };
-        let position = state
+        let mut position = state
             .outstanding
             .lowest()
             .map_or(highest, |lowest| lowest - 1);
+        if let Some(stop) = state.stop() {
+            position = position.min(stop - 1);
+        }
         if position < 0 || state.stored.is_some_and(|stored| position <= stored) {
             // Nothing committable yet (an unsettled delivery still bounds the position).
             return Ok(());
@@ -698,15 +1020,26 @@ impl CommitTracker {
             .enumerate()
             .filter_map(|(index, state)| {
                 state.stored.map(|stored| Settled {
-                    slot: PartitionSlot {
-                        index,
-                        generation: state.generation,
-                    },
+                    slot: PartitionSlot::new(index, state.generation),
                     partition: (state.topic.clone(), state.partition),
                     next: stored + 1,
                 })
             })
             .collect()
+    }
+
+    /// Whether a settled position is past the last one committed.
+    pub(crate) fn has_uncommitted(&self) -> bool {
+        self.partitions
+            .lock()
+            .expect("commit tracker mutex poisoned")
+            .states
+            .iter()
+            .any(|state| {
+                state
+                    .stored
+                    .is_some_and(|stored| state.resume.is_none_or(|resume| stored >= resume))
+            })
     }
 
     /// A waiter for the next stored-position advance. Create it BEFORE checking the awaited
@@ -778,8 +1111,9 @@ impl TrackingContext {
         *self.start.lock().expect("start position mutex poisoned") = Some(position);
     }
 
-    /// Takes the held start position, if any. It applies to one assignment: a later rebalance
-    /// discards a reposition like any other, and the group's committed offsets take over.
+    /// Takes the held start position, if any. It applies to one assignment, the first that holds
+    /// partitions: a later rebalance discards a reposition like any other, and the group's
+    /// committed offsets take over.
     fn take_start(&self) -> Option<KafkaPosition> {
         self.start
             .lock()
@@ -789,6 +1123,11 @@ impl TrackingContext {
 
     /// Writes the held start position, if any, into the assignment the group just handed over.
     fn open_at_start(&self, consumer: &BaseConsumer<Self>, partitions: &mut TopicPartitionList) {
+        // A group hands a member an empty assignment while others hold every partition, and an
+        // empty increment under the cooperative protocol: the position waits past both.
+        if partitions.count() == 0 {
+            return;
+        }
         let Some(position) = self.take_start() else {
             return;
         };
@@ -797,7 +1136,7 @@ impl TrackingContext {
             &self.tracker,
             partitions,
             &position,
-            self.startup.repeat_deadline(),
+            self.startup.repeat_deadlines().any,
         ) {
             // A callback can return nothing, so the failure travels to the subscriber instead:
             // reading from the group's committed position when the mount site named another one
@@ -951,10 +1290,109 @@ mod tests {
             .lock()
             .expect("commit tracker mutex poisoned");
         let index = partitions.slot(&Str::from(topic), partition);
-        PartitionSlot {
-            index,
-            generation: partitions.states[index].generation,
+        PartitionSlot::new(index, partitions.states[index].generation)
+    }
+
+    fn collect(tracker: &CommitTracker, records: &[(i32, i64)]) -> Vec<(PartitionSlot, i64)> {
+        records
+            .iter()
+            .map(|&(partition, offset)| (tracker.delivered(&topic(), partition, offset), offset))
+            .collect()
+    }
+
+    fn ranges(parts: &[BatchPart]) -> Vec<(usize, i64, i64)> {
+        parts
+            .iter()
+            .map(|part| (part.index, part.lowest, part.highest))
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_holds_the_lowest_and_highest_offset_of_each_partition() {
+        let tracker = CommitTracker::default();
+        let records = collect(&tracker, &[(0, 0), (1, 7), (0, 1), (0, 2)]);
+        let mut parts = Vec::new();
+        assert!(!tracker.hands_batches());
+        tracker.record_batch(&mut parts, records.into_iter());
+        assert!(tracker.hands_batches());
+        assert_eq!(ranges(&parts), [(0, 0, 2), (1, 7, 7)]);
+    }
+
+    /// A log that regressed replays the partition in the same read position: a delivery pulled
+    /// before it can still be handed back.
+    #[test]
+    fn a_delivery_from_before_a_replay_is_still_current() {
+        let tracker = CommitTracker::default();
+        let before = tracker.delivered(&topic(), 0, 1);
+        let replayed = tracker.delivered(&topic(), 0, 0);
+        assert!(tracker.is_current(before));
+        assert_eq!(before, replayed);
+    }
+
+    #[test]
+    fn a_batch_is_stale_once_a_partition_of_it_is_read_again() {
+        for gone in ["rewind", "seek"] {
+            let tracker = CommitTracker::default();
+            let records = collect(&tracker, &[(0, 0), (1, 0), (1, 1)]);
+            let mut parts = Vec::new();
+            tracker.record_batch(&mut parts, records.into_iter());
+            assert_eq!(tracker.stale(&parts), None, "{gone}");
+            match gone {
+                "rewind" => drop(tracker.rewind(&topic(), 1).expect("rewound")),
+                _ => tracker.reposition(&topic(), 1),
+            }
+            assert_eq!(tracker.stale(&parts), Some((topic(), 1)), "{gone}");
         }
+    }
+
+    #[test]
+    fn a_batch_is_open_while_an_offset_of_it_is_unsettled_within_reach() {
+        let tracker = CommitTracker::default();
+        let records = collect(&tracker, &[(0, 0), (0, 1)]);
+        let slot = records[0].0;
+        let mut parts = Vec::new();
+        tracker.record_batch(&mut parts, records.into_iter());
+        assert!(tracker.open_within(&parts, |_| Some(0)));
+        assert!(!tracker.open_within(&parts, |_| None), "not held");
+        settle_in(&tracker, 0, slot);
+        assert!(!tracker.open_within(&parts, |_| Some(0)), "settled");
+        assert!(tracker.open_within(&parts, |_| Some(1)));
+    }
+
+    #[test]
+    fn a_held_offset_bounds_the_position_until_a_reposition() {
+        let tracker = CommitTracker::default();
+        let first = tracker.delivered(&topic(), 0, 0);
+        for offset in 1..4 {
+            tracker.delivered(&topic(), 0, offset);
+        }
+        assert_eq!(tracker.hold(first.index(), 1, 1, None), Some(1));
+        for offset in 0..4 {
+            settle_in(&tracker, offset, first);
+        }
+        assert_eq!(tracker.stored_position(&topic(), 0), Some(0));
+        assert_eq!(tracker.held(first.index(), 0), None);
+        assert_eq!(tracker.held(first.index(), 3), Some(1));
+
+        // The replay of an aborted window reads under the same hold.
+        tracker.rewind(&topic(), 0).expect("rewound");
+        assert_eq!(tracker.held(first.index(), 3), Some(1));
+
+        tracker.reposition(&topic(), 0);
+        assert_eq!(tracker.held(first.index(), 3), None);
+    }
+
+    #[test]
+    fn a_settled_or_superseded_delivery_holds_nothing() {
+        let tracker = CommitTracker::default();
+        let first = tracker.delivered(&topic(), 0, 0);
+        settle_in(&tracker, 0, first);
+        assert_eq!(tracker.hold(first.index(), 0, 0, None), None);
+
+        tracker.delivered(&topic(), 0, 1);
+        let stale = first.generation + 1;
+        assert_eq!(tracker.hold(first.index(), 1, 1, Some(stale)), None);
+        assert!(!tracker.holds_back());
     }
 
     #[test]
@@ -1390,5 +1828,18 @@ mod tests {
         assert!(failed.is_err());
         // The failed settle consumed offset 0; the next settle advances past both.
         assert_eq!(settle(&tracker, 1), Some(1));
+    }
+
+    #[test]
+    fn a_hold_wins_over_reading_again() {
+        let tracker = CommitTracker::default();
+        for offset in 0..3 {
+            tracker.delivered(&topic(), 0, offset);
+        }
+        assert!(tracker.lose(0, 2, 2, None));
+        assert_eq!(tracker.hold(0, 1, 1, None), Some(1));
+        assert!(tracker.lost_partitions().is_empty(), "the hold covers it");
+        assert!(!tracker.lose(0, 2, 2, None), "behind the held offset");
+        assert!(tracker.lose(0, 0, 0, None), "ahead of it");
     }
 }

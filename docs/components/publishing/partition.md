@@ -21,6 +21,9 @@ The [in-process cluster](../testing/index.md) gives every topic one partition, s
 
 ## Example
 
+A pickup that cannot be dispatched is tried three times and then [moved](../settlement/retries.md) to `dispatch.orders.dlq`.
+Each retry is a copy published to the end of `dispatch.orders`, so the orders behind it run first.
+
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
 

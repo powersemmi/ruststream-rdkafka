@@ -7,13 +7,11 @@
 use std::collections::HashSet;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(feature = "testing")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, stream};
-use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
 #[cfg(feature = "testing")]
 use ruststream::runtime::{AppInfo, HandlerOutcome, RustStream, SubscriberSettings as _};
 #[cfg(feature = "testing")]
@@ -23,14 +21,17 @@ use ruststream::{
 };
 #[cfg(feature = "testing")]
 use ruststream::{Outgoing, subscriber};
+#[cfg(feature = "testing")]
+use ruststream_rdkafka::KafkaPosition;
 use ruststream_rdkafka::{
-    ConnectedKafkaBroker, KafkaBroker, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish,
-    KafkaTopic, StartOffset,
+    ConnectedKafkaBroker, KafkaBroker, KafkaOptions, KafkaPartitions, KafkaPublish, KafkaTopic,
+    StartOffset,
 };
 #[cfg(feature = "testing")]
 use serde::{Deserialize, Serialize};
 
-use crate::live;
+use crate::live::{self, create_topic};
+use crate::seek;
 
 /// Well inside the group's rebalance timeout (`max.poll.interval.ms`, five minutes), which is how
 /// long a group waits for a member nobody polls: a stalled join fails the test at this bound.
@@ -51,24 +52,6 @@ fn unique(base: &str) -> String {
     )
 }
 
-async fn create_topic(url: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", url)
-        .create()
-        .expect("admin client");
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    for result in admin
-        .create_topics([&new_topic], &AdminOptions::new())
-        .await
-        .expect("create_topics call")
-    {
-        match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
-            Err((name, code)) => panic!("creating topic {name} failed: {code}"),
-        }
-    }
-}
-
 async fn connected(url: &str) -> ConnectedKafkaBroker {
     KafkaBroker::new([url.to_owned()])
         .assignment_timeout(ASSIGNMENT)
@@ -86,6 +69,26 @@ async fn publish_to(broker: &ConnectedKafkaBroker, topic: &str, partition: i32, 
         )
         .await
         .expect("publish");
+}
+
+/// A group with more members than partitions: a `seek` before the first read, on a member that
+/// has nothing, is still there when a partition comes to it, although the group handed it an
+/// empty assignment in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_survives_an_empty_assignment() {
+    let Some(url) = kafka_url() else { return };
+    let topic = unique("waiting-seek");
+    create_topic(&url, &topic, 1).await;
+    seek::a_seek_waits_for_a_partition(&url, &topic).await;
+}
+
+/// The same for `start_at(..)` at the mount.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_at_survives_an_empty_assignment() {
+    let Some(url) = kafka_url() else { return };
+    let topic = unique("waiting-start-at");
+    create_topic(&url, &topic, 1).await;
+    seek::start_at_waits_for_a_partition(&url, &topic).await;
 }
 
 /// Two members of a fresh group join one after the other, and neither stream is polled before

@@ -27,7 +27,7 @@ use ruststream_rdkafka::{
 };
 use tokio::runtime;
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 /// The production broker as a service configures it, connected in process: its address is never
 /// dialled.
@@ -940,6 +940,31 @@ async fn a_second_pairing_of_one_transactional_id_fences_the_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_after_a_failed_begin_is_refused() {
+    let broker = connected().await;
+    let older = broker
+        .transactional_publisher(KafkaPublish::default().transactional_id("txn-failed-begin"))
+        .await
+        .expect("transactional publisher");
+    let _newer = broker
+        .transactional_publisher(KafkaPublish::default().transactional_id("txn-failed-begin"))
+        .await
+        .expect("transactional publisher");
+    older.begin_transaction().await.expect_err("fenced");
+
+    let refused = older
+        .publish(OutgoingMessage::new("failed-begin-out", b"stray"), None)
+        .await
+        .expect_err("a record the caller meant for a transaction")
+        .into_error();
+    assert!(
+        matches!(&refused, KafkaError::NoTransaction { id } if id == "txn-failed-begin"),
+        "{refused}"
+    );
+    assert_eq!(broker.published("failed-begin-out").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transaction_misuse_errors_instead_of_silently_succeeding() {
     let broker = connected().await;
     let publisher = broker
@@ -1055,4 +1080,88 @@ async fn handles_aliasing_a_shut_down_connection_error() {
             "{err}"
         );
     }
+}
+
+/// A producer whose transaction the cluster ended behind its back is replaced at the next
+/// `begin_transaction`, without a wait, and the publisher goes on under the same configured id.
+async fn is_replaced(publisher: &impl TransactionalPublisher<Error = KafkaError>) {
+    publisher.commit().await.expect_err("the cluster ended it");
+    let asked = Instant::now();
+    publisher.begin_transaction().await.expect("replaced");
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    publisher
+        .commit()
+        .await
+        .expect("commit on the new producer");
+}
+
+async fn transactional(
+    broker: &ConnectedKafkaBroker,
+) -> impl TransactionalPublisher<Error = KafkaError> {
+    KafkaPublish::default()
+        .transactional_id("dying")
+        .pair(broker)
+        .await
+        .expect("pair")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_past_its_timeout_is_followed_by_a_new_producer() {
+    let broker = connected().await;
+    let publisher = transactional(&broker).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    // librdkafka's default `transaction.timeout.ms` is a minute.
+    sleep(Duration::from_secs(61)).await;
+
+    is_replaced(&publisher).await;
+}
+
+/// `transaction_timeout` is the cluster's own limit on the transaction: past it the producer is
+/// fenced and replaced, and within it a commit goes through.
+#[tokio::test(start_paused = true)]
+async fn the_policys_transaction_timeout_is_the_clusters_limit() {
+    let broker = connected().await;
+    let publisher = KafkaPublish::default()
+        .transactional_id("short")
+        .transaction_timeout(Duration::from_secs(5))
+        .pair(&broker)
+        .await
+        .expect("pair");
+    publisher.begin_transaction().await.expect("begin");
+    sleep(Duration::from_secs(4)).await;
+    publisher.commit().await.expect("within the limit");
+
+    publisher.begin_transaction().await.expect("begin");
+    sleep(Duration::from_secs(6)).await;
+
+    is_replaced(&publisher).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_of_a_transaction_past_its_timeout_is_refused() {
+    let broker = connected().await;
+    let publisher = transactional(&broker).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    sleep(Duration::from_secs(61)).await;
+
+    publisher.abort().await.expect_err("the cluster fenced it");
+    publisher.begin_transaction().await.expect("replaced");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_producer_fenced_by_a_newer_one_goes_on_beside_it() {
+    let broker = connected().await;
+    let publisher = transactional(&broker).await;
+    publisher.begin_transaction().await.expect("begin");
+
+    let newer = transactional(&broker).await;
+
+    is_replaced(&publisher).await;
+    newer
+        .begin_transaction()
+        .await
+        .expect("the newer one still works");
+    newer.commit().await.expect("the newer one commits");
 }

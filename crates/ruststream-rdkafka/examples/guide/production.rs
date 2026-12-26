@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! KAFKA_SERVERS=broker-1.example.com:9093 KAFKA_USERNAME=orders-svc KAFKA_PASSWORD=... \
-//!     cargo run --example guide_production --features ssl -- run
+//!     cargo run --example guide_production --features ssl,testing,ruststream/logging -- run
 //! ```
 
 use std::env;
@@ -22,7 +22,7 @@ struct Cluster {
 
 impl Cluster {
     fn from_env() -> Self {
-        let read = |name: &str| env::var(name).unwrap_or_default();
+        let read = |name: &str| env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
         Self {
             servers: read("KAFKA_SERVERS"),
             username: read("KAFKA_USERNAME"),
