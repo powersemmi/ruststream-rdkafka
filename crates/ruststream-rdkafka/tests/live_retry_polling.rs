@@ -319,10 +319,11 @@ macro_rules! a_member_that_keeps_retrying_stays {
 }
 
 a_member_that_keeps_retrying_stays!(
-    /// Native batches of one: the handed-back record fills the batch by itself.
-    a_member_that_keeps_retrying_a_batch_of_one_stays_in_its_group,
-    records: 1,
-    |b, source, _id| Commit::Tracked, b.include(retry_batch.map_source(|_| source).batch(nonzero!(1)))
+    /// Native batches: the handed-back records fill the batch, so collecting it takes nothing
+    /// from Kafka.
+    a_member_that_keeps_retrying_a_full_batch_stays_in_its_group,
+    records: 4,
+    |b, source, _id| Commit::Tracked, b.include(retry_batch.map_source(|_| source).batch(nonzero!(4)))
 );
 
 /// The first instance takes the record alone, then the second joins. The group assigns by member

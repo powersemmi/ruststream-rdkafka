@@ -17,7 +17,9 @@ use ruststream::testing::TestApp;
 use ruststream::{OutSlot, Outgoing, Publisher, Seeker as _};
 use ruststream_rdkafka::context::keys::{Position, SeekHandle};
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
-use ruststream_rdkafka::{KafkaBroker, KafkaPosition, KafkaPublish, KafkaTopic};
+use ruststream_rdkafka::{
+    Commit, KafkaBroker, KafkaPosition, KafkaPublish, KafkaTopic, KafkaTopics,
+};
 use serde::{Deserialize, Serialize};
 
 /// The broker every app here runs on, configured as a service configures it.
@@ -197,5 +199,121 @@ async fn a_batch_is_cut_at_the_size_the_mount_site_named() {
         .subscriber("batch-sizes")
         .assert_batch_sizes(&[2, 2, 1])
         .settled(HandlerOutcome::ack());
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// How many batches a handler has seen.
+#[derive(Debug, Clone, Default)]
+struct Batches(Arc<AtomicUsize>);
+
+/// Hands its first batch back and takes the rest.
+#[subscriber(KafkaTopic::new("batch-sizes").commit(Commit::Tracked))]
+async fn retry_first_batch(
+    jobs: &[Job],
+    ctx: &mut Context<'_, KafkaBatchContext, Batches>,
+) -> HandlerOutcome {
+    let _ = jobs;
+    if ctx.state().0.fetch_add(1, Ordering::SeqCst) == 0 {
+        HandlerOutcome::retry()
+    } else {
+        HandlerOutcome::ack()
+    }
+}
+
+/// A batch handed back comes again whole, in its order and ahead of the records behind it.
+#[tokio::test]
+async fn the_records_of_a_retried_batch_come_back_in_order_and_before_new_ones() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(|()| async { Ok::<_, Infallible>(Batches::default()) })
+        .with_broker(broker(), |b| {
+            b.include(seed_jobs)
+                .out(Jobs, KafkaPublish::default())
+                .build()
+                .include(retry_first_batch.batch(nonzero!(4)))
+        });
+    let tb = TestApp::start(app).await.expect("start");
+
+    tb.broker::<KafkaBroker>()
+        .message(&Seed { jobs: 6 })
+        .to("batch-seed")
+        .publish()
+        .await
+        .expect("publish");
+
+    let broker = tb.broker::<KafkaBroker>();
+    let subscriber = broker.subscriber("batch-sizes");
+    let seen: Vec<u64> = subscriber
+        .received::<Job>()
+        .into_iter()
+        .map(|job| job.id)
+        .collect();
+    assert_eq!(seen, [0, 1, 2, 3, 0, 1, 2, 3, 4, 5]);
+    subscriber.assert_batch_sizes(&[4, 4, 2]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// Fans one request out into jobs of two topics, turn by turn.
+#[subscriber("pair-seed")]
+async fn seed_pair(seed: &Seed, Out(jobs): Out<impl Publisher, Jobs>) -> HandlerOutcome {
+    for id in 0..seed.jobs {
+        let topic = if id % 2 == 0 {
+            "pair-left"
+        } else {
+            "pair-right"
+        };
+        if jobs.message(&Job { id }).to(topic).publish().await.is_err() {
+            return HandlerOutcome::retry();
+        }
+    }
+    HandlerOutcome::ack()
+}
+
+/// Hands its first batch back after moving the right topic back to its start.
+#[subscriber(KafkaTopics::new(["pair-left", "pair-right"]).commit(Commit::Tracked))]
+async fn rewind_first_batch(
+    jobs: &[Job],
+    ctx: &mut Context<'_, KafkaBatchContext, Batches>,
+) -> HandlerOutcome {
+    // Only a first batch that holds all four is handed back, so the test fails on any other.
+    if ctx.state().0.fetch_add(1, Ordering::SeqCst) != 0 || jobs.len() != 4 {
+        return HandlerOutcome::ack();
+    }
+    let start = KafkaPosition::topic_offset("pair-right", 0, 0);
+    let _ = ctx.context(SeekHandle).seek(start).await;
+    HandlerOutcome::retry()
+}
+
+/// A handed-back record whose partition moved since is left to the replay, in a batch that holds
+/// other handed-back records as well.
+#[tokio::test]
+async fn a_seek_leaves_the_handed_back_records_it_moved_past_to_the_replay() {
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(|()| async { Ok::<_, Infallible>(Batches::default()) })
+        .with_broker(broker(), |b| {
+            b.include(seed_pair)
+                .out(Jobs, KafkaPublish::default())
+                .build()
+                .include(rewind_first_batch.batch(nonzero!(4)))
+                .out_retry(KafkaPublish::default())
+                .to("pair-left")
+        });
+    let tb = TestApp::start(app).await.expect("start");
+
+    tb.broker::<KafkaBroker>()
+        .message(&Seed { jobs: 4 })
+        .to("pair-seed")
+        .publish()
+        .await
+        .expect("publish");
+
+    let mut seen: Vec<u64> = tb
+        .broker::<KafkaBroker>()
+        .subscriber("pair-left,pair-right")
+        .received::<Job>()
+        .into_iter()
+        .map(|job| job.id)
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 0, 1, 1, 2, 2, 3, 3]);
     tb.shutdown().await.expect("shutdown");
 }
