@@ -142,8 +142,16 @@ impl HeldRecord {
     ///
     /// Nothing is awaited: either a record is taken or nothing happens.
     pub(crate) fn ready(cart: &Cart) -> Option<Result<Self, KafkaError>> {
+        Self::ready_with(cart, Waker::noop())
+    }
+
+    /// [`ready`](Self::ready), with a waker that hears of an event the call served on the way:
+    /// one call serves at most one event of the consumer's queue, and wakes the waker where it
+    /// served one that is not a record. A call that answers `None` without a wake found the
+    /// queue empty.
+    pub(crate) fn ready_with(cart: &Cart, waker: &Waker) -> Option<Result<Self, KafkaError>> {
         let taken = Yoke::try_attach_to_cart(Arc::clone(cart), |cart| {
-            take_fetched(&cart.consumer)
+            take_fetched(&cart.consumer, waker)
                 .ok_or(NotTaken::Empty)?
                 .map(Record)
                 .map_err(NotTaken::Failed)
@@ -309,10 +317,13 @@ impl HeldRecord {
 /// on the codegen unit it lands in, so the take is written out here: `#[inline]` emits it into
 /// its caller's unit, and it stays inlined into the consume loop however the units fall.
 #[inline]
-fn take_fetched(consumer: &TrackedConsumer) -> Option<Result<BorrowedMessage<'_>, KafkaError>> {
+fn take_fetched<'a>(
+    consumer: &'a TrackedConsumer,
+    waker: &Waker,
+) -> Option<Result<BorrowedMessage<'a>, KafkaError>> {
     match consumer
         .stream()
-        .poll_next_unpin(&mut Context::from_waker(Waker::noop()))
+        .poll_next_unpin(&mut Context::from_waker(waker))
     {
         Poll::Ready(taken) => taken,
         Poll::Pending => None,

@@ -15,6 +15,7 @@ mod in_process;
 mod message;
 mod properties;
 mod publisher;
+mod pulse;
 mod record;
 mod redelivery;
 mod seek;

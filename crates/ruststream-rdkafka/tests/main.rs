@@ -29,6 +29,7 @@ mod live_held_delivery;
 mod live_partition_lanes;
 mod live_publish_cost;
 mod live_replacement;
+mod live_retry_polling;
 mod live_shared_group;
 mod live_subscription_start;
 mod prelude;

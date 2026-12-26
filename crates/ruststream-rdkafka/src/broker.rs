@@ -36,6 +36,7 @@ use crate::error::KafkaError;
 use crate::in_process::{Cluster, MemberSpec, ProducerSettings};
 use crate::properties::Properties;
 use crate::publisher::{self, KafkaPublish, KafkaPublisher};
+use crate::pulse::Pulse;
 #[cfg(feature = "schema-registry")]
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
 use crate::startup::{self, Opened, Reset, StartDeadlines, Startup, TopicWatch};
@@ -1116,6 +1117,7 @@ impl ConnectedKafkaBroker {
             settings.lane_key,
             Arc::clone(&self.state),
         );
+        let subscriber = subscriber.with_pulse(Pulse::from_config(&config));
         #[cfg(feature = "schema-registry")]
         let subscriber = subscriber
             .with_schema_registry(self.state.schema_registry.clone())
