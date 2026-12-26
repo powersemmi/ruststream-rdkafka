@@ -414,7 +414,7 @@ pub(crate) struct Warnings(pub(crate) Arc<Mutex<Vec<String>>>);
 
 impl TracingSubscriber for Warnings {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() <= Level::WARN
+        *metadata.level() <= Level::WARN || metadata.target() == PULSE
     }
 
     fn new_span(&self, _: &Attributes<'_>) -> Id {
@@ -438,7 +438,12 @@ impl TracingSubscriber for Warnings {
             event.metadata().target()
         ));
         event.record(&mut fields);
-        self.0.lock().expect("log mutex poisoned").push(fields.0);
+        let lines = if *event.metadata().level() == Level::DEBUG {
+            &SEEK_BACKS
+        } else {
+            &self.0
+        };
+        lines.lock().expect("log mutex poisoned").push(fields.0);
     }
 
     fn enter(&self, _: &Id) {}
@@ -581,6 +586,25 @@ struct Run {
     lost: Vec<u64>,
     warnings: Vec<(usize, String)>,
     warnings_after_restart: Vec<(usize, String)>,
+}
+
+/// The target of the poll a subscription makes while it serves handed-back deliveries.
+const PULSE: &str = "ruststream_rdkafka::pulse";
+
+/// The records such a poll took and sought back to, kept apart from the warnings and never
+/// cleared: a test picks its own by the topic.
+static SEEK_BACKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What [`SEEK_BACKS`] holds about `topic`, once [`global_log`] is installed.
+// Its one reader rides the harness feature.
+#[cfg(feature = "testing")]
+pub(crate) fn seek_backs(topic: &str) -> Vec<String> {
+    let lines = SEEK_BACKS.lock().expect("log mutex poisoned");
+    lines
+        .iter()
+        .filter(|line| line.contains(topic))
+        .cloned()
+        .collect()
 }
 
 /// Every warning of the process, from its first use on. A process takes one global subscriber,

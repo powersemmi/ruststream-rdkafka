@@ -38,8 +38,8 @@ member did after its last commit is read again by the second. A partition the gr
 committed starts where [`auto.offset.reset`](../../components/subscriptions/start-offset.md) says: the end of the log by default.
 
 A member that stops sending heartbeats for `session.timeout.ms` (45 seconds in librdkafka) is
-removed from the group. A member that does not take a new record for `max.poll.interval.ms`
-(5 minutes) leaves the group too.
+removed from the group. A member whose handler runs for longer than `max.poll.interval.ms`
+(5 minutes) does not poll Kafka meanwhile, and leaves the group too.
 
 [`partition.assignment.strategy`](../../components/subscriptions/assignment.md) decides how a rebalance moves partitions. The eager strategies,
 `range` and `roundrobin` (librdkafka's default is both, `range` first), revoke every partition and

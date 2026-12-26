@@ -6,16 +6,16 @@ use std::num::NonZeroUsize;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "schema-registry")]
 use bytes::Bytes;
 #[cfg(feature = "testing")]
 use futures::future::Either;
 use futures::{Stream, ready};
-use rdkafka::Offset;
 use rdkafka::consumer::Consumer as _;
 use rdkafka::error::RDKafkaErrorCode;
+use rdkafka::{ClientConfig, Offset};
 #[cfg(feature = "schema-registry")]
 use ruststream::IncomingMessage;
 use ruststream::{BatchStream, BatchSubscriber, Seekable, Str, Subscriber};
@@ -31,6 +31,7 @@ use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
 use crate::message::{KafkaMessage, Lane, Settlement};
+use crate::pulse::Pulse;
 use crate::record::{Cart, HeldRecord, LiveShared, Shared};
 #[cfg(feature = "schema-registry")]
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
@@ -49,7 +50,7 @@ fn is_transient(err: &rdkafka::error::KafkaError) -> bool {
 
 /// How long the stream waits for librdkafka to move a partition back after an aborted
 /// exactly-once window.
-const SEEK_BACK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SEEK_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a delivery's topic name comes from.
 ///
@@ -168,6 +169,8 @@ pub struct KafkaSubscriber {
     /// The blocks exactly-once batches say what they hold in, written over once nothing else
     /// holds one.
     blocks: Vec<Batch>,
+    /// When the consumer is next owed a poll while a handed-back delivery waits.
+    pulse: Pulse,
 }
 
 /// How many blocks a subscription keeps to write over. With more held at once, by batches in flight
@@ -226,6 +229,7 @@ impl KafkaSubscriber {
             schema_prefetch: None,
             in_transient_episode: false,
             blocks: Vec::new(),
+            pulse: Pulse::from_config(&ClientConfig::new()),
         }
     }
 
@@ -264,7 +268,14 @@ impl KafkaSubscriber {
             schema_prefetch: None,
             in_transient_episode: false,
             blocks: Vec::new(),
+            pulse: Pulse::from_config(&ClientConfig::new()),
         }
+    }
+
+    /// Takes the pulse of the consumer's own configuration.
+    pub(crate) fn with_pulse(mut self, pulse: Pulse) -> Self {
+        self.pulse = pulse;
+        self
     }
 
     #[cfg(feature = "schema-registry")]
@@ -282,21 +293,72 @@ impl KafkaSubscriber {
     /// Logs a transient consume error: one warning when the episode starts (the signal a
     /// human acts on in monitoring), debug for the repeats.
     fn note_transient(&mut self, err: &rdkafka::error::KafkaError) {
-        if self.in_transient_episode {
+        Self::note_transient_in(&mut self.in_transient_episode, &self.topic, err);
+    }
+
+    /// [`note_transient`](Self::note_transient) over the fields it takes, for a caller that holds
+    /// another part of the subscriber.
+    fn note_transient_in(in_episode: &mut bool, topic: &str, err: &rdkafka::error::KafkaError) {
+        if *in_episode {
             debug!(
                 target: "ruststream_rdkafka",
-                topic = %self.topic,
+                topic = %topic,
                 error = %err,
                 "transient consume error (repeat)",
             );
         } else {
-            self.in_transient_episode = true;
+            *in_episode = true;
             warn!(
                 target: "ruststream_rdkafka",
-                topic = %self.topic,
+                topic = %topic,
                 error = %err,
                 "transient consume error; librdkafka keeps retrying",
             );
+        }
+    }
+
+    /// Polls Kafka where a handed-back delivery is due to be served (see
+    /// [`pulse`](crate::pulse)): with nothing read ahead, the record the poll brings becomes the
+    /// one read ahead; with one read ahead already, the assignment is paused for the poll, and
+    /// only once a period. Returns the error the stream has to yield, if any.
+    fn poll_while_retried(&mut self, cart: &Cart) -> Option<rdkafka::error::KafkaError> {
+        // One whose partition moved since is dropped here, and its place is free.
+        let held = self
+            .tracker
+            .attention
+            .take_ahead()
+            .filter(KafkaMessage::is_current);
+        let has_room = held.is_none();
+        if let Some(held) = held {
+            self.tracker.attention.read_ahead(held);
+            if !self.pulse.due(Instant::now()) {
+                return None;
+            }
+        }
+        let mut passed_over = |err: &rdkafka::error::KafkaError| {
+            let transient = is_transient(err);
+            if transient {
+                Self::note_transient_in(&mut self.in_transient_episode, &self.topic, err);
+            }
+            transient
+        };
+        let polled = if has_room {
+            self.pulse.read(cart, &mut passed_over)
+        } else {
+            self.pulse
+                .poll_paused(cart, &mut passed_over)
+                .map(|()| None)
+        };
+        match polled {
+            Ok(Some(record)) => {
+                self.note_recovered();
+                // Mapped at once, so it belongs to the read position it was read under.
+                let delivery = self.map_delivery(record);
+                self.tracker.attention.read_ahead(delivery);
+                None
+            }
+            Ok(None) => None,
+            Err(err) => Some(err),
         }
     }
 
@@ -567,10 +629,19 @@ async fn cold_turn(tracker: Arc<CommitTracker>, cart: Cart) -> ColdTurn {
     }
 }
 
+/// One thing served ahead of the fetch queue.
+enum Ahead {
+    /// A delivery handed back with `nack(true)`.
+    Returned(KafkaMessage),
+    /// The record read ahead, a delivery the registry middleware has not seen.
+    Read(KafkaMessage),
+    Failed(KafkaError),
+}
+
 /// What waits ahead of the fetch queue, once the flag says something does: a start failure
-/// first, then a delivery handed back with `nack(true)`. A handed-back delivery whose partition
-/// moved since (a seek, a revoke, an aborted window) is released instead, since the replay or the
-/// partition's next owner delivers its record.
+/// first, then a delivery handed back with `nack(true)`, then the record read ahead. A delivery
+/// whose partition moved since (a seek, a revoke, an aborted window) is released instead, since
+/// the replay or the partition's next owner delivers its record.
 ///
 /// Partitions an aborted exactly-once window has to read again are moved back here, through
 /// `seek`: between two pulls of the one stream that reads them, so no record of the old position
@@ -578,9 +649,10 @@ async fn cold_turn(tracker: Arc<CommitTracker>, cart: Cart) -> ColdTurn {
 fn attended(
     tracker: &CommitTracker,
     seek: impl Fn(&Rewind) -> Result<(), KafkaError>,
-) -> Option<Result<KafkaMessage, KafkaError>> {
+    poll: impl FnOnce() -> Option<rdkafka::error::KafkaError>,
+) -> Option<Ahead> {
     if let Some(err) = tracker.attention.take_start_failure() {
-        return Some(Err(err));
+        return Some(Ahead::Failed(err));
     }
     if tracker.attention.take_rewind() {
         for rewind in tracker.rewinds() {
@@ -600,12 +672,23 @@ fn attended(
             }
         }
     }
+    // Before a handed-back delivery goes out again; a poll that sees its partition revoked
+    // releases it below.
+    if tracker.attention.has_requeued()
+        && let Some(err) = poll()
+    {
+        return Some(Ahead::Failed(KafkaError::consume(err)));
+    }
     while let Some(delivery) = tracker.attention.take_requeued() {
         if delivery.is_current() {
-            return Some(Ok(delivery));
+            return Some(Ahead::Returned(delivery));
         }
     }
-    None
+    tracker
+        .attention
+        .take_ahead()
+        .filter(KafkaMessage::is_current)
+        .map(Ahead::Read)
 }
 
 /// Moves one partition of a live consumer back, after an aborted exactly-once window.
@@ -650,6 +733,16 @@ impl KafkaStream<'_> {
     fn deliver(&mut self, record: HeldRecord) -> Poll<Option<Result<KafkaMessage, KafkaError>>> {
         self.sub.note_recovered();
         let item = self.sub.map_delivery(record);
+        self.hand_on(item)
+    }
+
+    /// [`deliver`](Self::deliver) for a delivery already mapped.
+    // Without the registry there is no middleware to run, and the stream is left untouched.
+    #[cfg_attr(
+        not(feature = "schema-registry"),
+        allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)
+    )]
+    fn hand_on(&mut self, item: KafkaMessage) -> Poll<Option<Result<KafkaMessage, KafkaError>>> {
         #[cfg(feature = "schema-registry")]
         if self.registry.is_some() || self.prefetch.is_some() {
             self.finishing = Some(Box::pin(finish_delivery(
@@ -679,9 +772,22 @@ impl Stream for KafkaStream<'_> {
             // could not apply (a subscription that was not opened where it was asked must not
             // pass for a working one), then a delivery handed back with `nack(true)`.
             if this.tracker.attention.raised()
-                && let Some(item) = attended(&this.tracker, |rewind| seek_back(&this.cart, rewind))
+                && let Some(served) = attended(
+                    &this.tracker,
+                    |rewind| seek_back(&this.cart, rewind),
+                    || this.sub.poll_while_retried(&this.cart),
+                )
             {
-                return Poll::Ready(Some(item));
+                match served {
+                    Ahead::Returned(delivery) => return Poll::Ready(Some(Ok(delivery))),
+                    Ahead::Failed(err) => return Poll::Ready(Some(Err(err))),
+                    Ahead::Read(delivery) => {
+                        if let Poll::Ready(item) = this.hand_on(delivery) {
+                            return Poll::Ready(item);
+                        }
+                        continue;
+                    }
+                }
             }
             if let Some(waiting) = &mut this.waiting {
                 let turn = ready!(waiting.as_mut().poll(cx));
@@ -784,9 +890,18 @@ impl BatchSubscriber for KafkaSubscriber {
                 // queue - see `stream` for why the wait is a select and not a check.
                 let first = loop {
                     let woken = tracker.attention.waiter();
-                    match attended(&tracker, |rewind| seek_back(&cart, rewind)) {
-                        Some(Ok(delivery)) => break delivery,
-                        Some(Err(err)) => {
+                    let waiting = if tracker.attention.raised() {
+                        attended(
+                            &tracker,
+                            |rewind| seek_back(&cart, rewind),
+                            || sub.poll_while_retried(&cart),
+                        )
+                    } else {
+                        None
+                    };
+                    match waiting {
+                        Some(Ahead::Returned(delivery) | Ahead::Read(delivery)) => break delivery,
+                        Some(Ahead::Failed(err)) => {
                             drop(woken);
                             return (Some(Err(err)), (sub, tracker, cart, size), batch);
                         }
@@ -809,6 +924,13 @@ impl BatchSubscriber for KafkaSubscriber {
                 sub.note_recovered();
 
                 batch.push(first);
+                // The record read ahead was fetched before anything the drain can take.
+                if batch.len() < size
+                    && let Some(delivery) = tracker.attention.take_ahead()
+                    && delivery.is_current()
+                {
+                    batch.push(delivery);
+                }
                 // Drain what is already fetched, stopping at the batch size; recv is cancel safe,
                 // so dropping the probe future loses nothing.
                 while batch.len() < size {
@@ -849,7 +971,7 @@ mod in_process {
     use futures::Stream;
     use ruststream::BatchStream;
 
-    use super::{KafkaSubscriber, attended};
+    use super::{Ahead, KafkaSubscriber, attended};
     use crate::batch::Refill;
     use crate::error::KafkaError;
     use crate::in_process::{InProcessRecord, Member};
@@ -870,8 +992,13 @@ mod in_process {
     async fn turn(member: &Arc<Member>, tracker: &CommitTracker) -> Turn {
         loop {
             let woken = tracker.attention.waiter();
-            if let Some(item) = attended(tracker, |rewind| member.replay(rewind)) {
-                return Turn::Attended(item);
+            // The in-process cluster has no group to leave, so nothing is polled for.
+            if let Some(served) = attended(tracker, |rewind| member.replay(rewind), || None) {
+                return Turn::Attended(match served {
+                    // Nothing is read ahead where nothing polls.
+                    Ahead::Returned(delivery) | Ahead::Read(delivery) => Ok(delivery),
+                    Ahead::Failed(err) => Err(err),
+                });
             }
             tokio::select! {
                 biased;
@@ -992,19 +1119,25 @@ mod tests {
         let topic = Str::from_static("t");
         tracker.delivered(&topic, 0, 4);
         let replay = tracker.rewind(&topic, 0).expect("the partition rewinds");
-        let refused = attended(&tracker, |_| {
-            Err(KafkaError::InvalidOptions("not now".to_owned()))
-        });
+        let refused = attended(
+            &tracker,
+            |_| Err(KafkaError::InvalidOptions("not now".to_owned())),
+            || None,
+        );
         assert!(refused.is_none());
 
         // The consumer still reads on from where it was, which must not count as the replay.
         let early = tracker.delivered(&topic, 0, 5);
         assert!(!tracker.is_current(early));
         let target = Cell::new(None);
-        let moved = attended(&tracker, |rewind| {
-            target.set(Some(rewind.offset));
-            Ok(())
-        });
+        let moved = attended(
+            &tracker,
+            |rewind| {
+                target.set(Some(rewind.offset));
+                Ok(())
+            },
+            || None,
+        );
         assert!(moved.is_none());
         assert_eq!(target.get(), Some(4));
         assert_eq!(

@@ -2,7 +2,8 @@
 //!
 //! Three things reach a subscription from outside its consume loop: a delivery a handler handed
 //! back with `nack(true)`, a partition an aborted exactly-once window has to read again, and a
-//! start position a rebalance could not apply. All are rare, and the
+//! start position a rebalance could not apply. A fourth is the loop's own: the record it read
+//! while polling for a handed-back delivery, which goes out after those. All are rare, and the
 //! consume loop asks for them once per delivery, so the question is one flag read; the rest sits
 //! behind a mutex that only the rare paths take.
 
@@ -39,6 +40,9 @@ struct Pending {
     start_failure: Option<KafkaError>,
     /// Deliveries handed back with `nack(true)`, in the order they were handed back.
     requeued: VecDeque<KafkaMessage>,
+    /// The one record read ahead by the poll made while `requeued` is served (see
+    /// [`pulse`](crate::pulse)); it keeps the flag raised until it goes out.
+    ahead: Option<KafkaMessage>,
     /// Whether the tracker holds partitions the stream has to move back (see
     /// [`CommitTracker::rewind`](crate::tracker::CommitTracker::rewind)).
     rewind: bool,
@@ -49,7 +53,10 @@ struct Pending {
 
 impl Pending {
     fn is_empty(&self) -> bool {
-        self.start_failure.is_none() && self.requeued.is_empty() && !self.rewind
+        self.start_failure.is_none()
+            && self.requeued.is_empty()
+            && self.ahead.is_none()
+            && !self.rewind
     }
 }
 
@@ -131,6 +138,11 @@ impl Attention {
         self.wake.notify_waiters();
     }
 
+    /// Whether a handed-back delivery waits for the stream.
+    pub(crate) fn has_requeued(&self) -> bool {
+        self.raised() && !self.lock().requeued.is_empty()
+    }
+
     /// Takes the delivery handed back first, for the stream to deliver again.
     pub(crate) fn take_requeued(&self) -> Option<KafkaMessage> {
         if !self.raised() {
@@ -138,6 +150,31 @@ impl Attention {
         }
         let mut pending = self.lock();
         let taken = pending.requeued.pop_front();
+        self.raised.store(!pending.is_empty(), Ordering::Release);
+        taken
+    }
+
+    /// Keeps the record read ahead. Only the stream calls it, and only with nothing kept.
+    pub(crate) fn read_ahead(&self, delivery: KafkaMessage) {
+        let mut pending = self.lock();
+        if pending.closed {
+            drop(pending);
+            drop(delivery);
+            return;
+        }
+        pending.ahead = Some(delivery);
+        self.raised.store(true, Ordering::Release);
+        drop(pending);
+    }
+
+    /// Takes the record read ahead. Whether it is current is asked outside the lock: the tracker
+    /// calls in here while it holds its own.
+    pub(crate) fn take_ahead(&self) -> Option<KafkaMessage> {
+        if !self.raised() {
+            return None;
+        }
+        let mut pending = self.lock();
+        let taken = pending.ahead.take();
         self.raised.store(!pending.is_empty(), Ordering::Release);
         taken
     }
@@ -156,9 +193,11 @@ impl Attention {
         let mut pending = self.lock();
         pending.closed = true;
         let requeued = mem::take(&mut pending.requeued);
+        let ahead = pending.ahead.take();
         self.raised.store(!pending.is_empty(), Ordering::Release);
         drop(pending);
         // Dropped outside the lock: releasing a delivery may release the consumer with it.
         drop(requeued);
+        drop(ahead);
     }
 }
