@@ -12,6 +12,7 @@
 
 use std::fmt::{Debug, Write as _};
 use std::future::{Future, ready};
+use std::process;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,16 +21,16 @@ use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::diagnostics::TracingLogger;
 use ruststream::runtime::{
-    App, AppInfo, BatchPublishTransform, Context, Handle, HandlerOutcome, OutEntry,
+    App, AppInfo, BatchPublishTransform, Context, Ctx, Handle, HandlerOutcome, OutEntry,
     Outgoing as OutgoingReply, Outs, PublishContext, PublishExt as _, RustStream,
     SubscriberSettings as _, for_batch, subscriber,
 };
 use ruststream::schemars::JsonSchema;
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutSlot, Outgoing, PublishPolicy, Publisher, Settle,
-    Subscriber, nonzero,
+    Subscriber, nonzero, subscriber,
 };
-use ruststream_rdkafka::context::keys::Position;
+use ruststream_rdkafka::context::keys::{BatchPosition, Position};
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
@@ -813,6 +814,90 @@ loses_no_input! {
     a_batch_reply_through_eos_replies_beside: Mount::BatchEosReplies(Replies::PerInput), Publishing;
     g_a_batch_that_publishes_nothing_alone: Mount::BatchEosReplies(Replies::Nothing), None;
     g_a_batch_that_publishes_nothing_beside: Mount::BatchEosReplies(Replies::Nothing), Publishing;
+}
+
+/// A batch body that takes its batch's position by name, and asks for no context.
+#[subscriber(KafkaTopic::new("replies-by-key"), reply("replies-by-key-out"))]
+async fn answer_by_key(inputs: &[Input], _: Ctx<BatchPosition>) -> Vec<Output> {
+    inputs.iter().map(|input| output(vec![input.id])).collect()
+}
+
+/// The results of a batch and its offsets commit together when the body names the key alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_reply_of_a_body_that_takes_its_position_commits_the_batch() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let names = Names::new();
+    let output_topic = "replies-by-key-out";
+    for topic in [names.input.as_str(), output_topic] {
+        create_topic(&url, topic, 1).await;
+    }
+    // The output topic is one for every run, so this run's ids tell its results apart.
+    let first = u64::from(process::id()) * 10;
+    let ids = INPUTS.map(|id| first + id);
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for id in ids {
+        seeder
+            .message(&Input { id })
+            .to(names.input.as_str())
+            .partition(0)
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let mut results = broker
+        .subscribe_with(
+            KafkaTopic::new(output_topic)
+                .group(unique("replies-reader"))
+                .start(StartOffset::Earliest)
+                .commit(Commit::Tracked),
+        )
+        .await
+        .expect("subscribe the output");
+    let source = KafkaTopic::new(names.input.as_str())
+        .group(names.group.as_str())
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(names.pipeline.clone()));
+    let app = RustStream::new(AppInfo::new("replies", "0.0.0")).with_broker(
+        KafkaBroker::new([url.clone()]),
+        |b| {
+            b.include(answer_by_key.map_source(|_| source).batch(nonzero!(16)))
+                .out_reply(KafkaEosPublish::new(names.pipeline.clone()).commit_interval(INTERVAL))
+                .batch_transform(EosReplies)
+                .build()
+        },
+    );
+    let mut answered = Vec::new();
+    App::run_until(app, async {
+        let mut stream = Box::pin(results.stream());
+        while answered.len() < ids.len() {
+            let message = timeout(PROMPT, stream.next())
+                .await
+                .expect("every input has a result")
+                .expect("the output stays open")
+                .expect("a result");
+            let result: Output = serde_json::from_slice(message.payload()).expect("a result");
+            answered.extend(result.ids.into_iter().filter(|id| ids.contains(id)));
+            message.ack().await.expect("ack");
+        }
+    })
+    .await
+    .expect("the service runs");
+    answered.sort_unstable();
+    assert_eq!(answered, ids, "every input has its result once");
+    assert_eq!(
+        committed(&url, &names.group, &names.input),
+        Some(4),
+        "the batch's offsets are committed with its results"
+    );
+    drop(results);
+    broker.shutdown().await.expect("shutdown");
 }
 
 /// A mount that names no source, or a subscription that does not commit transactionally: no

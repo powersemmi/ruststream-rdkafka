@@ -1,7 +1,8 @@
 //! Per-delivery and per-batch context fields exposed to handlers.
 //!
 //! A handler types its context parameter as `Context<'_, KafkaContext>`, or binds one field as a
-//! parameter with the core's `Ctx<K>` extractor and a key from [`keys`].
+//! parameter with the core's `Ctx<K>` extractor and a key from [`keys`]. A batch handler takes its
+//! batch's position the same way, `Ctx<BatchPosition>`.
 //!
 //! - [Kafka context][context]: [`KafkaContext`], the record's topic, partition, offset, timestamp
 //!   and key, under the keys [`keys::Topic`], [`keys::Partition`], [`keys::Offset`],
@@ -11,7 +12,7 @@
 //!   `&[Message<H, T>]` batch carries its own coordinates.
 //! - [Seek][seek]: [`keys::SeekHandle`] and [`keys::Position`] move a running subscription.
 //! - [EosPipeline][eos]: [`keys::Position`] names the delivery an exactly-once publish is paired
-//!   with.
+//!   with, [`keys::BatchPosition`] the batch.
 //!
 //! [context]: https://powersemmi.github.io/ruststream-rdkafka/latest/components/context/
 //! [batch]: https://powersemmi.github.io/ruststream-rdkafka/latest/components/context/batch-context/
@@ -140,8 +141,10 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 /// the batch's first delivery.
 ///
 /// Built once per dispatched batch, off its first delivery, one that does not decode included. An
-/// exactly-once publish from the batch body names it as its source,
-/// `.source(ctx.context(Position))`, and stands for the whole batch. The coordinates a body reacts
+/// exactly-once publish from the batch body names its position as the source and stands for the
+/// whole batch. A body that needs the position alone takes
+/// [`Ctx<BatchPosition>`](keys::BatchPosition); one that also takes the seek handle names this
+/// context. The coordinates a body reacts
 /// to per record travel with the elements, and keeping this a type of its own is what rejects a
 /// batch body naming [`KafkaContext`] at compile time.
 ///
@@ -185,7 +188,6 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 /// ```
 /// # #[cfg(feature = "json")]
 /// # mod demo {
-/// use ruststream_rdkafka::context::KafkaBatchContext;
 /// use ruststream_rdkafka::prelude::*;
 /// # #[derive(serde::Deserialize)]
 /// # struct Order { id: u64 }
@@ -195,7 +197,7 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 /// #[subscriber(KafkaTopic::new("orders").commit(Commit::Transactional("billing-1".to_owned())))]
 /// async fn bill(
 ///     orders: &[Order],
-///     ctx: &mut Context<'_, KafkaBatchContext>,
+///     Ctx(position): Ctx<BatchPosition>,
 ///     Out(invoices): Out<impl Publisher<Options = EosOptions>>,
 /// ) -> HandlerOutcome {
 ///     let invoice = Invoice {
@@ -204,7 +206,7 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 ///     let sent = invoices
 ///         .message(&invoice)
 ///         .to("invoices")
-///         .source(ctx.context(Position))
+///         .source(position)
 ///         .publish()
 ///         .await;
 ///     if sent.is_err() {
@@ -257,9 +259,9 @@ impl BuildBatchContext<KafkaMessage> for KafkaBatchContext {
 /// Implemented for nothing: it carries the diagnostic of a batch body that asks for a
 /// per-delivery context.
 #[diagnostic::on_unimplemented(
-    message = "a batch handler has no `KafkaContext`, so it takes no `Ctx<..>` parameter",
+    message = "a batch handler has no `KafkaContext`, so it takes no per-delivery `Ctx<..>` parameter",
     label = "this batch handler asks for the context of a single delivery",
-    note = "take `ctx: &mut Context<'_, KafkaBatchContext>` and read the key with `ctx.context(..)`, the position with `ctx.context(Position)`"
+    note = "take the batch's position as `Ctx(position): Ctx<BatchPosition>`; for the seek handle take `ctx: &mut Context<'_, KafkaBatchContext>` and read `ctx.context(SeekHandle)`"
 )]
 trait PerDeliveryContext {
     fn context(&self) -> KafkaContext;
@@ -386,8 +388,9 @@ pub mod keys {
 
     /// Reads this delivery's own place in the log, a [`RecordPosition`].
     ///
-    /// In a batch body, `ctx.context(Position)` on a [`KafkaBatchContext`] reads the place of the
-    /// batch's first delivery. The `Ctx<Position>` parameter is for a single delivery.
+    /// The `Ctx<Position>` parameter is for a single delivery. A batch body takes the place of its
+    /// first delivery as `Ctx<BatchPosition>` ([`BatchPosition`]); one that names the whole
+    /// [`KafkaBatchContext`] reads it with `ctx.context(Position)`.
     ///
     /// The [`source`](crate::EosPublishSteps::source) step of an exactly-once publish takes it as
     /// it is. [`Seeker::seek`](ruststream::Seeker::seek) takes it converted, `position.into()`,
@@ -422,7 +425,8 @@ pub mod keys {
     /// }
     /// ```
     ///
-    /// A batch body has no delivery of its own to take the parameter from:
+    /// A batch body has no delivery of its own to take the parameter from, and takes
+    /// [`Ctx<BatchPosition>`](BatchPosition) instead:
     ///
     /// ```compile_fail,E0277
     /// use ruststream_rdkafka::prelude::*;
@@ -464,6 +468,64 @@ pub mod keys {
         type Context = KafkaContext;
         type Value = RecordPosition;
         fn read(self, src: &KafkaContext) -> RecordPosition {
+            src.position()
+        }
+    }
+
+    /// Reads the place of a batch's first delivery, a [`RecordPosition`], as the parameter
+    /// `Ctx<BatchPosition>` of a batch handler.
+    ///
+    /// The value stands for the whole batch: the replies of
+    /// [`EosReplies`](crate::EosReplies) commit under it, and so does a publish that names it in
+    /// its [`source`](crate::EosPublishSteps::source) step. It is the position
+    /// [`KafkaBatchContext::position`] returns. Taking it costs one copy of the position per
+    /// batch.
+    ///
+    /// A handler that also takes the seek handle names the whole
+    /// `ctx: &mut Context<'_, KafkaBatchContext>`: `Ctx<SeekHandle>` belongs to a single
+    /// delivery.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "json")]
+    /// # mod demo {
+    /// use ruststream_rdkafka::context::keys::BatchPosition;
+    /// use ruststream_rdkafka::prelude::*;
+    /// # #[derive(serde::Deserialize)]
+    /// # struct Payment { id: u64 }
+    /// # #[derive(serde::Serialize, Outgoing)]
+    /// # #[outgoing(name = "ledger-entries")]
+    /// # struct LedgerEntry { payment_id: u64 }
+    ///
+    /// #[subscriber(KafkaTopic::new("payments").commit(Commit::Transactional("ledger-1".into())), reply)]
+    /// async fn book(payments: &[Payment], _: Ctx<BatchPosition>) -> Vec<LedgerEntry> {
+    ///     payments
+    ///         .iter()
+    ///         .map(|payment| LedgerEntry { payment_id: payment.id })
+    ///         .collect()
+    /// }
+    ///
+    /// fn app() -> RustStream {
+    ///     RustStream::new(AppInfo::new("ledger", "0.1.0")).with_broker(
+    ///         KafkaBroker::new(["localhost:9092"]).default_group("ledger-svc"),
+    ///         |b| {
+    ///             b.include(book.batch(nonzero!(64)))
+    ///                 .out_reply(EosPublish::new("ledger-1"))
+    ///                 .batch_transform(EosReplies)
+    ///                 .build()
+    ///         },
+    ///     )
+    /// }
+    /// # }
+    /// ```
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct BatchPosition;
+
+    impl ContextField for BatchPosition {
+        type Context = KafkaBatchContext;
+        type Value = RecordPosition;
+        fn read(self, src: &KafkaBatchContext) -> RecordPosition {
             src.position()
         }
     }

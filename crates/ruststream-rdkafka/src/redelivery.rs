@@ -23,7 +23,7 @@ use crate::context::keys::Topic;
 /// `.to(topic)`.
 ///
 /// The topic comes from [`KafkaContext`], which reaches the position when the handler reads that
-/// context (any `Ctx<..>` key of [`context::keys`](crate::context)). A batch handler carries
+/// context (any per-delivery `Ctx<..>` key of [`context::keys`](crate::context)). A batch handler carries
 /// [`KafkaBatchContext`](crate::context::KafkaBatchContext) instead, which holds no per-record
 /// topic, so a batch registration names its destination with `.to(topic)`.
 ///

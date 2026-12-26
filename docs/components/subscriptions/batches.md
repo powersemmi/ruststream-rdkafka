@@ -17,7 +17,7 @@ librdkafka fetches records ahead in the background, and a batch takes what it al
 So a batch is often smaller than `n`, and a quiet topic yields batches of one.
 The runtime lends the subscription one slot that every batch fills, so a batch allocates nothing.
 One outcome settles every record of the batch.
-Under [`Commit::Transactional`](api:ruststream_rdkafka::Commit), a result published from a batch, naming it with `ctx.context(Position)`, commits together with the offsets of the whole batch, and an aborted window delivers the whole batch again.
+Under [`Commit::Transactional`](api:ruststream_rdkafka::Commit), a result published from a batch, naming it with `.source(position)` where the handler takes `Ctx(position): Ctx<BatchPosition>`, commits together with the offsets of the whole batch, and an aborted window delivers the whole batch again.
 In such a subscription a position built by hand with `RecordPosition::new` is refused.
 `Buffered` assembles a batch from single deliveries and does not give exactly-once for the batch; `.batch(n)` is for that.
 With several workers such batches can hold the pipeline's shared window until it aborts, and its records are then delivered again.
