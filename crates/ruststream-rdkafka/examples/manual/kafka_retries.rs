@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo test --example manual_kafka_retries --features testing
-//! cargo run --example manual_kafka_retries -- run
+//! cargo run --example manual_kafka_retries --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

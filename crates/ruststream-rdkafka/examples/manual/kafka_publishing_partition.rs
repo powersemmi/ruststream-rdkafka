@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example manual_kafka_publishing_partition --features testing
-//! cargo run --example manual_kafka_publishing_partition -- run
+//! cargo run --example manual_kafka_publishing_partition --features testing,ruststream/logging -- run
 //! ```
 
 use std::process::ExitCode;
@@ -35,7 +35,8 @@ struct Lanes;
 
 // --8<-- [start:partition]
 /// Each partition of `dispatch.lanes` is one courier lane, read by that lane's courier alone, so
-/// a pickup goes to the partition its order names.
+/// a pickup goes to the partition its order names. A refused pickup is retried as a copy at the
+/// end of `dispatch.orders`, and the third failure moves the order to `dispatch.orders.dlq`.
 struct Dispatch;
 
 impl<Entry> Handle<Order, (), Outs<(Entry,)>> for Dispatch
@@ -64,7 +65,9 @@ where
 }
 
 fn orders() -> KafkaTopic {
-    KafkaTopic::new("dispatch.orders").group("dispatch")
+    KafkaTopic::new("dispatch.orders")
+        .group("dispatch")
+        .commit(Commit::Tracked)
 }
 // --8<-- [end:partition]
 
@@ -73,6 +76,8 @@ fn service(broker: KafkaBroker) -> impl App {
     RustStream::new(AppInfo::new("dispatch", "0.1.0")).with_broker(broker, |b| {
         let dispatch = subscriber("dispatch.orders", Dispatch).map_source(|_| orders());
         b.include(dispatch.build())
+            .max_attempts(nonzero!(3u32))
+            .dead_letter("dispatch.orders.dlq")
             .out(Lanes, Publish::default())
             .build()
     })
@@ -120,7 +125,8 @@ mod tests {
     }
 
     /// In process every topic has one partition, so a pin to another one is refused, as a
-    /// cluster refuses a partition its topic does not have.
+    /// cluster refuses a partition its topic does not have. The order is tried three times and
+    /// then dead-lettered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lane_the_topic_does_not_have_is_refused() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
@@ -131,8 +137,12 @@ mod tests {
 
         tb.broker::<KafkaBroker>()
             .subscriber("dispatch.orders")
-            .assert_called_once()
+            .assert_called(3)
             .settled(HandlerOutcome::retry());
+        tb.broker::<KafkaBroker>()
+            .published::<Order>("dispatch.orders.dlq")
+            .assert_called_once()
+            .with(&Order { id: 8, lane: 2 });
         tb.broker::<KafkaBroker>()
             .published::<Pickup>("dispatch.lanes")
             .assert_not_called();

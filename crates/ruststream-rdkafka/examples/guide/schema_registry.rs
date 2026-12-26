@@ -3,8 +3,8 @@
 //! Avro schema with no registry.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_schema_registry --features avro,testing -- run
+//! just brokers-up
+//! cargo run --example guide_schema_registry --features avro,testing,ruststream/logging -- run
 //! ```
 
 use apache_avro::AvroSchema;

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example manual_kafka_publishing_publish --features testing
-//! cargo run --example manual_kafka_publishing_publish -- run
+//! cargo run --example manual_kafka_publishing_publish --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

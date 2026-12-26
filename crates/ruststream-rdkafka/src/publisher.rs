@@ -133,12 +133,12 @@ fn acknowledge(deadline: Instant, mut end: impl FnMut() -> Result<(), ClientErro
 /// #[publishes(Audit)]
 /// struct Journal;
 ///
-/// #[subscriber("orders")]
+/// #[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
 /// async fn record(
 ///     order: &Order,
 ///     Out(journal): Out<impl Publisher<Options = KafkaOptions>, Journal>,
 /// ) -> HandlerOutcome {
-///     let sent = journal.message(&Audit { id: order.id }).partition(3).publish().await;
+///     let sent = journal.message(&Audit { id: order.id }).partition(0).publish().await;
 ///     if sent.is_err() {
 ///         return HandlerOutcome::retry();
 ///     }
@@ -154,7 +154,7 @@ fn acknowledge(deadline: Instant, mut end: impl FnMut() -> Result<(), ClientErro
 ///     )
 /// }
 ///
-/// pub async fn audits_go_to_partition_three() -> Result<(), Box<dyn Error + Send + Sync>> {
+/// pub async fn audits_go_to_partition_zero() -> Result<(), Box<dyn Error + Send + Sync>> {
 ///     let tb = TestApp::start(app()).await?;
 ///
 ///     tb.broker::<KafkaBroker>()
@@ -165,7 +165,7 @@ fn acknowledge(deadline: Instant, mut end: impl FnMut() -> Result<(), ClientErro
 ///
 ///     tb.out::<Journal>()
 ///         .assert_called(1)
-///         .with_options(&KafkaOptions::default().partition(3));
+///         .with_options(&KafkaOptions::default().partition(0));
 ///     tb.shutdown().await?;
 ///     Ok(())
 /// }
@@ -173,7 +173,7 @@ fn acknowledge(deadline: Instant, mut end: impl FnMut() -> Result<(), ClientErro
 /// # #[cfg(all(feature = "json", feature = "testing"))]
 /// # #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-/// #     demo::audits_go_to_partition_three().await
+/// #     demo::audits_go_to_partition_zero().await
 /// # }
 /// # #[cfg(not(all(feature = "json", feature = "testing")))]
 /// # fn main() {}
@@ -228,7 +228,7 @@ impl KafkaOptions {
 /// struct Journal;
 ///
 /// /// The slot is bounded on the options type, which is what puts `partition(..)` on its builder.
-/// #[subscriber("orders")]
+/// #[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
 /// async fn record(
 ///     order: &Order,
 ///     Out(journal): Out<impl Publisher<Options = KafkaOptions>, Journal>,
@@ -363,7 +363,7 @@ impl KafkaPublish {
     /// # #[publishes(RefundLine)]
     /// # struct Lines;
     /// #
-    /// #[subscriber("refunds")]
+    /// #[subscriber(KafkaTopic::new("refunds").commit(Commit::Tracked))]
     /// async fn refund(
     ///     order: &Refund,
     ///     Out(lines): Out<impl TransactionalPublisher, Lines>,
@@ -683,7 +683,7 @@ fn produce_in_process(
 /// # #[publishes(RefundLine)]
 /// # struct Lines;
 /// #
-/// #[subscriber("refunds")]
+/// #[subscriber(KafkaTopic::new("refunds").commit(Commit::Tracked))]
 /// async fn refund(
 ///     order: &Refund,
 ///     Out(lines): Out<impl TransactionalPublisher, Lines>,
@@ -1562,7 +1562,7 @@ impl TxInner {
 /// #[publishes(RefundLine)]
 /// struct Lines;
 ///
-/// #[subscriber("refunds")]
+/// #[subscriber(KafkaTopic::new("refunds").commit(Commit::Tracked))]
 /// async fn refund(
 ///     order: &Refund,
 ///     Out(lines): Out<impl TransactionalPublisher, Lines>,

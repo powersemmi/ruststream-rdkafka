@@ -15,10 +15,12 @@ The subscription stores a position only when a handler settles a delivery.
 The stored position is the offset just below the lowest delivery still in flight, so handlers that finish out of order, on several `workers`, never commit past an unfinished one.
 librdkafka's timer commits the stored position in the background and once more when the consumer closes.
 An ack and a [`drop`](api:ruststream::runtime::HandlerOutcome::drop) settle the offset.
-A [`retry`](api:ruststream::runtime::HandlerOutcome::retry) hands the delivery back to its subscription, which delivers it again before the records behind it.
+Without a [cap](./retries.md), a [`retry`](api:ruststream::runtime::HandlerOutcome::retry) hands the delivery back to its subscription, which delivers it again at once, before anything it fetches next.
+With one worker, a handler that keeps answering `retry()` therefore holds the whole subscription on that delivery: no other record is handled.
+With several [`workers`](api:ruststream::runtime::SubscriberSettings::workers), the other workers go on with later records, and one that already waits for a worker may run before the retried one.
 Until it is settled, the group's committed position stays below it, so a crash or a rebalance brings it to the next member.
 Offsets the consumer never receives, such as transaction markers and compacted records, do not hold the position back.
-Tracked with an idempotent producer gives at-least-once from input to output, as [Durability](../publishing/durability.md) shows.
+Tracked with an idempotent producer gives at-least-once from input to what a handler publishes through an `Out` slot, as [Durability](../publishing/durability.md) shows.
 
 ## Example
 

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! just brokers-up
-//! cargo run --example kafka_quickstart --features testing -- run
+//! cargo run --example kafka_quickstart --features testing,ruststream/logging -- run
 //! cargo test --example kafka_quickstart --features testing
 //! ```
 

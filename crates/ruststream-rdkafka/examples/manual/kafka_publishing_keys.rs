@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo test --example manual_kafka_publishing_keys --features testing
-//! cargo run --example manual_kafka_publishing_keys -- run
+//! cargo run --example manual_kafka_publishing_keys --features testing,ruststream/logging -- run
 //! ```
 
 use std::process::ExitCode;
@@ -63,12 +63,16 @@ where
             .with_headers(&key)
             .publish()
             .await
+            // The order comes back before the next one, so its customer's shipments keep their
+            // order.
             .map_err(|_| HandlerOutcome::retry())
     }
 }
 
 fn orders() -> KafkaTopic {
-    KafkaTopic::new("orders").group("shipping")
+    KafkaTopic::new("orders")
+        .group("shipping")
+        .commit(Commit::Tracked)
 }
 // --8<-- [end:keys]
 

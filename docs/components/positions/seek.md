@@ -20,12 +20,13 @@ Under [`Commit::Tracked`](../settlement/tracked.md) a seek clears the tracked po
 A seek after the service shut down returns an error.
 When some partitions refuse to move, the error names them, and the others may have moved already.
 A seek that ran out of time may still take effect.
-A batch handler reaches the same key through its [`KafkaBatchContext`](../context/batch-context.md), and the move applies once the batch has settled.
+A batch handler reaches the same key through its [`KafkaBatchContext`](../context/batch-context.md), whose example skips from a batch.
 A position that has to survive a restart belongs in [`start_at`](./start-at.md) instead.
 
 ## Example
 
 A job that carries `resume_at` moves its partition past a run of jobs known to fail.
+The target lies past the job that carries it: an earlier one would read that job again, and it would seek again.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

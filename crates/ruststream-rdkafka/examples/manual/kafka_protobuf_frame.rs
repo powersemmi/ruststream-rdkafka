@@ -70,9 +70,13 @@ fn app(registry: &SchemaRegistry) -> impl App {
         .with_broker(
             KafkaBroker::new(["localhost:9092"]).default_group("orders-svc"),
             |b| {
-                b.include(subscriber("orders", AuditOrder).build())
-                    .out(Journal, Publish::default())
-                    .build()
+                b.include(
+                    subscriber("orders", AuditOrder)
+                        .map_source(|_| KafkaTopic::new("orders").commit(Commit::Tracked))
+                        .build(),
+                )
+                .out(Journal, Publish::default())
+                .build()
             },
         )
 }

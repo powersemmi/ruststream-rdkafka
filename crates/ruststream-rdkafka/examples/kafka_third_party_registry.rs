@@ -8,13 +8,14 @@
 //!
 //! ```text
 //! just brokers-up
-//! cargo run --example kafka_third_party_registry --features avro -- run
+//! cargo run --example kafka_third_party_registry --features avro,testing,ruststream/logging -- run
 //! SCHEMA_REGISTRY_TEST_URL=http://127.0.0.1:8081 \
 //!     cargo test --example kafka_third_party_registry --features avro,testing
 //! ```
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use apache_avro::types::Value as AvroValue;
 use ruststream_rdkafka::prelude::*;
@@ -51,7 +52,10 @@ struct Rentals {
     converter: Converter,
 }
 
-#[subscriber("rentals", reply)]
+/// How long a rental waits before the registry is asked again.
+const BACKOFF: Duration = Duration::from_secs(5);
+
+#[subscriber(KafkaTopic::new("rentals").commit(Commit::Tracked), reply)]
 async fn confirm(
     framed: &Framed<'_>,
     State(converter): State<Converter>,
@@ -63,7 +67,9 @@ async fn confirm(
         .await
         .map_err(|error| {
             tracing::warn!(topic = "rentals", %error, "the converter could not decode a record");
-            HandlerOutcome::drop()
+            // The converter marks a 500, a 504 and a 429 final, so every failure is retried. The app
+            // caps the attempts, and a record that never decodes is kept in the dead letter.
+            HandlerOutcome::retry_after(BACKOFF)
         })?;
     let AvroValue::Record(fields) = &decoded.value else {
         return Err(HandlerOutcome::drop());
@@ -86,7 +92,7 @@ async fn confirm(
         .await
         .map_err(|error| {
             tracing::warn!(topic = "rental-confirmations", %error, "the converter could not encode");
-            HandlerOutcome::retry()
+            HandlerOutcome::retry_after(BACKOFF)
         })?;
     Ok(Encoded(bytes))
 }
@@ -104,7 +110,11 @@ fn app(registry_url: String) -> impl App {
                 },
             })
         })
-        .with_broker(broker, |b| b.include(confirm))
+        .with_broker(broker, |b| {
+            b.include(confirm)
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("rentals.dlq")
+        })
 }
 
 #[ruststream::app]
@@ -128,7 +138,7 @@ mod tests {
     use ruststream_rdkafka::schema_registry::{encode_envelope, parse_envelope};
     use serde::{Deserialize, Serialize};
 
-    use super::{app, live};
+    use super::{BACKOFF, app, live};
 
     /// Bytes published as they are: what a registry-backed producer puts on the topic.
     #[derive(Serialized, Outgoing)]
@@ -183,6 +193,57 @@ mod tests {
                 accepted: true,
             },
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rental_the_registry_cannot_answer_for_is_dead_lettered() -> Result<(), Box<dyn Error>>
+    {
+        // Nothing listens on port 9, so the converter's lookup fails as a passing outage does.
+        let tb = TestApp::start(app("http://127.0.0.1:9".to_owned())).await?;
+        tb.broker::<KafkaBroker>()
+            .message(&Wire(encode_envelope(7, b"rental")))
+            .to("rentals")
+            .publish()
+            .await?;
+        tb.broker::<KafkaBroker>()
+            .subscriber("rentals")
+            .assert_called_once()
+            .settled(HandlerOutcome::retry_after(BACKOFF));
+
+        for _ in 0..4 {
+            tb.advance(BACKOFF).await?;
+        }
+
+        tb.broker::<KafkaBroker>()
+            .subscriber("rentals")
+            .assert_called(5);
+        tb.broker::<KafkaBroker>()
+            .published::<()>("rentals.dlq")
+            .assert_called_once();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_without_an_envelope_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        // No registry is asked: the converter refuses the bytes themselves.
+        let tb = TestApp::start(app("http://127.0.0.1:9".to_owned())).await?;
+        tb.broker::<KafkaBroker>()
+            .message(&Wire(b"rental".to_vec()))
+            .to("rentals")
+            .publish()
+            .await?;
+
+        for _ in 0..4 {
+            tb.advance(BACKOFF).await?;
+        }
+
+        tb.broker::<KafkaBroker>()
+            .subscriber("rentals")
+            .assert_called(5);
+        tb.broker::<KafkaBroker>()
+            .published::<()>("rentals.dlq")
+            .assert_called_once();
         Ok(())
     }
 }

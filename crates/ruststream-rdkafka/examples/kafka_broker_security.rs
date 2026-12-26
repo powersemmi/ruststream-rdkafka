@@ -38,7 +38,7 @@ fn service(password: &str, ca: &str) -> impl App + use<> {
 #[ruststream::app]
 fn app() -> impl App {
     service(
-        &env::var("KAFKA_PASSWORD").unwrap_or_default(),
+        &env::var("KAFKA_PASSWORD").unwrap_or_else(|_| panic!("KAFKA_PASSWORD is not set")),
         "/etc/kafka/ca.pem",
     )
 }

@@ -24,6 +24,10 @@ The same shape fits any client that produces bytes, a binding to a client in ano
 
 ## Example
 
+A record the converter cannot decode is tried again after five seconds, and so is one whose confirmation cannot be encoded.
+The converter may remember a failed lookup, and the fifth failure moves the record to `rentals.dlq` whatever its cause.
+The confirmation is a reply, and [a lost reply is not retried](../publishing/durability.md).
+
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
 

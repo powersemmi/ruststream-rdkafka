@@ -93,9 +93,9 @@ fn app() -> impl App {
     RustStream::new(AppInfo::new("shipments", "0.1.0")).with_broker(
         KafkaBroker::new(["localhost:9092"]).default_group("shipments-svc"),
         |b| {
-            b.include(subscriber("orders", Ship).build())
-                .out(Shipments, shipments)
-                .build()
+            let ship = subscriber("orders", Ship)
+                .map_source(|_| KafkaTopic::new("orders").commit(Commit::Tracked));
+            b.include(ship.build()).out(Shipments, shipments).build()
         },
     )
 }

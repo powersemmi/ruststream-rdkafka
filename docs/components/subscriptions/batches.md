@@ -51,6 +51,7 @@ Three orders waiting in the consumer's queue arrive in one call.
 ## One outcome per record
 
 Only the unsettled payment comes back, as a copy published after the delay.
+A payment still unsettled on the fifth check moves to `payments.unsettled`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

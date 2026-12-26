@@ -21,6 +21,8 @@ A [`partition`](./partition.md) step places a record ahead of its key.
 
 ## Example
 
+The example sets no cap, so a shipment the cluster never takes is [retried without end](../settlement/tracked.md).
+
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
 

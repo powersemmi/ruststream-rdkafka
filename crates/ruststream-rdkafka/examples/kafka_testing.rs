@@ -3,7 +3,7 @@
 //! settled, so the assertions read finished state.
 //!
 //! ```text
-//! cargo run --example kafka_testing --features testing -- run
+//! cargo run --example kafka_testing --features testing,ruststream/logging -- run
 //! cargo test --example kafka_testing --features testing
 //! ```
 
@@ -45,7 +45,7 @@ struct RefundLine {
 #[publishes(RefundLine)]
 struct Lines;
 
-#[subscriber("refunds")]
+#[subscriber(KafkaTopic::new("refunds").commit(Commit::Tracked))]
 async fn refund(
     order: &Refund,
     Out(lines): Out<impl TransactionalPublisher, Lines>,

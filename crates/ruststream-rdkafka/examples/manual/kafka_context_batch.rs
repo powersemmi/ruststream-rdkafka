@@ -3,13 +3,10 @@
 //!
 //! ```text
 //! cargo test --example manual_kafka_context_batch --features testing
-//! cargo run --example manual_kafka_context_batch -- run
+//! cargo run --example manual_kafka_context_batch --features testing,ruststream/logging -- run
 //! ```
 
-use std::collections::HashSet;
-use std::convert::Infallible;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
 
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
@@ -22,57 +19,31 @@ use serde::{Deserialize, Serialize};
 #[outgoing(name = "jobs")]
 struct Job {
     id: u64,
-    /// Set by the producer when a downstream system lost the results of earlier jobs: the
-    /// partition and offset the run to redo starts at.
-    redo_from: Option<(i32, i64)>,
-}
-
-/// The jobs that already asked for a redo, so the replayed run does not ask again.
-#[derive(Debug, Default)]
-struct Redos {
-    asked: Mutex<HashSet<u64>>,
-}
-
-impl Redos {
-    fn first_time(&self, job: &Job) -> bool {
-        self.asked
-            .lock()
-            .is_ok_and(|mut asked| asked.insert(job.id))
-    }
-}
-
-/// What the handler shares across batches, read through `Context::state`.
-#[derive(Clone, Default)]
-struct AppState {
-    redos: Arc<Redos>,
+    /// The partition and offset to go on from, set by a producer that knows the jobs before them
+    /// are unprocessable.
+    resume_at: Option<(i32, i64)>,
 }
 
 // --8<-- [start:batch]
-/// The batch settles first; the seek then opens the next batch at the offset a job named, so
-/// the run from there is processed again.
+/// Skips runs of jobs known to fail: every job that names a place moves its partition there, and of
+/// two that name one partition the later wins. The offset lies past the job that carries it: an
+/// earlier one would read that job again. The skip is a hint: a seek this member cannot make, a
+/// partition another one holds, is logged and the batch is acknowledged.
 struct Drain;
 
-impl Handle<[Job], (), (), KafkaBatchContext, AppState> for Drain {
+impl Handle<[Job], (), (), KafkaBatchContext> for Drain {
     async fn handle(
         &self,
         jobs: &[Job],
         _outs: &(),
-        ctx: &mut Context<'_, KafkaBatchContext, AppState>,
+        ctx: &mut Context<'_, KafkaBatchContext>,
     ) -> Result<(), Vec<HandlerOutcome>> {
         tracing::info!(jobs = jobs.len(), "draining jobs");
-        let redos = &ctx.state().redos;
-        let target = jobs
-            .iter()
-            .filter(|job| redos.first_time(job))
-            .find_map(|job| job.redo_from);
-        if let Some((partition, offset)) = target
-            && ctx
-                .context(SeekHandle)
-                .seek(KafkaPosition::offset(partition, offset))
-                .await
-                .is_err()
-        {
-            return Err(jobs.iter().map(|_| HandlerOutcome::retry()).collect());
+        for (partition, offset) in jobs.iter().filter_map(|job| job.resume_at) {
+            let target = KafkaPosition::offset(partition, offset);
+            if let Err(error) = ctx.context(SeekHandle).seek(target).await {
+                tracing::warn!(subscription = ctx.name(), partition, offset, %error, "not skipped");
+            }
         }
         Ok(())
     }
@@ -85,13 +56,14 @@ fn jobs() -> KafkaTopic {
 }
 // --8<-- [end:batch]
 
-fn app() -> impl App<State = AppState> {
-    RustStream::new(AppInfo::new("jobs", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(AppState::default()))
-        .with_broker(KafkaBroker::new(["localhost:9092"]), |b| {
+fn app() -> impl App<State = ()> {
+    RustStream::new(AppInfo::new("jobs", "0.1.0")).with_broker(
+        KafkaBroker::new(["localhost:9092"]),
+        |b| {
             let drain = subscriber("jobs", Drain).map_source(|_| jobs());
             b.include(drain.batch(nonzero!(128usize)).build())
-        })
+        },
+    )
 }
 
 fn main() -> ExitCode {
@@ -102,32 +74,83 @@ fn main() -> ExitCode {
 mod tests {
     use std::error::Error;
 
+    use futures::future::join_all;
     use ruststream::testing::TestApp;
     use ruststream_rdkafka::prelude::*;
 
     use super::{Job, app};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_job_naming_an_offset_has_the_run_from_there_redone() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::start(app()).await?;
-        // Offsets 0, 1 and 2: the last job asks for the run from offset 1 again.
-        for (id, redo_from) in [(0, None), (1, None), (2, Some((0, 1)))] {
-            tb.broker::<KafkaBroker>()
-                .message(&Job { id, redo_from })
-                .publish()
-                .await?;
-        }
+    fn job(id: u64, resume_at: Option<(i32, i64)>) -> Job {
+        Job { id, resume_at }
+    }
 
-        let drained: Vec<u64> = tb
-            .broker::<KafkaBroker>()
+    /// The ids of every batch the handler received.
+    fn drained(tb: &TestApp<()>) -> Vec<Vec<u64>> {
+        tb.broker::<KafkaBroker>()
             .subscriber("jobs")
             .batches::<Job>()
-            .into_iter()
-            .flatten()
-            .map(|job| job.id)
+            .iter()
+            .map(|batch| batch.iter().map(|job| job.id).collect())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_jobs_before_resume_at_are_skipped() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // Job 0 says the jobs up to offset 150 cannot be processed; all 200 wait in the queue.
+        let jobs: Vec<Job> = (0..200)
+            .map(|id| job(id, (id == 0).then_some((0, 150))))
             .collect();
-        assert_eq!(drained, [0, 1, 2, 1, 2], "jobs 1 and 2 ran again, once");
-        tb.shutdown().await?;
+        let broker = tb.broker::<KafkaBroker>();
+        for published in join_all(jobs.iter().map(|job| broker.message(job).publish())).await {
+            published?;
+        }
+
+        // The first batch was full when its seek moved the partition past jobs 128 to 149.
+        let first: Vec<u64> = (0..128).collect();
+        let rest: Vec<u64> = (150..200).collect();
+        assert_eq!(drained(&tb), [first, rest]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_later_of_two_targets_wins() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let jobs = [
+            job(0, Some((0, 3))),
+            job(1, Some((0, 5))),
+            job(2, None),
+            job(3, None),
+            job(4, None),
+            job(5, None),
+        ];
+        // Published together on one thread, so the six wait as one batch.
+        let broker = tb.broker::<KafkaBroker>();
+        for published in join_all(jobs.iter().map(|job| broker.message(job).publish())).await {
+            published?;
+        }
+
+        assert_eq!(drained(&tb), [vec![0, 1, 2, 3, 4, 5], vec![5]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_target_the_member_does_not_hold_is_skipped() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // `jobs` has one partition, so partition 7 is another member's.
+        let jobs = [
+            job(0, Some((7, 0))),
+            job(1, Some((0, 3))),
+            job(2, None),
+            job(3, None),
+        ];
+        let broker = tb.broker::<KafkaBroker>();
+        for published in join_all(jobs.iter().map(|job| broker.message(job).publish())).await {
+            published?;
+        }
+
+        // The other target still applies, and no job comes back for the refused one.
+        assert_eq!(drained(&tb), [vec![0, 1, 2, 3], vec![3]]);
         Ok(())
     }
 }

@@ -21,6 +21,13 @@ A batch registration has no per-record topic for [ToSourceTopic](../settlement/t
 
 ## Example
 
+A job that carries `resume_at` moves its partition past a run of jobs known to fail.
+The batch seeks for every job that names a place; of two that name one partition, the later wins.
+A target inside the batch brings the jobs from there on again, although this batch has handled them.
+The target lies past the job that carries it: an earlier one would read that job again, and it would seek again.
+A batch may hold several partitions, so each target names one.
+That partition may be held by another member: the refused seek is logged and the batch is acknowledged, since the skip is only a hint.
+
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
 

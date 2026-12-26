@@ -35,7 +35,9 @@ The enum is `#[non_exhaustive]`, so a `match` on it ends with a wildcard arm.
 
 ## Example
 
-A shipment the cluster refuses is logged with its cause, and the order is settled as a retry.
+A shipment the cluster refuses is logged with its cause, and the order is retried.
+The app allows three attempts.
+Each retry is a copy published to the end of `orders`, and the third failure [moves the order](../settlement/retries.md) to `orders.dlq`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

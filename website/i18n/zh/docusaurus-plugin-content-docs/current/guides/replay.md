@@ -78,6 +78,8 @@ import TabItem from '@theme/TabItem';
 [`Ctx<SeekHandle>`](../components/positions/seek.md) 把处理器所在订阅的 [`KafkaSeeker`](api:ruststream_rdkafka::KafkaSeeker) 交给它。
 [`seek`](api:ruststream::Seeker::seek) 把订阅移到日志开头，处理器再读一遍每条记账。
 触发重建的那条记账也会回来，这一次投影会应用它。
+只有在 seek 被接受之后，投影才会清空。
+如果 seek 被拒绝，处理器返回 `retry()`，这条记账会再次到达，并再次要求重建。
 
 seek 可以使用上面任何一种位置。
 `Ctx<Position>` 保存投递自身的位置：`seek(position.into())` 会重新读取这条记录及其后的一切。
@@ -86,6 +88,7 @@ seek 可以使用上面任何一种位置。
 ## 在批处理器中 seek {/* #seek-from-a-batch-handler */}
 
 卡的记账数量很大，所以消费额以最多 500 条的[批](../components/subscriptions/batches.md)构建。
+消费额和余额一样保存在内存中，所以它的订阅也从日志开头开始。
 
 <Tabs groupId="api">
 <TabItem value="macros" label="宏">
@@ -103,7 +106,8 @@ seek 可以使用上面任何一种位置。
 </Tabs>
 
 批处理器声明 [`KafkaBatchContext`](../components/context/batch-context.md)，而不是单次投递的上下文。
-它带有同样的 `SeekHandle` 键，但没有位置，因为一批跨越许多记录。
+它带有同样的 `SeekHandle` 键，其中的位置是该批第一条投递的位置。
+同一批里可能既有旧修订的记账，也有新修订的记账，所以在重建之前处理器一条也不应用。
 整批结算之后，订阅才会移动。
 
 ## 从某个时刻开始 {/* #start-from-a-moment */}

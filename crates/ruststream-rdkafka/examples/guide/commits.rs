@@ -2,8 +2,8 @@
 //! page views keep librdkafka's own commits, and statement lines settle one by one in batches.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_commits -- run
+//! just brokers-up
+//! cargo run --example guide_commits --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

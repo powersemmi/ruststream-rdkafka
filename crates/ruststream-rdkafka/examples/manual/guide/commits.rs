@@ -3,8 +3,8 @@
 //! `main` is written by hand.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_commits -- run
+//! just brokers-up
+//! cargo run --example manual_guide_commits --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

@@ -22,7 +22,10 @@ struct Audit {
     registry: SchemaRegistry,
 }
 
-#[subscriber("orders")]
+/// How long a record waits before its schema is asked for again.
+const BACKOFF: Duration = Duration::from_secs(5);
+
+#[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
 async fn audit(record: &Framed<'_>, State(registry): State<SchemaRegistry>) -> HandlerOutcome {
     let Some((id, _)) = parse_envelope(record.0) else {
         tracing::info!(topic = "orders", "a record without a schema");
@@ -36,7 +39,8 @@ async fn audit(record: &Framed<'_>, State(registry): State<SchemaRegistry>) -> H
         }
         Err(error) => {
             tracing::warn!(topic = "orders", schema_id = id, %error, "schema lookup failed");
-            HandlerOutcome::retry()
+            // The delay outlasts a short outage; the app caps the attempts.
+            HandlerOutcome::retry_after(BACKOFF)
         }
     }
 }
@@ -52,12 +56,17 @@ fn app(registry: SchemaRegistry) -> impl App {
     let broker = KafkaBroker::new(["localhost:9092"]).default_group("audit-svc");
     RustStream::new(AppInfo::new("audit", "0.1.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(Audit { registry }))
-        .with_broker(broker, |b| b.include(audit))
+        .with_broker(broker, |b| {
+            b.include(audit)
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("orders.dlq")
+        })
 }
 
 #[ruststream::app]
 fn service() -> impl App {
-    let password = std::env::var("REGISTRY_PASSWORD").unwrap_or_default();
+    let password = std::env::var("REGISTRY_PASSWORD")
+        .unwrap_or_else(|_| panic!("REGISTRY_PASSWORD is not set"));
     app(registry("http://localhost:8081", &password))
 }
 // --8<-- [end:app]
@@ -75,7 +84,7 @@ mod tests {
     use ruststream_rdkafka::schema_registry::{JsonSchema, SchemaRegistry, encode_envelope};
     use serde::Serialize;
 
-    use super::{app, live, registry};
+    use super::{BACKOFF, app, live, registry};
 
     /// Bytes published as they are: what a registry-backed producer puts on the topic.
     #[derive(Serialized, Outgoing)]
@@ -133,6 +142,34 @@ mod tests {
             .subscriber("orders")
             .assert_called_once()
             .settled(HandlerOutcome::ack());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_whose_schema_cannot_be_looked_up_is_dead_lettered()
+    -> Result<(), Box<dyn Error>> {
+        // Nothing listens on port 9, so every lookup fails.
+        let tb = TestApp::start(app(registry("http://127.0.0.1:9", "unused"))).await?;
+        tb.broker::<KafkaBroker>()
+            .message(&Wire(encode_envelope(7, br#"{"id":42}"#)))
+            .to("orders")
+            .publish()
+            .await?;
+        tb.broker::<KafkaBroker>()
+            .subscriber("orders")
+            .assert_called_once()
+            .settled(HandlerOutcome::retry_after(BACKOFF));
+
+        for _ in 0..4 {
+            tb.advance(BACKOFF).await?;
+        }
+
+        tb.broker::<KafkaBroker>()
+            .subscriber("orders")
+            .assert_called(5);
+        tb.broker::<KafkaBroker>()
+            .published::<Produced>("orders.dlq")
+            .assert_called_once();
         Ok(())
     }
 }

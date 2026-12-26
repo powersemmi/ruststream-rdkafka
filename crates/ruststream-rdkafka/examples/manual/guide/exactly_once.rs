@@ -3,8 +3,8 @@
 //! is written by hand.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_exactly_once -- run
+//! just brokers-up
+//! cargo run --example manual_guide_exactly_once --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

@@ -36,8 +36,11 @@ struct Audit {
     registry: SchemaRegistry,
 }
 
-/// The definition `#[subscriber("orders")]` would have minted; the state axis names `Audit`.
+/// The definition `#[subscriber(..)]` would have minted; the state axis names `Audit`.
 struct AuditRecord;
+
+/// How long a record waits before its schema is asked for again.
+const BACKOFF: Duration = Duration::from_secs(5);
 
 impl Handle<Framed<'_>, (), (), (), Audit> for AuditRecord {
     async fn handle(
@@ -58,7 +61,8 @@ impl Handle<Framed<'_>, (), (), (), Audit> for AuditRecord {
             }
             Err(error) => {
                 tracing::warn!(topic = "orders", schema_id = id, %error, "schema lookup failed");
-                Err(HandlerOutcome::retry())
+                // The delay outlasts a short outage; the app caps the attempts.
+                Err(HandlerOutcome::retry_after(BACKOFF))
             }
         }
     }
@@ -76,13 +80,18 @@ fn app(registry: SchemaRegistry) -> impl App {
     RustStream::new(AppInfo::new("audit", "0.1.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(Audit { registry }))
         .with_broker(broker, |b| {
-            b.include(subscriber("orders", AuditRecord).build())
+            let audit = subscriber("orders", AuditRecord)
+                .map_source(|_| KafkaTopic::new("orders").commit(Commit::Tracked));
+            b.include(audit.build())
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("orders.dlq")
         })
 }
 
 // What `#[ruststream::app]` writes: the command line on a multi-threaded Tokio runtime.
 fn main() -> ExitCode {
-    let password = std::env::var("REGISTRY_PASSWORD").unwrap_or_default();
+    let password = std::env::var("REGISTRY_PASSWORD")
+        .unwrap_or_else(|_| panic!("REGISTRY_PASSWORD is not set"));
     run_main(|| app(registry("http://localhost:8081", &password)))
 }
 // --8<-- [end:app]
@@ -101,7 +110,7 @@ mod tests {
     use ruststream_rdkafka::schema_registry::{JsonSchema, SchemaRegistry, encode_envelope};
     use serde::Serialize;
 
-    use super::{app, live, registry};
+    use super::{BACKOFF, app, live, registry};
 
     /// Bytes published as they are: what a registry-backed producer puts on the topic.
     struct Wire(Vec<u8>);
@@ -178,6 +187,34 @@ mod tests {
             .subscriber("orders")
             .assert_called_once()
             .settled(HandlerOutcome::ack());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_whose_schema_cannot_be_looked_up_is_dead_lettered()
+    -> Result<(), Box<dyn Error>> {
+        // Nothing listens on port 9, so every lookup fails.
+        let tb = TestApp::start(app(registry("http://127.0.0.1:9", "unused"))).await?;
+        tb.broker::<KafkaBroker>()
+            .message(&Wire(encode_envelope(7, br#"{"id":42}"#)))
+            .to("orders")
+            .publish()
+            .await?;
+        tb.broker::<KafkaBroker>()
+            .subscriber("orders")
+            .assert_called_once()
+            .settled(HandlerOutcome::retry_after(BACKOFF));
+
+        for _ in 0..4 {
+            tb.advance(BACKOFF).await?;
+        }
+
+        tb.broker::<KafkaBroker>()
+            .subscriber("orders")
+            .assert_called(5);
+        tb.broker::<KafkaBroker>()
+            .published::<Produced>("orders.dlq")
+            .assert_called_once();
         Ok(())
     }
 }

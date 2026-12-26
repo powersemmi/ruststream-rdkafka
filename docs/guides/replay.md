@@ -77,6 +77,8 @@ The same handler rebuilds the balances when a posting of a newer revision arrive
 [`Ctx<SeekHandle>`](../components/positions/seek.md) gives the handler the [`KafkaSeeker`](api:ruststream_rdkafka::KafkaSeeker) of its own subscription.
 [`seek`](api:ruststream::Seeker::seek) moves the subscription to the start of the log, and the handler reads every posting again.
 The posting that started the rebuild comes back as well, and this time the projection applies it.
+The projection is cleared only once the seek is accepted.
+A refused seek is answered with `retry()`, so the posting comes again and asks for the rebuild again.
 
 A seek takes any of the positions above.
 `Ctx<Position>` holds the delivery's own position: `seek(position.into())` reads the record again, and everything after it.
@@ -85,6 +87,7 @@ A seek takes any of the positions above.
 ## Seek from a batch handler
 
 Card postings arrive in volume, so the spend is built in [batches](../components/subscriptions/batches.md) of up to 500.
+It lives in memory as the balances do, so its subscription starts at the beginning of the log too.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
@@ -102,7 +105,8 @@ Card postings arrive in volume, so the spend is built in [batches](../components
 </Tabs>
 
 A batch handler declares [`KafkaBatchContext`](../components/context/batch-context.md) instead of the per-delivery context.
-It carries the same `SeekHandle` key and no position, because a batch spans many records.
+It carries the same `SeekHandle` key, and its position is that of the batch's first delivery.
+One batch may hold postings of the old revision and of the new one, so the handler applies none of it before the rebuild.
 The subscription moves once the whole batch has settled.
 
 ## Start from a moment

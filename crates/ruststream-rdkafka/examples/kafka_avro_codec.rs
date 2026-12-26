@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! just brokers-up
-//! cargo run --example kafka_avro_codec --features avro -- run
+//! cargo run --example kafka_avro_codec --features avro,testing,ruststream/logging -- run
 //! SCHEMA_REGISTRY_TEST_URL=http://127.0.0.1:8081 \
 //!     cargo test --example kafka_avro_codec --features avro,testing
 //! ```

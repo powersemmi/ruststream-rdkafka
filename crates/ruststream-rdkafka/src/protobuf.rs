@@ -358,7 +358,7 @@ impl ProtobufFraming {
 /// struct Journal;
 ///
 /// /// The audit record leaves through a slot, so the app-wide layer frames it.
-/// #[subscriber("orders")]
+/// #[subscriber(KafkaTopic::new("orders").commit(Commit::Tracked))]
 /// async fn place(order: &Order, Out(journal): Out<impl Publisher, Journal>) -> HandlerOutcome {
 ///     if journal.message(&Audit { order_id: order.id }).publish().await.is_err() {
 ///         return HandlerOutcome::retry();
