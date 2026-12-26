@@ -1,7 +1,8 @@
 //! A model of an exactly-once service: one pipeline, a single and a batched subscription of two
 //! partitions each, whose handlers the test plays, and a generator of the orders in which
-//! publishes, commits, repositions, rebalances and failures meet. `KAFKA_EOS_MODEL_CASES` asks
-//! for a longer run.
+//! publishes, commits, repositions, rebalances and failures meet. The runtime's part of a capped
+//! `retry()` is played too: the record is requeued below the cap, and at it rejected and copied to
+//! a dead letter. `KAFKA_EOS_MODEL_CASES` asks for a longer run.
 
 use std::{
     cell::Cell,
@@ -23,9 +24,10 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 use ruststream::{
-    BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, OutgoingMessage,
-    PublishPolicy as _, Publisher as _, Seekable as _, Seeker as _, Settle as _, Subscriber as _,
-    SubscriptionSource as _, TransactionalPublisher as _, testing::InProcess as _,
+    BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, IncomingMessage as _,
+    OutgoingMessage, PublishPolicy as _, Publisher as _, Seekable as _, Seeker as _, Settle as _,
+    Str, Subscriber as _, SubscriptionSource as _, TransactionalPublisher as _,
+    runtime::RETRY_COUNT_HEADER, testing::InProcess as _,
 };
 use tokio::{
     runtime, spawn,
@@ -37,7 +39,7 @@ use tokio::{
 use super::{EosPipeline, KafkaEosPublish, Phase, PipelineInner};
 use crate::{
     Commit, EosOptions, KafkaBroker, KafkaError, KafkaMessage, KafkaOptions, KafkaPosition,
-    KafkaPublish, KafkaSeeker, KafkaSubscriber, KafkaTopic, StartOffset,
+    KafkaPublish, KafkaPublisher, KafkaSeeker, KafkaSubscriber, KafkaTopic, StartOffset,
     broker::ConnectedKafkaBroker, context::KafkaBatchContext,
 };
 
@@ -47,6 +49,9 @@ const TRANSACTION: Duration = Duration::from_secs(5);
 /// The single subscription and the batched one: each reads the topic of its name in its own group.
 const TOPICS: [&str; 2] = ["a", "b"];
 const BATCHED: usize = 1;
+/// The cap both subscriptions declare: `max_attempts(3)`.
+const CAP: u64 = 3;
+const DEAD: &str = "dead";
 
 /// A commit whose answer the test keeps: it went through, or it is going to fail.
 pub(super) struct Answer {
@@ -71,8 +76,14 @@ pub(super) async fn kept_answer(inner: &PipelineInner) -> Option<Result<(), Kafk
 enum Action {
     /// Publishes and acknowledges, which the core does whether the publish failed or not.
     Publish,
-    /// Publishes and answers `retry()`.
-    Retry,
+    /// Publishes and answers `retry()`. At the cap the dead letter may be `refused`.
+    Retry { refused: bool },
+    /// Publishes to a destination the cluster refuses, and answers `retry()`.
+    FailRetry { refused: bool },
+    /// Publishes and answers `drop()`.
+    Drop,
+    /// Publishes to a destination the cluster refuses, and answers `drop()`.
+    FailDrop,
     /// Settles without a publish: the handler gives the input up.
     Skip,
     /// Publishes to a destination the cluster refuses, and acknowledges.
@@ -83,6 +94,9 @@ enum Action {
     Both,
     /// Publishes, and takes this many milliseconds before it settles.
     Slow(u64),
+    /// Takes this many milliseconds, publishes, and answers `retry()` where that was refused: a
+    /// handler still at work when another record's failure aborts the window.
+    Late(u64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,12 +128,16 @@ fn event() -> impl Strategy<Value = Event> {
     let subscription = 0..TOPICS.len();
     let action = prop_oneof![
         8 => Just(Action::Publish),
-        2 => Just(Action::Retry),
+        3 => prop::bool::weighted(0.15).prop_map(|refused| Action::Retry { refused }),
+        2 => prop::bool::weighted(0.15).prop_map(|refused| Action::FailRetry { refused }),
+        1 => Just(Action::Drop),
+        1 => Just(Action::FailDrop),
         1 => Just(Action::Skip),
         1 => Just(Action::Fail),
         1 => Just(Action::Foreign),
         1 => Just(Action::Both),
         2 => prop_oneof![Just(150), Just(15_000)].prop_map(Action::Slow),
+        2 => prop_oneof![Just(20), Just(150)].prop_map(Action::Late),
     ];
     prop_oneof![
         12 => (subscription.clone(), action)
@@ -170,8 +188,25 @@ struct Notes {
     /// The first input of a partition that a refusal of a foreign pipeline, or of a batch with
     /// a held record, named: the partition is held from it on until a restart.
     held: BTreeMap<(usize, i32), i64>,
-    /// A refusal as held that no entry of `held` accounts for.
-    unfounded: Option<String>,
+    /// The first invariant a handler saw broken: a refusal as held that no entry of `held`
+    /// accounts for, an attempt past the cap, or one other than the failures of its own and the
+    /// handler's own `retry()` account for.
+    broken: Option<String>,
+    /// The attempt each input is handled at next, with the reading that says so: the
+    /// subscription's tracker and its last seek or revoke of the partition. A count starts over
+    /// with either, and with nothing else; a `retry()` below the cap raises it by one, unless the
+    /// delivery's publish was refused only as superseded.
+    attempts: BTreeMap<Input, ((u64, u64), u64)>,
+    /// Inputs whose handler published and then answered `retry()` at the cap: they have their
+    /// result and their dead letter.
+    both: BTreeSet<Input>,
+    /// A record dropped at the cap, or by `drop()`, after its own publish failed: its window
+    /// aborts and it runs again, so it may be dead-lettered more than once, and have a result
+    /// beside its dead letter.
+    runs_again_after_failed_publish: BTreeSet<Input>,
+    /// Whether anything aborted a window or could: a record whose publishes went well is then
+    /// handled once more at the same attempt, so its dead letter may come twice.
+    disturbed: bool,
     /// What happened, for the failure report.
     log: Vec<String>,
 }
@@ -187,6 +222,8 @@ fn lock(notes: &Shared) -> MutexGuard<'_, Notes> {
 struct Pipelines {
     own: Arc<EosPipeline>,
     foreign: Arc<EosPipeline>,
+    /// Publishes the dead letters, outside the transaction, as the runtime does.
+    dead: KafkaPublisher,
 }
 
 /// The dispatch loop of one subscription, as the core runs it: it takes the next delivery only
@@ -258,6 +295,122 @@ impl Drop for Worker {
     }
 }
 
+/// The reading a record's count belongs to now.
+fn reading(record: &KafkaMessage) -> (u64, u64) {
+    let tracker = record.tracker();
+    (
+        tracker.id(),
+        tracker.repositioned_at(record.topic(), record.partition()),
+    )
+}
+
+/// Notes the attempt each record is handled at.
+fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
+    let mut notes = lock(notes);
+    for (record, &input) in records.iter().zip(inputs) {
+        let attempt = record.redelivery_count().expect("a transactional delivery");
+        let reading = reading(record);
+        let before = match notes.attempts.insert(input, (reading, attempt)) {
+            Some((counted_in, before)) if counted_in == reading => before,
+            _ => 1,
+        };
+        if attempt > CAP || attempt != before {
+            let seen = format!("{} is at attempt {attempt} after {before}", name(input));
+            notes.broken.get_or_insert(seen);
+        }
+    }
+}
+
+/// What the runtime does with a capped `retry()`: below the cap the record is requeued, at it
+/// the record is rejected and its copy goes to the dead letter.
+async fn retry(
+    pipelines: &Pipelines,
+    record: KafkaMessage,
+    input: Input,
+    refused: bool,
+    published: bool,
+    counts: bool,
+    notes: &Shared,
+) {
+    let attempt = record.redelivery_count().expect("a transactional delivery");
+    if attempt < CAP {
+        let now = reading(&record);
+        if counts
+            && let Some((counted_in, expected)) = lock(notes).attempts.get_mut(&input)
+            && *counted_in == now
+        {
+            *expected = (attempt + 1).max(*expected);
+        }
+        record.nack(true).await.expect("requeue");
+        return;
+    }
+    let mut headers = record.headers().clone();
+    headers.insert(Str::from_static(RETRY_COUNT_HEADER), attempt.to_string());
+    record.nack(false).await.expect("reject");
+    let destination = if refused { "no such topic" } else { DEAD };
+    let payload = name(input);
+    let copy = OutgoingMessage::new(destination, payload.as_bytes()).with_headers(headers);
+    let sent = pipelines.dead.publish(copy, None).await.is_ok();
+    let line = format!("{payload} dead letter: {sent}");
+    let mut notes = lock(notes);
+    if published {
+        notes.both.insert(input);
+    } else {
+        notes.runs_again_after_failed_publish.insert(input);
+    }
+    // A dead letter the cluster refuses is logged and lost.
+    if !sent {
+        notes.excused.insert(input);
+    }
+    notes.log.push(line);
+    drop(notes);
+}
+
+/// Notes what the publishes of a delivery asked of the partitions and of the results.
+fn note_published(
+    inputs: &[Input],
+    payload: &str,
+    action: Action,
+    sent: &[Result<(), String>],
+    notes: &Shared,
+) {
+    let mut notes = lock(notes);
+    let foreign =
+        matches!(action, Action::Foreign | Action::Both) && sent.last().is_some_and(Result::is_err);
+    // A batch with a held record holds every partition it came from, and nothing else is
+    // refused as held.
+    let behind_held = sent
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .any(|refused| refused.contains("is held at offset"));
+    let founded = inputs.iter().any(|&(at, partition, offset)| {
+        let from = notes.held.get(&(at, partition));
+        from.is_some_and(|from| offset >= *from)
+    });
+    if behind_held && !founded {
+        let seen = format!("{payload} is refused as held, and nothing holds it");
+        notes.broken.get_or_insert(seen);
+    }
+    if foreign || behind_held {
+        for &(at, partition, offset) in inputs {
+            let from = notes.held.entry((at, partition)).or_insert(offset);
+            *from = offset.min(*from);
+        }
+    }
+    if matches!(action, Action::Drop | Action::FailDrop) {
+        notes.excused.extend(inputs.iter().copied());
+    }
+    if matches!(action, Action::FailDrop) {
+        notes
+            .runs_again_after_failed_publish
+            .extend(inputs.iter().copied());
+    }
+    notes.disturbed |= !matches!(action, Action::Publish | Action::Skip | Action::Drop)
+        && !matches!(action, Action::Slow(millis) if u128::from(millis) < TRANSACTION.as_millis());
+    notes.log.push(format!("{payload} {action:?}: {sent:?}"));
+    drop(notes);
+}
+
 async fn handle(
     pipelines: &Pipelines,
     at: usize,
@@ -269,6 +422,7 @@ async fn handle(
         .iter()
         .map(|record| (at, record.partition(), record.offset()))
         .collect();
+    note_attempts(&records, &inputs, notes);
     let payload = inputs
         .iter()
         .map(|input| name(*input))
@@ -290,58 +444,53 @@ async fn handle(
             .map(drop)
             .map_err(|err| err.to_string())
     };
+    if let Action::Late(millis) = action {
+        sleep(Duration::from_millis(millis)).await;
+    }
     let sent = match action {
         Action::Skip => {
             lock(notes).excused.extend(inputs.iter().copied());
             vec![]
         }
-        Action::Publish | Action::Retry | Action::Slow(_) => {
+        Action::Publish
+        | Action::Retry { .. }
+        | Action::Drop
+        | Action::Slow(_)
+        | Action::Late(_) => {
             vec![publish(&pipelines.own, "out").await]
         }
-        Action::Fail => vec![publish(&pipelines.own, "no such topic").await],
+        Action::Fail | Action::FailRetry { .. } | Action::FailDrop => {
+            vec![publish(&pipelines.own, "no such topic").await]
+        }
         Action::Foreign => vec![publish(&pipelines.foreign, "out").await],
         Action::Both => vec![
             publish(&pipelines.own, "out").await,
             publish(&pipelines.foreign, "out").await,
         ],
     };
-    {
-        let mut notes = lock(notes);
-        let foreign = matches!(action, Action::Foreign | Action::Both)
-            && sent.last().is_some_and(Result::is_err);
-        // A batch with a held record holds every partition it came from, and nothing else is
-        // refused as held.
-        let behind_held = sent
-            .iter()
-            .filter_map(|result| result.as_ref().err())
-            .any(|refused| refused.contains("is held at offset"));
-        let founded = inputs.iter().any(|&(at, partition, offset)| {
-            let from = notes.held.get(&(at, partition));
-            from.is_some_and(|from| offset >= *from)
-        });
-        if behind_held && !founded {
-            notes.unfounded = Some(format!(
-                "{payload} is refused as held, and nothing holds it"
-            ));
-        }
-        if foreign || behind_held {
-            for &(at, partition, offset) in &inputs {
-                let from = notes.held.entry((at, partition)).or_insert(offset);
-                *from = offset.min(*from);
-            }
-        }
-        notes.log.push(format!("{payload} {action:?}: {sent:?}"));
-        drop(notes);
-    }
+    note_published(&inputs, &payload, action, &sent, notes);
     if let Action::Slow(millis) = action {
         sleep(Duration::from_millis(millis)).await;
     }
-    for record in records {
+    let published = sent.iter().all(Result::is_ok);
+    // By the text, which the code must not do: a refusal as superseded, and no other failure.
+    let refusals = sent.iter().filter_map(|result| result.as_ref().err());
+    let superseded = |refused: &&String| {
+        refused.contains("superseded by its replay") || refused.contains("has gone back")
+    };
+    let counts = !refusals.clone().any(|refused| superseded(&refused))
+        || refusals.clone().any(|refused| !superseded(&refused));
+    for (record, input) in records.into_iter().zip(inputs) {
         match action {
-            Action::Retry => record.nack(true).await,
-            _ => record.ack().await,
+            Action::Retry { refused } | Action::FailRetry { refused } => {
+                retry(pipelines, record, input, refused, published, counts, notes).await;
+            }
+            Action::Late(_) if !published => {
+                retry(pipelines, record, input, false, published, counts, notes).await;
+            }
+            Action::Drop | Action::FailDrop => record.nack(false).await.expect("reject"),
+            _ => record.ack().await.expect("ack"),
         }
-        .expect("settle");
     }
 }
 
@@ -409,6 +558,7 @@ impl World {
         let pipelines = Pipelines {
             own: pair(&broker, "model").await,
             foreign: pair(&broker, "foreign").await,
+            dead: producer,
         };
         let mut world = Self {
             broker,
@@ -462,12 +612,23 @@ impl World {
         let _ = (&mut worker.task).await;
         // The hold goes with the subscription that took it.
         lock(&self.notes).held.retain(|held, _| held.0 != at);
+        lock(&self.notes).disturbed = true;
         self.subscriptions[at] = self.subscribe(at).await;
         self.subscriptions[at].reopened = true;
     }
 
     async fn apply(&mut self, event: Event) {
         self.note(format!("-- {event:?}"));
+        if matches!(
+            event,
+            Event::Seek { .. }
+                | Event::Revoke(_)
+                | Event::GiveBack(_)
+                | Event::BeginFails
+                | Event::KeepAnswer { done: false }
+        ) {
+            lock(&self.notes).disturbed = true;
+        }
         match event {
             Event::Handle(at, action) => self.subscriptions[at].worker.ask(action),
             Event::KeepAnswer { done } => {
@@ -587,6 +748,17 @@ impl World {
         results
     }
 
+    /// How many dead letters each input has.
+    fn dead_letters(&self) -> BTreeMap<Input, usize> {
+        let cluster = self.broker.state().in_process().expect("in process");
+        let mut letters = BTreeMap::new();
+        for record in cluster.published(DEAD) {
+            let input = parse(&String::from_utf8_lossy(record.payload()));
+            *letters.entry(input).or_insert(0) += 1;
+        }
+        letters
+    }
+
     fn committed(&self, at: usize, partition: i32) -> i64 {
         let cluster = self.broker.state().in_process().expect("in process");
         cluster
@@ -594,19 +766,25 @@ impl World {
             .unwrap_or(0)
     }
 
-    /// No committed offset stands past an input without a result.
+    /// No committed offset stands past an input without a result or a dead letter, and no
+    /// handler saw an invariant broken.
     fn check_offsets(&self) -> Result<(), String> {
         let results = self.results();
-        let unfounded = lock(&self.notes).unfounded.clone();
-        if let Some(refusal) = unfounded {
-            return Err(refusal);
+        let letters = self.dead_letters();
+        let broken = lock(&self.notes).broken.clone();
+        if let Some(broken) = broken {
+            return Err(broken);
         }
         let notes = lock(&self.notes);
         for (at, partition) in partitions() {
             let committed = self.committed(at, partition);
             if let Some(lost) = (0..committed)
                 .map(|offset| (at, partition, offset))
-                .find(|input| !results.contains_key(input) && !notes.excused.contains(input))
+                .find(|input| {
+                    !results.contains_key(input)
+                        && !letters.contains_key(input)
+                        && !notes.excused.contains(input)
+                })
             {
                 return Err(format!(
                     "{}{partition} is committed to {committed}, past {}, which has no result",
@@ -665,9 +843,10 @@ impl World {
         Ok(())
     }
 
-    /// Every input has a result, and one only where nothing asked for it again.
+    /// Every input has one result or one dead letter, or an excuse the notes name.
     fn check_results(&self, held: &BTreeMap<(usize, i32), i64>) -> Result<(), String> {
         let results = self.results();
+        let letters = self.dead_letters();
         let notes = lock(&self.notes);
         for (at, partition) in partitions() {
             for offset in 0..RECORDS {
@@ -677,11 +856,24 @@ impl World {
                     || held
                         .get(&(at, partition))
                         .is_some_and(|from| offset >= *from);
-                if count == 0 && !excused {
+                let dead = letters.get(&input).copied().unwrap_or(0);
+                if count == 0 && dead == 0 && !excused {
                     return Err(format!("{} has no result", name(input)));
                 }
-                if count > 1 && !self.again.contains(&input) {
+                if self.again.contains(&input) {
+                    continue;
+                }
+                if count > 1 {
                     return Err(format!("{} has {count} results", name(input)));
+                }
+                if notes.runs_again_after_failed_publish.contains(&input) {
+                    continue;
+                }
+                if dead > 1 && !notes.disturbed {
+                    return Err(format!("{} has {dead} dead letters", name(input)));
+                }
+                if count > 0 && dead > 0 && !notes.disturbed && !notes.both.contains(&input) {
+                    return Err(format!("{} has a result and a dead letter", name(input)));
                 }
             }
         }
@@ -758,6 +950,41 @@ const fn seek_back(subscription: usize, partition: i32) -> Event {
     }
 }
 
+/// A handler that publishes and keeps answering `retry()` ends with one result and one dead
+/// letter.
+#[test]
+fn a_record_retried_to_the_cap_has_one_dead_letter() {
+    use Action::Retry;
+    use Event::{Handle, Wait};
+    let retry = Retry { refused: false };
+    replay(&[
+        Handle(0, retry),
+        Wait(150),
+        Handle(0, retry),
+        Wait(150),
+        Handle(0, retry),
+        Wait(150),
+    ]);
+}
+
+/// A publish that fails every time takes the record to its dead letter.
+#[test]
+fn a_record_whose_publish_keeps_failing_is_dead_lettered() {
+    use Action::FailRetry;
+    use Event::{Handle, Wait};
+    let retry = FailRetry { refused: false };
+    replay(&[
+        Handle(1, retry),
+        Wait(150),
+        Handle(1, retry),
+        Wait(150),
+        Handle(1, retry),
+        Wait(150),
+        Handle(1, retry),
+        Wait(150),
+    ]);
+}
+
 /// A batch refused for one record gone back leaves the others to be read again.
 #[test]
 fn a_batch_refused_after_a_failed_begin_and_a_seek_leaves_no_part_behind() {
@@ -776,6 +1003,22 @@ fn a_batch_whose_publish_fails_behind_an_unanswered_commit_leaves_no_part_behind
         Wait(150),
         seek_back(1, 0),
         Handle(1, Fail),
+    ]);
+}
+
+/// The other subscription's failure aborts the window while the handler of the second record
+/// is at work, so its publish is refused as superseded and its `retry()` counts nothing.
+#[test]
+fn a_record_at_work_through_a_neighbours_abort_keeps_its_attempt() {
+    use Action::{Fail, Late, Publish};
+    use Event::{Handle, Wait};
+    replay(&[
+        Handle(0, Publish),
+        Handle(0, Publish),
+        // Both partitions of the subscription are in the window now.
+        Handle(0, Late(20)),
+        Handle(1, Fail),
+        Wait(150),
     ]);
 }
 
