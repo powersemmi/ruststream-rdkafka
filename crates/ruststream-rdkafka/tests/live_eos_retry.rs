@@ -1,6 +1,7 @@
 //! Retries inside an exactly-once pipeline, against a real cluster: a service whose handlers fail
 //! before and after they publish still commits every output once, promptly, and never commits an
-//! input position past a delivery it owes another try.
+//! input position past a delivery it owes another try. Under a cap the record itself comes back
+//! with its attempt counted.
 //!
 //! ```text
 //! just brokers-up
@@ -19,14 +20,15 @@ use futures::StreamExt;
 use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
-    App, AppInfo, Ctx, HandlerOutcome, Out, PublishExt as _, RustStream, SubscriberSettings as _,
+    App, AppInfo, Ctx, HandlerOutcome, Out, PublishExt as _, RETRY_COUNT_HEADER, RustStream,
+    SubscriberSettings as _,
 };
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutSlot, Outgoing, PublishPolicy, Publisher, Settle,
     Subscriber, nonzero, subscriber,
 };
-use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::Position;
+use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, KafkaBroker, KafkaEosPublish, KafkaPublish,
     KafkaPublishSteps as _, KafkaTopic, StartOffset,
@@ -65,6 +67,9 @@ struct Chunk {
     fails_after_publish: u32,
     /// How long the first try hangs after it published.
     hangs_ms: u64,
+    /// How many tries after the ones that fail before publishing ask to be retried a second
+    /// later, with nothing published.
+    delayed: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize, Outgoing)]
@@ -81,9 +86,17 @@ struct Conversions;
 struct Converter {
     output: String,
     tries: Arc<Mutex<HashMap<u64, u32>>>,
+    /// The retry count header each try saw.
+    seen: Arc<Mutex<HashMap<u64, Vec<String>>>>,
 }
 
 impl Converter {
+    /// Notes the retry count header a try saw.
+    fn note(&self, id: u64, header: &str) {
+        let mut seen = self.seen.lock().expect("seen mutex poisoned");
+        seen.entry(id).or_default().push(header.to_owned());
+    }
+
     /// The number of tries this chunk had before the one starting now.
     fn next(&self, id: u64) -> u32 {
         let mut tries = self.tries.lock().expect("tries mutex poisoned");
@@ -125,6 +138,196 @@ async fn convert(
         sleep(Duration::from_millis(chunk.hangs_ms)).await;
     }
     HandlerOutcome::ack()
+}
+
+/// Publishes, then answers `retry()` while the chunk says so, or asks to be retried later with
+/// nothing published.
+#[subscriber(KafkaTopic)]
+async fn capped(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Converter>,
+    Ctx(position): Ctx<Position>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let header = ctx.headers().get_str(RETRY_COUNT_HEADER).unwrap_or("");
+    ctx.state().note(chunk.id, header);
+    let earlier = ctx.state().next(chunk.id);
+    if earlier < chunk.fails_before_publish {
+        return HandlerOutcome::retry();
+    }
+    if earlier < chunk.fails_before_publish + chunk.delayed {
+        return HandlerOutcome::retry_after(Duration::from_secs(1));
+    }
+    let sent = conversions
+        .message(&Converted { id: chunk.id })
+        .to(ctx.state().output.as_str())
+        .source(position)
+        .publish()
+        .await;
+    if sent.is_err() || earlier < chunk.fails_before_publish + chunk.fails_after_publish {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// Publishes one result per record, and retries the whole batch on the first try of its records.
+#[subscriber(KafkaTopic)]
+async fn capped_batch(
+    chunks: &[Chunk],
+    ctx: &mut Context<'_, KafkaBatchContext, Converter>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let position = ctx.context(Position);
+    let mut first = false;
+    for chunk in chunks {
+        first |= ctx.state().next(chunk.id) == 0;
+        let sent = conversions
+            .message(&Converted { id: chunk.id })
+            .to(ctx.state().output.as_str())
+            .source(position.clone())
+            .publish()
+            .await;
+        if sent.is_err() {
+            return HandlerOutcome::retry();
+        }
+    }
+    if first {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// What a capped run leaves behind: the headers each try saw, and how many records the input
+/// topic holds, the seeds and every copy.
+struct Capped {
+    seen: HashMap<u64, Vec<String>>,
+    input_records: i64,
+}
+
+/// Runs the capped handler, or the batched one, over `chunks` seeded on one partition, under
+/// `max_attempts(3)`, until each has a committed output; then asserts that no output came twice
+/// and no input was left behind.
+#[allow(clippy::future_not_send)]
+async fn convert_capped(url: &str, batched: bool, chunks: Vec<Chunk>) -> Capped {
+    let (input, output) = (unique("cap-in"), unique("cap-out"));
+    let (group, pipeline) = (unique("cap-group"), unique("cap-pipeline"));
+    create_topic(url, &input, 1).await;
+    create_topic(url, &output, 1).await;
+
+    let broker = KafkaBroker::new([url.to_owned()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for chunk in &chunks {
+        seeder
+            .message(chunk)
+            .to(&input)
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let mut reader = broker
+        .subscribe_with(
+            KafkaTopic::new(&output)
+                .group(unique("cap-reader"))
+                .start(StartOffset::Earliest)
+                .commit(Commit::Tracked),
+        )
+        .await
+        .expect("subscribe the output");
+
+    let converter = Converter {
+        output: output.clone(),
+        tries: Arc::default(),
+        seen: Arc::default(),
+    };
+    let seen = Arc::clone(&converter.seen);
+    let source = KafkaTopic::new(&input)
+        .group(&group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(pipeline.clone()));
+    let app = RustStream::new(AppInfo::new("capped", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(converter));
+    let cluster = KafkaBroker::new([url.to_owned()]);
+    let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
+    let app = if batched {
+        app.with_broker(cluster, |b| {
+            b.include(capped_batch.batch(nonzero!(8)).map_source(|_| source))
+                .out(Conversions, publish)
+                .max_attempts(nonzero!(3u32))
+                .build()
+        })
+    } else {
+        app.with_broker(cluster, |b| {
+            b.include(capped.map_source(|_| source))
+                .out(Conversions, publish)
+                .max_attempts(nonzero!(3u32))
+                .build()
+        })
+    };
+
+    let mut ids: Vec<u64> = Vec::new();
+    let total = chunks.len();
+    let watch = read_outputs(&mut reader, total, &mut ids);
+    App::run_until(app, watch).await.expect("run");
+
+    ids.sort_unstable();
+    let mut expected: Vec<u64> = chunks.iter().map(|chunk| chunk.id).collect();
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "every output is committed exactly once");
+    assert_fully_committed(url, &group, &input, 1);
+    let input_records = end_of(url, &input);
+    drop(reader);
+    broker.shutdown().await.expect("shutdown");
+    let seen = seen.lock().expect("seen mutex poisoned").clone();
+    Capped {
+        seen,
+        input_records,
+    }
+}
+
+/// Where the single partition of `topic` ends.
+fn end_of(url: &str, topic: &str) -> i64 {
+    let probe: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .create()
+        .expect("probe consumer");
+    let (_, end) = probe
+        .fetch_watermarks(topic, 0, Duration::from_secs(10))
+        .expect("watermarks");
+    end
+}
+
+/// Reads the ids of committed outputs until `total` of them came, then watches for more.
+async fn read_outputs<S>(reader: &mut S, total: usize, ids: &mut Vec<u64>)
+where
+    S: Subscriber,
+{
+    let mut stream = Box::pin(reader.stream());
+    let mut read = async || {
+        let delivery = stream
+            .next()
+            .await
+            .expect("the stream does not end")
+            .expect("the output is readable");
+        let Converted { id } =
+            serde_json::from_slice(delivery.payload()).expect("an output decodes");
+        delivery.ack().await.expect("ack the output");
+        ids.push(id);
+        ids.len()
+    };
+    timeout(PROMPT, async { while read().await < total {} })
+        .await
+        .expect("every chunk is converted before a transaction deadline could pass");
+    // Anything after this is a duplicate, which the comparison of the ids reports.
+    let _ = timeout(QUIET, async {
+        loop {
+            read().await;
+        }
+    })
+    .await;
 }
 
 /// Asserts that `group` committed every partition of `topic` to its end.
@@ -205,6 +408,7 @@ async fn convert_within(
     let converter = Converter {
         output: output.clone(),
         tries: Arc::default(),
+        seen: Arc::default(),
     };
     let source = KafkaTopic::new(&input)
         .group(&group)
@@ -223,31 +427,7 @@ async fn convert_within(
 
     let mut ids: Vec<u64> = Vec::new();
     let total = chunks.len();
-    let watch = async {
-        let mut stream = Box::pin(reader.stream());
-        let mut read = async || {
-            let delivery = stream
-                .next()
-                .await
-                .expect("the stream does not end")
-                .expect("the output is readable");
-            let Converted { id } =
-                serde_json::from_slice(delivery.payload()).expect("an output decodes");
-            delivery.ack().await.expect("ack the output");
-            ids.push(id);
-            ids.len()
-        };
-        timeout(PROMPT, async { while read().await < total {} })
-            .await
-            .expect("every chunk is converted before a transaction deadline could pass");
-        // Anything after this is a duplicate, which the comparison below reports.
-        let _ = timeout(QUIET, async {
-            loop {
-                read().await;
-            }
-        })
-        .await;
-    };
+    let watch = read_outputs(&mut reader, total, &mut ids);
     App::run_until(app, watch).await.expect("run");
 
     ids.sort_unstable();
@@ -333,4 +513,52 @@ async fn retries_under_load_commit_every_output_once() {
         })
         .collect();
     convert_all(&url, nonzero!(4), 4, chunks).await;
+}
+
+/// Under a cap, a record that published and then asked to be retried comes back itself: one
+/// output, and no copy on the input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capped_retry_after_a_publish_has_one_result() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunk = Chunk {
+        fails_after_publish: 1,
+        ..Chunk::default()
+    };
+    let run = convert_capped(&url, false, vec![chunk]).await;
+    assert_eq!(run.seen[&0], ["", "1"]);
+    assert_eq!(run.input_records, 1);
+}
+
+/// The copy a delayed retry publishes takes the count of the retries before it along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_retry_after_a_retry_keeps_the_count() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunk = Chunk {
+        fails_before_publish: 1,
+        delayed: 1,
+        ..Chunk::default()
+    };
+    let run = convert_capped(&url, false, vec![chunk]).await;
+    assert_eq!(run.seen[&0], ["", "1", "2"]);
+    assert_eq!(run.input_records, 2);
+}
+
+/// A batch retried whole under a cap is read again, not copied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_capped_batch_has_one_result_each() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunks = (0..8)
+        .map(|id| Chunk {
+            id,
+            ..Chunk::default()
+        })
+        .collect();
+    let run = convert_capped(&url, true, chunks).await;
+    assert_eq!(run.input_records, 8);
 }

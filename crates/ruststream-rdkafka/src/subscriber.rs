@@ -30,6 +30,7 @@ use crate::eos::{self, EOS_SOURCE_HEADER, encode_source};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
+use crate::message::keep_retry_count;
 use crate::message::{KafkaMessage, Lane, Settlement};
 use crate::pulse::Pulse;
 use crate::record::{Cart, HeldRecord, LiveShared, Shared};
@@ -467,8 +468,11 @@ impl KafkaSubscriber {
                 slot: self.tracker.delivered(topic, partition, offset),
             },
             Commit::Transactional(_) => {
-                let slot = self.tracker.delivered(topic, partition, offset);
+                let (slot, retried) = self.tracker.delivered_retried(topic, partition, offset);
                 let mut map = convert::headers_from_message(&record);
+                if let Some(kept) = retried {
+                    keep_retry_count(&mut map, kept);
+                }
                 map.insert(
                     Str::from_static(EOS_SOURCE_HEADER),
                     encode_source(topic, partition, offset, self.tracker.read_position(slot)),

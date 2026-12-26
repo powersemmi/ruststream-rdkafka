@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "schema-registry")]
 use bytes::Bytes;
+use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, Settle, Str};
 
 use crate::convert;
@@ -328,6 +329,18 @@ impl KafkaMessage {
         }
     }
 
+    /// The retry count the delivery's headers carry, zero where they carry none.
+    pub(crate) fn retry_count(&self) -> u64 {
+        retry_count_of(self.headers())
+    }
+
+    /// Puts the retry count on a delivery that is handed out again.
+    pub(crate) fn set_retry_count(&mut self, count: u64) {
+        if let Some(headers) = self.headers.get_mut() {
+            keep_retry_count(headers, count);
+        }
+    }
+
     pub(crate) fn settle(self) -> Result<(), AckError> {
         match &self.settlement {
             Settlement::Advisory => Ok(()),
@@ -364,6 +377,16 @@ impl IncomingMessage for KafkaMessage {
     fn headers(&self) -> &HeaderMap {
         self.headers
             .get_or_init(|| convert::headers_from_message(&self.record))
+    }
+
+    /// Under `Commit::Transactional`, the attempt this delivery is, counted from one: `retry()`
+    /// brings the record itself back, so the count is what the delivery carries. `None` in the
+    /// other modes.
+    fn redelivery_count(&self) -> Option<u64> {
+        match &self.settlement {
+            Settlement::Transactional { .. } => Some(self.retry_count() + 1),
+            Settlement::Advisory | Settlement::Tracked { .. } => None,
+        }
     }
 
     /// The keyed-lane key, so keyed worker lanes see it without a `Partitioned` bound: the
@@ -458,6 +481,22 @@ impl Partitioned for KafkaMessage {
     }
 }
 
+/// The retry count `headers` carry, zero where they carry none.
+fn retry_count_of(headers: &HeaderMap) -> u64 {
+    headers
+        .get_str(RETRY_COUNT_HEADER)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Makes a delivery, and the copies made of it, carry `kept` as its retry count, unless the
+/// record already arrived with a higher one.
+pub(crate) fn keep_retry_count(headers: &mut HeaderMap, kept: u64) {
+    if kept > retry_count_of(headers) {
+        headers.insert(Str::from_static(RETRY_COUNT_HEADER), kept.to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +512,16 @@ mod tests {
                 "the lane key of partition {partition}",
             );
         }
+    }
+
+    #[test]
+    fn a_delivery_carries_the_higher_of_the_wire_and_the_kept_count() {
+        let mut headers = HeaderMap::new();
+        keep_retry_count(&mut headers, 2);
+        assert_eq!(retry_count_of(&headers), 2);
+        keep_retry_count(&mut headers, 1);
+        assert_eq!(retry_count_of(&headers), 2, "the wire's is higher");
+        keep_retry_count(&mut headers, 3);
+        assert_eq!(retry_count_of(&headers), 3);
     }
 }
