@@ -27,7 +27,7 @@ use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::Position;
 use ruststream_rdkafka::{
     Commit, ConnectedKafkaBroker, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker,
-    KafkaEosPublish, KafkaPublish, KafkaTopic, StartOffset,
+    KafkaEosPublish, KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -258,11 +258,23 @@ impl Output {
 }
 
 async fn seed(broker: &ConnectedKafkaBroker, topic: &str, chunks: &[Chunk]) {
+    seed_across(broker, topic, 1, chunks).await;
+}
+
+/// Deals the chunks out over the partitions in turn: the partitioner may leave one empty, and a
+/// partition with no record never has an offset committed.
+async fn seed_across(
+    broker: &ConnectedKafkaBroker,
+    topic: &str,
+    partitions: i32,
+    chunks: &[Chunk],
+) {
     let seeder = KafkaPublish::default().pair(broker).await.expect("pair");
-    for chunk in chunks {
+    for (chunk, partition) in chunks.iter().zip((0..partitions).cycle()) {
         seeder
             .message(chunk)
             .to(topic)
+            .partition(partition)
             .publish()
             .await
             .map_err(|err| err.to_string())
@@ -462,7 +474,7 @@ async fn one_handler_mounted_twice_in_a_group_commits_every_output_once() {
     let chunks: Vec<_> = (1..=30).map(|id| chunk(id, 200, false)).collect();
     let mut ids = Vec::new();
     let watch = async {
-        seed(&broker, &input, &chunks).await;
+        seed_across(&broker, &input, 3, &chunks).await;
         // Both subscriptions are in, and a window holds what they published.
         for _ in 0..2 {
             timeout(PROMPT, published.notified())
