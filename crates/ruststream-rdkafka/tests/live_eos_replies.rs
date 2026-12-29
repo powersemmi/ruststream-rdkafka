@@ -34,9 +34,10 @@ use ruststream_rdkafka::context::keys::{BatchPosition, Position};
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
     Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
-    KafkaPublish, KafkaPublishSteps as _, KafkaSubscriber, KafkaTopic, StartOffset,
+    KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
+use tokio::task;
 use tokio::time::{sleep, timeout};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -54,8 +55,17 @@ const NEIGHBOUR: u64 = 100;
 
 const PROMPT: Duration = Duration::from_secs(30);
 
-/// How long a run is watched after its last expected event.
-const QUIET: Duration = Duration::from_secs(5);
+/// How long a run is watched once what it is waited for has happened: its offsets are committed,
+/// or the crate logged why they are not. Absence has no fact to wait for, so this is what a run is
+/// given to show a second error, a redelivery or a late result of a neighbour; one that takes
+/// longer than this would be missed.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// How long a restart with nothing left to deliver is watched once its consumer has its
+/// partitions. A redelivery follows them within a second (0.99 s at most in 24 restarts against
+/// one broker, half of them beside a load); one that takes more than five times that would be
+/// missed.
+const RESUMED: Duration = Duration::from_secs(5);
 
 /// Past the default transaction time, which ends a window that cannot commit.
 const STALLED: Duration = Duration::from_secs(150);
@@ -538,18 +548,19 @@ fn committed(url: &str, group: &str, topic: &str) -> Option<i64> {
     }
 }
 
-/// Every committed result, until the topic is quiet.
-async fn read_results(reader: &mut KafkaSubscriber) -> Vec<u64> {
-    let mut stream = Box::pin(reader.stream());
-    let mut ids = Vec::new();
-    while let Ok(delivery) = timeout(QUIET, stream.next()).await {
-        let delivery = delivery
-            .expect("the stream does not end")
-            .expect("the output is readable");
-        let reply: Output = serde_json::from_slice(delivery.payload()).expect("an output decodes");
-        delivery.ack().await.expect("ack the output");
-        ids.extend(reply.ids);
-    }
+/// Every committed result, once the services that write to `output` have stopped.
+async fn read_results(url: &str, output: &str) -> Vec<u64> {
+    let (url, output) = (url.to_owned(), output.to_owned());
+    let payloads = task::spawn_blocking(move || live::read_committed_to_end(&url, &output))
+        .await
+        .expect("reader task");
+    let mut ids: Vec<u64> = payloads
+        .iter()
+        .flat_map(|payload| {
+            let reply: Output = serde_json::from_slice(payload).expect("an output decodes");
+            reply.ids
+        })
+        .collect();
     ids.sort_unstable();
     ids
 }
@@ -651,6 +662,63 @@ async fn deliveries(calls: &Calls, count: usize) {
         }
     };
     let _ = timeout(PROMPT, arrived).await;
+}
+
+/// Whether a member of `group` holds partitions.
+fn holds_partitions(url: &str, group: &str) -> bool {
+    let probe: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .create()
+        .expect("probe consumer");
+    let list = probe
+        .fetch_group_list(Some(group), Duration::from_secs(10))
+        .expect("group list");
+    list.groups().first().is_some_and(|found| {
+        found.members().iter().any(|member| {
+            // A consumer protocol assignment is a version, the number of topics, then the topics.
+            member
+                .assignment()
+                .and_then(|bytes| bytes.get(2..6))
+                .is_some_and(|topics| topics != [0; 4])
+        })
+    })
+}
+
+/// Waits until the consumer of `group` has its partitions: from then on it is given what the group
+/// has not committed.
+async fn assigned(url: &str, group: &str) {
+    let arrived = async {
+        loop {
+            let (url, group) = (url.to_owned(), group.to_owned());
+            // Off the runtime: a probe blocks, and the service shares this thread.
+            if task::spawn_blocking(move || holds_partitions(&url, &group))
+                .await
+                .expect("probe task")
+            {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(PROMPT, arrived)
+        .await
+        .expect("the restarted consumer is given its partitions");
+}
+
+/// Waits for what a run of `mount` comes to once its inputs are delivered, then for [`QUIET`]: a
+/// mount that commits its results commits the input to its end, one that is refused says why.
+async fn comes_to_rest(mount: Mount, url: &str, names: &Names, log: &Warnings) {
+    if matches!(mount, Mount::BatchEosReplies(_) | Mount::BatchNamed(_)) {
+        await_fully_committed(url, &names.group, &names.input, 1).await;
+    } else {
+        let refused = async {
+            while errors(&log.counted()).is_empty() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // The check of the one error reports a mount that never said.
+        let _ = timeout(PROMPT, refused).await;
+    }
     sleep(QUIET).await;
 }
 
@@ -722,7 +790,6 @@ async fn run(mount: Mount, neighbour: Neighbour) -> Option<Run> {
             .await
             .expect("subscribe the output")
     };
-    let mut results = reader(&names.output).await;
     let mut beside = reader(&names.neighbour_output).await;
     let committed_input = || committed(&url, &names.group, &names.input);
 
@@ -746,11 +813,7 @@ async fn run(mount: Mount, neighbour: Neighbour) -> Option<Run> {
     );
     let watch = async {
         deliveries(&calls, INPUTS.len()).await;
-        // A batch that publishes nothing is committed by a window of its own, which no output
-        // vouches for.
-        if matches!(mount, Mount::BatchEosReplies(Replies::Nothing)) {
-            await_fully_committed(&url, &names.group, &names.input, 1).await;
-        }
+        comes_to_rest(mount, &url, &names, &log).await;
         run.committed_before_neighbour = committed_input();
         if neighbour != Neighbour::None {
             seed(&names.neighbour_input, NEIGHBOUR).await;
@@ -780,17 +843,26 @@ async fn run(mount: Mount, neighbour: Neighbour) -> Option<Run> {
         None,
     );
     let resumes_at = usize::try_from(run.committed_at_stop.unwrap_or(0)).expect("an offset");
-    App::run_until(second, deliveries(&again, INPUTS.len() - resumes_at))
+    let watch_again = async {
+        if resumes_at < INPUTS.len() {
+            deliveries(&again, INPUTS.len() - resumes_at).await;
+            comes_to_rest(mount, &url, &names, &log).await;
+        } else {
+            assigned(&url, &names.group).await;
+            sleep(RESUMED).await;
+        }
+    };
+    App::run_until(second, watch_again)
         .await
         .expect("the restart runs");
     run.calls_after_restart = first_calls(&again);
     run.committed_at_end = committed_input();
     run.warnings_after_restart = log.counted();
 
-    run.results = read_results(&mut results).await;
+    run.results = read_results(&url, &names.output).await;
     account(&mut run, mount, &calls, &again);
     eprintln!("{mount:?}: {run:#?}");
-    drop((results, beside));
+    drop(beside);
     broker.shutdown().await.expect("shutdown");
     Some(run)
 }
@@ -1016,15 +1088,7 @@ async fn h_a_restart_with_the_right_id_brings_every_held_record_once() {
             .map_err(|err| err.to_string())
             .expect("seed the input");
     }
-    let mut results = broker
-        .subscribe_with(
-            KafkaTopic::new(&names.output)
-                .group(unique("replies-reader"))
-                .start(StartOffset::Earliest)
-                .commit(Commit::Tracked),
-        )
-        .await
-        .expect("subscribe the output");
+    let log = warnings();
     for mount in [Mount::SlotRetries, Mount::BatchNamed(Replies::PerInput)] {
         let calls = Calls::default();
         let service = app(
@@ -1036,11 +1100,7 @@ async fn h_a_restart_with_the_right_id_brings_every_held_record_once() {
         );
         let watch = async {
             deliveries(&calls, INPUTS.len()).await;
-            // The mount under the right id is the one that commits, and the handler's calls do
-            // not say when.
-            if matches!(mount, Mount::BatchNamed(_)) {
-                await_fully_committed(&url, &names.group, &names.input, 1).await;
-            }
+            comes_to_rest(mount, &url, &names, &log).await;
         };
         App::run_until(service, watch)
             .await
@@ -1048,7 +1108,6 @@ async fn h_a_restart_with_the_right_id_brings_every_held_record_once() {
         assert_eq!(first_calls(&calls).concat(), INPUTS, "{mount:?}");
     }
     assert_eq!(committed(&url, &names.group, &names.input), Some(4));
-    assert_eq!(read_results(&mut results).await, INPUTS);
-    drop(results);
+    assert_eq!(read_results(&url, &names.output).await, INPUTS);
     broker.shutdown().await.expect("shutdown");
 }

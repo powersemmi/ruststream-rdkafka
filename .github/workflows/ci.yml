@@ -401,10 +401,16 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/target-floor"
 
   broker-integration:
-    name: "Broker integration (Kafka)"
+    name: "Broker integration (Kafka, ${{ matrix.part }})"
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    # The live tests take one thread each, so they are split over runners, each with its own
+    # stand. The parts are the recipe's `live_parts`, which `just test-brokers-parts` checks.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [transactions, recovery, rest]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -416,6 +422,8 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
+          # One cache for the three parts, which build the same thing.
+          shared-key: broker-integration
           # Saved from main only: a pull request reuses main's cache and never replaces it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -424,13 +432,19 @@ jobs:
         with:
           tool: just
 
-      # The recipe developers run: it starts Kafka and the Schema Registry, runs every test of
-      # the workspace against them and takes them down. It sets RUSTSTREAM_REQUIRE_LIVE, which
-      # turns a test that finds no address into a failure: the stand is up, so a test that skips
-      # itself would report ok without asserting anything.
+      # A test that no part takes would pass CI without ever running. Every part checks it, so a
+      # part dropped from the matrix does not drop the check with it. The build is the one the
+      # next step tests.
+      - name: Every test is in one part
+        run: just test-brokers-parts
+
+      # The recipe developers run: it starts Kafka and the Schema Registry, runs the tests of one
+      # part against them and takes them down. It sets RUSTSTREAM_REQUIRE_LIVE, which turns a
+      # test that finds no address into a failure: the stand is up, so a test that skips itself
+      # would report ok without asserting anything.
       - name: Run the tests against the stand
         timeout-minutes: 45
-        run: just test-brokers
+        run: just test-brokers ${{ matrix.part }}
 
   docs:
     name: Build site

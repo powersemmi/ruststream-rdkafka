@@ -15,10 +15,11 @@
 use std::fs::File;
 use std::time::{Duration, Instant};
 
-use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
-use rdkafka::error::RDKafkaErrorCode;
+use rdkafka::consumer::{BaseConsumer, Consumer as _};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::{ClientConfig, Message as _, Offset, TopicPartitionList};
 
 /// The variable a job sets to say it stood a cluster up, so skipping past it is a defect.
 pub(crate) const REQUIRE_LIVE: &str = "RUSTSTREAM_REQUIRE_LIVE";
@@ -183,6 +184,58 @@ pub(crate) async fn recreate_topic(url: &str, topic: &str, partitions: i32) {
         );
     }
     await_topic(&admin, topic, partitions, deadline);
+}
+
+/// The payloads a `read_committed` consumer sees in partition 0 of `topic`, read to its end.
+///
+/// The end is a fact and not a time of silence: first no transaction is open in the partition
+/// (the end of what is committed has reached the end of the log), then the consumer says it has
+/// reached the partition's end. Call it once nothing publishes to the topic any more.
+///
+/// # Panics
+///
+/// Panics when a transaction stays open, or the partition cannot be read, within [`TOPIC_DEADLINE`].
+pub(crate) fn read_committed_to_end(url: &str, topic: &str) -> Vec<Vec<u8>> {
+    let consumer = |isolation: &str| -> BaseConsumer {
+        ClientConfig::new()
+            .set("bootstrap.servers", url)
+            .set("group.id", "ruststream-read-to-end")
+            .set("enable.auto.commit", "false")
+            .set("enable.partition.eof", "true")
+            .set("isolation.level", isolation)
+            .create()
+            .expect("reader")
+    };
+    let (committed, everything) = (consumer("read_committed"), consumer("read_uncommitted"));
+    let end = |reader: &BaseConsumer| {
+        reader
+            .fetch_watermarks(topic, 0, TOPIC_DEADLINE)
+            .expect("watermarks")
+            .1
+    };
+    let deadline = Instant::now() + TOPIC_DEADLINE;
+    while end(&committed) < end(&everything) {
+        assert!(
+            Instant::now() < deadline,
+            "a transaction stays open in {topic}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut assignment = TopicPartitionList::new();
+    assignment
+        .add_partition_offset(topic, 0, Offset::Beginning)
+        .expect("assignment");
+    committed.assign(&assignment).expect("assign");
+    let mut payloads = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "{topic} was not read to its end");
+        match committed.poll(Duration::from_millis(100)) {
+            Some(Ok(message)) => payloads.push(message.payload().unwrap_or_default().to_vec()),
+            Some(Err(KafkaError::PartitionEOF(_))) => return payloads,
+            Some(Err(err)) => panic!("read {topic}: {err}"),
+            None => {}
+        }
+    }
 }
 
 /// Holds `name` for one test until the returned file is dropped.
