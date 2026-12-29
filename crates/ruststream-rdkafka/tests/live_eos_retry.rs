@@ -222,6 +222,15 @@ async fn capped_batch(
     HandlerOutcome::ack()
 }
 
+/// How [`convert_capped`] mounts the handler.
+#[derive(Clone, Copy)]
+enum Mounted {
+    One,
+    Batched,
+    /// One record at a time, with the retry slot bound to the pipeline itself.
+    CopiesThroughThePipeline,
+}
+
 /// What a capped run leaves behind: the headers each try saw, and how many records the input
 /// topic holds, the seeds and every copy.
 struct Capped {
@@ -229,11 +238,11 @@ struct Capped {
     input_records: i64,
 }
 
-/// Runs the capped handler, or the batched one, over `chunks` seeded on one partition, under
+/// Runs the capped handler, mounted as `mounted` says, over `chunks` seeded on one partition, under
 /// `max_attempts(3)`, until each publishable one has a committed output; then asserts that no
 /// output came twice and no input was left behind.
 #[allow(clippy::future_not_send)]
-async fn convert_capped(url: &str, batched: bool, chunks: Vec<Chunk>) -> Capped {
+async fn convert_capped(url: &str, mounted: Mounted, chunks: Vec<Chunk>) -> Capped {
     let (input, output) = (unique("cap-in"), unique("cap-out"));
     let (group, pipeline) = (unique("cap-group"), unique("cap-pipeline"));
     create_topic(url, &input, 1).await;
@@ -277,20 +286,26 @@ async fn convert_capped(url: &str, batched: bool, chunks: Vec<Chunk>) -> Capped 
         .on_startup(async move |()| Ok::<_, Infallible>(converter));
     let cluster = KafkaBroker::new([url.to_owned()]);
     let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
-    let app = if batched {
-        app.with_broker(cluster, |b| {
-            b.include(capped_batch.batch(nonzero!(8)).map_source(|_| source))
-                .out(Conversions, publish)
-                .max_attempts(nonzero!(3u32))
-                .build()
-        })
-    } else {
-        app.with_broker(cluster, |b| {
+    let app = match mounted {
+        Mounted::One => app.with_broker(cluster, |b| {
             b.include(capped.map_source(|_| source))
                 .out(Conversions, publish)
                 .max_attempts(nonzero!(3u32))
                 .build()
-        })
+        }),
+        Mounted::Batched => app.with_broker(cluster, |b| {
+            b.include(capped_batch.batch(nonzero!(8)).map_source(|_| source))
+                .out(Conversions, publish)
+                .max_attempts(nonzero!(3u32))
+                .build()
+        }),
+        Mounted::CopiesThroughThePipeline => app.with_broker(cluster, |b| {
+            b.include(capped.map_source(|_| source))
+                .out(Conversions, publish.clone())
+                .max_attempts(nonzero!(3u32))
+                .out_retry(publish)
+                .build()
+        }),
     };
 
     let mut ids: Vec<u64> = Vec::new();
@@ -566,7 +581,7 @@ async fn a_capped_retry_after_a_publish_has_one_result() {
         fails_after_publish: 1,
         ..Chunk::default()
     };
-    let run = convert_capped(&url, false, vec![chunk]).await;
+    let run = convert_capped(&url, Mounted::One, vec![chunk]).await;
     assert_eq!(run.seen[&0], ["", "1"]);
     assert_eq!(run.input_records, 1);
 }
@@ -582,8 +597,24 @@ async fn a_delayed_retry_after_a_retry_keeps_the_count() {
         delayed: 1,
         ..Chunk::default()
     };
-    let run = convert_capped(&url, false, vec![chunk]).await;
+    let run = convert_capped(&url, Mounted::One, vec![chunk]).await;
     assert_eq!(run.seen[&0], ["", "1", "2"]);
+    assert_eq!(run.input_records, 2);
+}
+
+/// The copy of a delayed retry leaves with no window through the pipeline too: the record comes
+/// back with its attempt counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_retry_through_the_pipeline_comes_back() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunk = Chunk {
+        delayed: 1,
+        ..Chunk::default()
+    };
+    let run = convert_capped(&url, Mounted::CopiesThroughThePipeline, vec![chunk]).await;
+    assert_eq!(run.seen[&0], ["", "1"]);
     assert_eq!(run.input_records, 2);
 }
 
@@ -599,7 +630,7 @@ async fn a_retried_capped_batch_has_one_result_each() {
             ..Chunk::default()
         })
         .collect();
-    let run = convert_capped(&url, true, chunks).await;
+    let run = convert_capped(&url, Mounted::Batched, chunks).await;
     assert_eq!(run.input_records, 8);
 }
 
@@ -643,7 +674,7 @@ async fn a_record_past_the_cap_with_no_dead_letter_is_given_up() {
             ..Chunk::default()
         },
     ];
-    let run = convert_capped(&url, false, chunks).await;
+    let run = convert_capped(&url, Mounted::One, chunks).await;
     assert_eq!(run.seen[&1], ["", "1", "2"]);
     assert_eq!(run.input_records, 2);
 }

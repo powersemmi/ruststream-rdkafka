@@ -96,7 +96,7 @@ async fn a_record_sent_to_the_dead_letter_is_not_run_again() {
 /// Publishes a result of each record of a batch, or one too large where its first try says so,
 /// and retries the whole batch after a refusal.
 #[subscriber(KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())))]
-async fn merge_poisoned(
+pub(super) async fn merge_poisoned(
     inputs: &[Chunk],
     ctx: &mut Context<'_, KafkaBatchContext, Batches>,
     Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
@@ -160,7 +160,7 @@ async fn a_neighbours_abort_sends_no_letter_for_a_batch() {
     KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())),
     reply(OUTPUT)
 )]
-async fn reply_as_told(
+pub(super) async fn reply_as_told(
     chunk: &Chunk,
     ctx: &mut Context<'_, KafkaContext, Calls>,
 ) -> Result<Converted, HandlerOutcome> {
