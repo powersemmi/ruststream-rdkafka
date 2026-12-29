@@ -10,6 +10,7 @@ use std::{
     env,
     future::poll_fn,
     mem,
+    num::NonZeroU32,
     pin::pin,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -27,7 +28,7 @@ use ruststream::{
     BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, IncomingMessage as _,
     OutgoingMessage, PublishPolicy as _, Publisher as _, RetryDeclaration, Seekable as _,
     Seeker as _, Settle as _, Str, Subscriber as _, SubscriptionSource as _,
-    TransactionalPublisher as _, runtime::RETRY_COUNT_HEADER, testing::InProcess as _,
+    TransactionalPublisher as _, nonzero, runtime::RETRY_COUNT_HEADER, testing::InProcess as _,
 };
 use tokio::{
     runtime, spawn,
@@ -51,6 +52,7 @@ const TOPICS: [&str; 2] = ["a", "b"];
 const BATCHED: usize = 1;
 /// The cap both subscriptions declare: `max_attempts(3)`.
 const CAP: u64 = 3;
+const MAX_ATTEMPTS: NonZeroU32 = nonzero!(3u32);
 const DEAD: &str = "dead";
 
 /// A commit whose answer the test keeps: it went through, or it is going to fail.
@@ -337,6 +339,7 @@ fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
 
 /// How the publishes of a delivery answered with `retry()` went.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about one delivery
 struct Outcome {
     /// Every publish was accepted.
     published: bool,
@@ -344,6 +347,8 @@ struct Outcome {
     counts: bool,
     /// A publish of the delivery failed on its own.
     failed: bool,
+    /// An `ack()` raises the count: a publish failed on its own.
+    acked_counts: bool,
     /// The dead letter the subscription declares.
     dead_letter: Option<&'static str>,
 }
@@ -363,6 +368,7 @@ async fn retry(
         counts,
         failed,
         dead_letter,
+        ..
     } = outcome;
     let attempt = record.redelivery_count().expect("a transactional delivery");
     if attempt < CAP {
@@ -436,6 +442,26 @@ async fn retry(
     }
     notes.log.push(line);
     drop(notes);
+}
+
+/// Acknowledges a delivery. After a publish of its own failed that is an attempt of the record,
+/// and at the cap the record is given up with no dead letter.
+async fn acknowledge(record: KafkaMessage, input: Input, outcome: Outcome, notes: &Shared) {
+    if outcome.acked_counts {
+        let attempt = record.redelivery_count().expect("a transactional delivery");
+        let now = reading(&record);
+        if attempt >= CAP {
+            if record.generations().0 >= now.1 {
+                note_given_up(&record, input, notes);
+                lock(notes).excused.insert(input);
+            }
+        } else if let Some((counted_in, expected)) = lock(notes).attempts.get_mut(&input)
+            && *counted_in == now
+        {
+            *expected = (attempt + 1).max(*expected);
+        }
+    }
+    record.ack().await.expect("ack");
 }
 
 /// Notes a record that `drop()` gives up: its own publish failed, and no seek or revoke has
@@ -512,10 +538,17 @@ fn judge(action: Action, sent: &[Result<(), String>]) -> Outcome {
     let failed = refusals
         .clone()
         .any(|refused| !superseded(&refused) && !refused.contains("is held at offset"));
+    let acked_counts = refusals.clone().any(|refused| {
+        !superseded(&refused)
+            && !unopened(&refused)
+            && !refused.contains("is held at offset")
+            && !refused.contains("does not belong to the exactly-once pipeline")
+    });
     Outcome {
         published,
         counts,
         failed,
+        acked_counts,
         dead_letter: match action {
             Action::Standing(standing) => standing.dead_letter(),
             _ => Some(DEAD),
@@ -607,7 +640,7 @@ async fn handle(
                 }
                 record.nack(false).await.expect("reject");
             }
-            _ => record.ack().await.expect("ack"),
+            _ => acknowledge(record, input, outcome, notes).await,
         }
     }
 }
@@ -712,9 +745,11 @@ impl World {
             .start(StartOffset::Earliest)
             .commit(Commit::Transactional("model".to_owned()))
             .declare_retry(&if self.letter {
-                RetryDeclaration::new().with_dead_letter(DEAD)
-            } else {
                 RetryDeclaration::new()
+                    .with_max_attempts(MAX_ATTEMPTS)
+                    .with_dead_letter(DEAD)
+            } else {
+                RetryDeclaration::new().with_max_attempts(MAX_ATTEMPTS)
             })
             .subscribe(&self.broker)
             .await
