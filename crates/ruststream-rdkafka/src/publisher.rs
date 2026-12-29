@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, ready};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant as StdInstant};
@@ -19,7 +20,7 @@ use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::ConsumerGroupMetadata;
 use rdkafka::error::{KafkaError as ClientError, RDKafkaErrorCode};
-use rdkafka::message::OwnedHeaders;
+use rdkafka::message::{OwnedHeaders, ToBytes};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
 use rdkafka::producer::{
     BaseProducer, DeliveryFuture, FutureProducer, FutureRecord, Producer as _,
@@ -588,9 +589,12 @@ async fn send_via<'msg>(
         None
     };
     if let Some(letter) = letter {
-        // Boxed, so an ordinary publish's future holds nothing of the tries of a dead letter.
-        let tries = send_letter(state, letter, producer, queue_timeout, msg, options);
-        return Box::pin(tries).await;
+        // Boxed and erased, so an ordinary publish's future holds and drops nothing of the tries
+        // of a dead letter.
+        let tries: Pin<Box<dyn Future<Output = KafkaOutcome<'msg>> + Send + '_>> = Box::pin(
+            send_letter(state, letter, producer, queue_timeout, msg, options),
+        );
+        return tries.await;
     }
     let sent = {
         let record = future_record(&msg, parts.key.as_deref(), parts.headers, options);
@@ -621,6 +625,16 @@ async fn send_letter<'msg>(
     }
 }
 
+/// The bytes of a dead letter's record, a type of their own: the client's send is then built
+/// apart for letters, and the one an ordinary publish makes keeps a single caller and inlines.
+struct LetterBytes<'a>(&'a [u8]);
+
+impl ToBytes for LetterBytes<'_> {
+    fn to_bytes(&self) -> &[u8] {
+        self.0
+    }
+}
+
 /// One try of a dead letter as far as the client's queue, its record built anew: librdkafka took
 /// the last one's headers. It waits for room as the client's `send` does; dropped before it
 /// resolves, the record was never handed over.
@@ -631,7 +645,16 @@ async fn queue_letter(
     options: Option<&KafkaOptions>,
 ) -> Result<DeliveryFuture, KafkaError> {
     let parts = convert::headers_for_publish(msg.headers());
-    let mut record = future_record(msg, parts.key.as_deref(), parts.headers, options);
+    let built = future_record(msg, parts.key.as_deref(), parts.headers, options);
+    let (payload, key) = (built.payload.map(LetterBytes), built.key.map(LetterBytes));
+    let mut record = FutureRecord {
+        topic: built.topic,
+        partition: built.partition,
+        payload: payload.as_ref(),
+        key: key.as_ref(),
+        timestamp: built.timestamp,
+        headers: built.headers,
+    };
     let since = Instant::now();
     loop {
         match producer.send_result(record) {

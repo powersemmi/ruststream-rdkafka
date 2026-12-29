@@ -85,6 +85,9 @@ impl DeliveredTopic {
     /// The name a delivery carries itself: none when the subscription reads one topic, whose
     /// name the shared block holds; otherwise the record's topic, as the shared string every
     /// delivery of that topic carries.
+    // Follows `map_delivery` into the stream, which would otherwise leave it a call.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn own(&mut self, record: &HeldRecord) -> Option<Str> {
         let Self::PerRecord(last) = self else {
             return None;
@@ -471,6 +474,9 @@ impl KafkaSubscriber {
     ///
     /// `None` for a record given up under exactly-once commits: it is settled here and reaches
     /// no handler.
+    // Inlined into the stream: returned through a call, the delivery is moved once more.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn map_delivery(&mut self, record: HeldRecord) -> Option<KafkaMessage> {
         // Minted once per topic and shared from here on: the delivery carries it, and the
         // tracker opens this partition's slot under it.
