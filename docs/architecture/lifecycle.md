@@ -45,8 +45,10 @@ does not wait for it. A subscription that names no group, under a broker with no
 
 A service that only consumes runs no producer. The first publish opens the shared one.
 
-Shutdown marks the connection closed, then flushes what the producer still holds within
+Shutdown waits up to two seconds for the last commits of the exactly-once subscriptions, marks the
+connection closed, then flushes what the producer still holds within
 [`flush_timeout`](../components/broker/shutdown.md) (30 seconds).
 [`ClosedKafkaBroker`](api:ruststream_rdkafka::ClosedKafkaBroker) reports the records the flush left
-behind. A consumer closes when its subscription is dropped: it leaves the group, and unless its
-subscription is transactional it commits its stored position on the way.
+behind. A consumer closes when its subscription is dropped: it leaves the group and commits its
+stored position on the way. An exactly-once subscription commits it through its pipeline, before the
+consumer leaves.

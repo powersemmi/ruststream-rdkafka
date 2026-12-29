@@ -36,4 +36,4 @@ export const words = {
 
 只消费的服务不运行生产者。第一次发布时才打开共用的那个生产者。
 
-关闭先把连接标为已关闭，然后在 [`flush_timeout`](../components/broker/shutdown.md)（30 秒）内刷出生产者仍持有的数据。[`ClosedKafkaBroker`](api:ruststream_rdkafka::ClosedKafkaBroker) 报告刷出后遗留的记录。订阅被丢弃时，它的消费者随之关闭：消费者离开组，并且除非订阅是事务性的，还会在离开时提交已存储的位置。
+关闭先等待精确一次订阅的最后几次提交，最多两秒，再把连接标为已关闭，然后在 [`flush_timeout`](../components/broker/shutdown.md)（30 秒）内刷出生产者仍持有的数据。[`ClosedKafkaBroker`](api:ruststream_rdkafka::ClosedKafkaBroker) 报告刷出后遗留的记录。订阅被丢弃时，它的消费者随之关闭：消费者离开组，并在离开时提交已存储的位置。精确一次订阅则在消费者离开组之前，通过它的流水线提交该位置。

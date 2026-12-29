@@ -1337,6 +1337,9 @@ impl ConnectedBroker for ConnectedKafkaBroker {
     /// Flushes in-flight publishes and closes the connection; consumers close when their
     /// subscribers drop.
     ///
+    /// Before it closes the connection, it waits at most two seconds for the exactly-once
+    /// subscriptions that were dropped to commit what they settled last.
+    ///
     /// Consuming `self` makes any further use of this handle a compile error. Handles that
     /// alias the connection report [`KafkaError::Closed`] from here on.
     ///

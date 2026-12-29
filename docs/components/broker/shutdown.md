@@ -12,7 +12,9 @@ import TabItem from '@theme/TabItem';
 Shutdown flushes in-flight publishes within [`flush_timeout`](api:ruststream_rdkafka::KafkaBroker::flush_timeout), and a publisher used afterwards reports [`KafkaError::Closed`](api:ruststream_rdkafka::KafkaError::Closed).
 
 librdkafka sends records in the background, so a publish the cluster has not yet confirmed may still sit in the producer's queue.
-At shutdown the runtime closes the connection first and then flushes that queue.
+At shutdown the broker closes the connection first and then flushes that queue.
+Before it closes the connection, it waits up to two seconds for the [exactly-once](../transactions/exactly-once/index.md) subscriptions to commit what they settled last.
+What is not committed by then is read again after the restart.
 The flush waits up to `flush_timeout`, 30 seconds by default.
 Records still queued after it fail the shutdown with [`KafkaError::Publish`](api:ruststream_rdkafka::KafkaError::Publish).
 A service that never published has no producer and nothing to flush.
