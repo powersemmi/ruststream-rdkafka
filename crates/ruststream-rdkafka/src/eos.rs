@@ -1221,7 +1221,7 @@ impl EosPipeline {
                     self.wait_turn(phase_changed, unanswered, &mut give_up)
                         .await
                         .inspect_err(|_| {
-                            self.note_failed(source, Refused::Own);
+                            self.note_failed(source, Refused::Unopened);
                             self.read_again(source, participant);
                         })?;
                 }
@@ -1601,7 +1601,7 @@ impl EosPipeline {
                 if refusing {
                     self.inner.publisher.pause_if_dead().await;
                 } else {
-                    self.note_failed(source, Refused::Own);
+                    self.note_failed(source, Refused::Unopened);
                     // Marked as the guard goes: after the pause, so the next try of the record
                     // is at least that far off, and also when the publish is dropped in it.
                     let _lost = ReadAgain(self, source, participant);
@@ -2665,10 +2665,14 @@ impl Publisher for EosPipeline {
     /// again: of a position built by hand, of a record that names no source, and of a delivery of a
     /// subscription that no pipeline commits. There the handler has to answer `retry()`, or the
     /// mount has to be put right.
-    /// A handler that answers `drop()` to a failed publish gives the record up: the replay passes
-    /// over it.
     /// [`KafkaError::TransactionOutcomeUnknown`] when the window before has not had its commit
     /// answered within the transaction's time.
+    ///
+    /// A handler that answers `drop()` to a failed publish gives the record up: the replay passes
+    /// over it. A `retry()` after a publish whose transaction did not open, or that waited out an
+    /// unanswered commit, is no attempt of the record: an outage spends none of `max_attempts(..)`.
+    /// A record on its last attempt (always with `max_attempts(1)`, or with `dead_letter` and no
+    /// cap) is still sent to the dead letter by such a `retry()`.
     ///
     /// # Cancel safety
     ///
@@ -4842,7 +4846,13 @@ mod tests {
                 assert_nothing_delivered(&mut subscriber).await;
                 end_window(&pipeline.inner);
             }
-            assert_eq!(read(&mut subscriber, 1).await[0].offset(), 0);
+            let again = read(&mut subscriber, 1).await;
+            assert_eq!(again[0].offset(), 0);
+            assert_eq!(
+                again[0].redelivery_count(),
+                Some(1),
+                "unanswered: {unanswered}"
+            );
             assert_nothing_delivered(&mut subscriber).await;
         }
     }
@@ -5053,21 +5063,64 @@ mod tests {
         assert_eq!(admitted.cause_of(&too_large), Refused::Own, "its own error");
     }
 
-    /// The transaction not opening is the publish's own failure: a superseded refusal later in
-    /// the same delivery does not spare its `retry()`.
+    /// A transaction that did not open is no attempt of the record: however long the outage,
+    /// `retry()` brings the record back with the count it had, and the recovery gives one result.
     #[cfg(feature = "testing")]
     #[tokio::test(start_paused = true)]
-    async fn a_publish_whose_transaction_did_not_open_counts_its_retry() {
+    async fn an_outage_spends_none_of_a_records_attempts() {
+        let (broker, pipeline, mut subscriber, mut delivery) = one_delivery("outage").await;
+        pipeline.inner.publisher.begin().await.expect("take it");
+        // More tries than a cap of three would give it.
+        for _ in 0..5 {
+            publish_for(&pipeline, delivery.record_position())
+                .await
+                .expect_err("a transaction is open already");
+            delivery.nack(true).await.expect("retry");
+            delivery = read(&mut subscriber, 1).await.pop().expect("one");
+            assert_eq!(delivery.redelivery_count(), Some(1));
+        }
+        pipeline.inner.publisher.abort().await.expect("recovered");
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect("publish");
+        delivery.ack().await.expect("ack");
+        sleep(Duration::from_secs(1)).await;
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(cluster.published("out").len(), 1);
+        assert_eq!(cluster.committed("lost", "in", 0), Some(1));
+    }
+
+    /// A publish of the same delivery that failed on its own still counts.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn an_own_failure_counts_beside_a_transaction_that_did_not_open() {
         let (_broker, pipeline, mut subscriber, delivery) = one_delivery("unopened").await;
         let source = delivery.record_position();
         pipeline.inner.publisher.begin().await.expect("take it");
         publish_for(&pipeline, source.clone())
             .await
             .expect_err("a transaction is open already");
-        note_refused(&tracker_of(&pipeline, 0), &source, Refused::Superseded);
+        note_refused(&tracker_of(&pipeline, 0), &source, Refused::Own);
         pipeline.inner.publisher.abort().await.expect("free it");
         delivery.nack(true).await.expect("retry");
         let again = read(&mut subscriber, 1).await;
         assert_eq!(again[0].redelivery_count(), Some(2));
+    }
+
+    /// `drop()` gives a record up also where no transaction opened for its publish: nothing of it
+    /// was published, and it does not go round.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_after_a_transaction_that_did_not_open_gives_the_record_up() {
+        let (broker, pipeline, mut subscriber, delivery) = one_delivery("given-up").await;
+        pipeline.inner.publisher.begin().await.expect("take it");
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect_err("a transaction is open already");
+        delivery.nack(false).await.expect("drop");
+        pipeline.inner.publisher.abort().await.expect("free it");
+        assert_nothing_delivered(&mut subscriber).await;
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(cluster.published("out").len(), 0);
     }
 }

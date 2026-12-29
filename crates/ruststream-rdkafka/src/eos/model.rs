@@ -340,7 +340,7 @@ fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
 struct Outcome {
     /// Every publish was accepted.
     published: bool,
-    /// The `retry()` raises the count: the publishes were not refused only as superseded.
+    /// The `retry()` raises the count: a publish failed on its own, or none was refused.
     counts: bool,
     /// A publish of the delivery failed on its own.
     failed: bool,
@@ -526,13 +526,20 @@ async fn handle(
         sleep(Duration::from_millis(millis)).await;
     }
     let published = sent.iter().all(Result::is_ok);
-    // By the text, which the code must not do: a refusal as superseded, and no other failure.
+    // By the text, which the code must not do: a refusal as superseded, or because no
+    // transaction took the publish.
     let refusals = sent.iter().filter_map(|result| result.as_ref().err());
     let superseded = |refused: &&String| {
         refused.contains("superseded by its replay") || refused.contains("has gone back")
     };
-    let counts = !refusals.clone().any(|refused| superseded(&refused))
-        || refusals.clone().any(|refused| !superseded(&refused));
+    let unopened = |refused: &&String| {
+        refused.contains("a transaction is already open")
+            || refused.contains("was sent but not answered")
+    };
+    let counts = refusals.clone().next().is_none()
+        || refusals
+            .clone()
+            .any(|refused| !superseded(&refused) && !unopened(&refused));
     // Its own failure, which is what `drop()` gives the record up for.
     let failed = refusals
         .clone()
@@ -1078,6 +1085,21 @@ fn a_record_at_work_through_a_neighbours_abort_keeps_its_attempt() {
         Handle(0, Late(20)),
         Handle(1, Fail),
         Wait(150),
+    ]);
+}
+
+/// No transaction takes the publish, so the `retry()` behind it is no attempt: the invariant on
+/// attempts catches a count that rose.
+#[test]
+fn a_retry_after_a_failed_begin_raises_nobodys_count() {
+    use Event::{BeginFails, BeginWorks, Handle};
+    let retried = Handle(0, Action::Retry { refused: false });
+    replay(&[
+        BeginFails,
+        retried,
+        retried,
+        BeginWorks,
+        Handle(0, Action::Publish),
     ]);
 }
 
