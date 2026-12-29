@@ -361,8 +361,10 @@ async fn a_retry_answered_after_the_rewind_is_counted() {
     tb.shutdown().await.expect("shutdown");
 }
 
+/// At the cap with nowhere to send it, a record whose publish failed is given up: its window
+/// aborts, and the replay passes over it.
 #[tokio::test(start_paused = true)]
-async fn a_publish_that_always_fails_never_fills_the_input() {
+async fn a_publish_that_always_fails_is_given_up_at_the_cap() {
     let calls = Calls::default();
     let tb = service!(calls, |b| b
         .include(convert)
@@ -370,14 +372,142 @@ async fn a_publish_that_always_fails_never_fills_the_input() {
         .max_attempts(nonzero!(3u32))
         .build());
     seed!(tb, chunk(1, &[attempt(Publish::Refused, Answer::Ack)]));
-    assert_eq!(calls.of(1)[..3], ["", "1", "2"]);
-    assert!(
-        calls.of(1).iter().skip(2).all(|header| header == "2"),
-        "{:?}",
-        calls.of(1)
-    );
+    assert_eq!(calls.of(1), ["", "1", "2"]);
     assert_eq!(results!(tb), Vec::<u64>::new());
     assert_eq!(input_records!(tb), 1);
+    tb.shutdown().await.expect("shutdown");
+}
+
+const FAILED_DROP: Try = attempt(Publish::Refused, Answer::Drop);
+
+/// `drop()` after a refused publish gives the record up, and the records behind it go on.
+#[tokio::test(start_paused = true)]
+async fn a_drop_after_a_failed_publish_is_not_read_again() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .build());
+    seed!(
+        tb,
+        chunk(1, &[FAILED_DROP]),
+        chunk(2, &[attempt(Publish::Yes, Answer::Ack)])
+    );
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(results!(tb), [2]);
+    assert_eq!(input_records!(tb), 2);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// The answer comes long after the abort took the partition back.
+#[tokio::test(start_paused = true)]
+async fn a_drop_answered_after_the_rewind_is_not_read_again() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .build());
+    let late = Try {
+        think_ms: 1_000,
+        ..FAILED_DROP
+    };
+    seed!(tb, chunk(1, &[late]));
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(results!(tb), Vec::<u64>::new());
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// A neighbour in the window whose publish went well has one result, however the window of the
+/// given-up record ended.
+#[tokio::test(start_paused = true)]
+async fn workers_give_one_record_up_and_keep_the_other() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert.workers(nonzero!(4)))
+        .out(Conversions, eos())
+        .build());
+    seed!(
+        tb,
+        chunk(1, &[attempt(Publish::Yes, Answer::Ack)]),
+        chunk(
+            2,
+            &[Try {
+                work_ms: 5,
+                ..FAILED_DROP
+            }]
+        )
+    );
+    assert_eq!(calls.of(2), [""]);
+    assert_eq!(results!(tb), [1]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// A neighbour's later abort voids the window that passed over the given-up record, so it may
+/// run again. It ends given up again.
+#[tokio::test(start_paused = true)]
+async fn a_later_abort_may_run_a_given_up_record_again() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .build());
+    let failing_once = [
+        attempt(Publish::Yes, Answer::Ack),
+        attempt(Publish::Refused, Answer::Ack),
+        attempt(Publish::Yes, Answer::Ack),
+    ];
+    seed!(tb, chunk(1, &[FAILED_DROP]), chunk(2, &failing_once));
+    let given_up = calls.of(1);
+    assert_eq!(given_up, ["", ""], "{:?}", calls.of(2));
+    assert_eq!(results!(tb), [2]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// With every publish good a `drop()` keeps its output, and the window keeps the record.
+#[tokio::test(start_paused = true)]
+async fn a_drop_after_a_good_publish_keeps_its_output() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .build());
+    seed!(tb, chunk(1, &[attempt(Publish::Yes, Answer::Drop)]));
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(results!(tb), [1]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// A publish refused only because a neighbour's abort superseded the delivery gives nothing up:
+/// the replay brings the record.
+#[tokio::test(start_paused = true)]
+async fn a_drop_after_a_superseded_refusal_reads_the_record_again() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert.workers(nonzero!(2)))
+        .out(Conversions, eos())
+        .build());
+    let superseded = Try {
+        work_ms: 20,
+        ..attempt(Publish::Yes, Answer::Drop)
+    };
+    seed!(
+        tb,
+        chunk(1, &[superseded, attempt(Publish::Yes, Answer::Ack)]),
+        chunk(
+            2,
+            &[
+                // Keeps its worker past the answer of record 1, so the replay waits for it.
+                Try {
+                    work_ms: 5,
+                    think_ms: 100,
+                    ..attempt(Publish::Refused, Answer::Ack)
+                },
+                attempt(Publish::Yes, Answer::Ack)
+            ]
+        )
+    );
+    assert_eq!(calls.of(1), ["", ""]);
+    assert_eq!(results!(tb), [1, 2]);
     tb.shutdown().await.expect("shutdown");
 }
 
@@ -551,6 +681,87 @@ async fn merge_retried(
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()
+}
+
+/// Publishes once more than the cluster takes on its first call, then answers `drop()` for the
+/// records whose first try says so and `retry()` for the rest; later calls publish and
+/// acknowledge.
+#[subscriber(KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())))]
+async fn merge_dropping(
+    inputs: &[Chunk],
+    ctx: &mut Context<'_, KafkaBatchContext, Batches>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> Vec<HandlerOutcome> {
+    let call = ctx.state().note(inputs);
+    let position = ctx.context(Position);
+    if call == 0 {
+        let too_large = Converted {
+            id: 0,
+            pad: "x".repeat(2_000_000),
+        };
+        let sent = conversions
+            .message(&too_large)
+            .to(OUTPUT)
+            .source(position.clone())
+            .publish()
+            .await;
+        assert!(sent.is_err(), "the cluster takes no record this large");
+        return inputs
+            .iter()
+            .map(|chunk| match chunk.tries.first() {
+                Some(first) if first.answer == Answer::Drop => HandlerOutcome::drop(),
+                _ => HandlerOutcome::retry(),
+            })
+            .collect();
+    }
+    for chunk in inputs {
+        conversions
+            .message(&Converted {
+                id: chunk.id,
+                pad: String::new(),
+            })
+            .to(OUTPUT)
+            .source(position.clone())
+            .publish()
+            .await
+            .expect("publish");
+    }
+    inputs.iter().map(|_| HandlerOutcome::ack()).collect()
+}
+
+/// Runs [`merge_dropping`] over `chunks`, answering with the calls and the results.
+macro_rules! dropping_batches {
+    ($($chunk:expr),+) => {{
+        let batches = Batches::default();
+        let tb = service!(batches, |b| b
+            .include(merge_dropping.batch(nonzero!(8)))
+            .out(Conversions, eos())
+            .build());
+        seed!(tb, $($chunk),+);
+        let results = results!(tb);
+        tb.shutdown().await.expect("shutdown");
+        (batches.calls(), results)
+    }};
+}
+
+/// The replay's batch passes over the record given up, at its head and between others, and hands
+/// the rest.
+#[tokio::test(start_paused = true)]
+async fn a_batch_replay_passes_over_the_records_given_up() {
+    let kept = |id| chunk(id, &[attempt(Publish::No, Answer::Retry)]);
+    let dropped = |id| chunk(id, &[FAILED_DROP]);
+    let (calls, results) = dropping_batches!(dropped(1), kept(2), dropped(3), kept(4));
+    assert_eq!(calls, [vec![1, 2, 3, 4], vec![2, 4]]);
+    assert_eq!(results, [2, 4]);
+}
+
+/// A batch given up whole is no empty batch: the handler is not called again.
+#[tokio::test(start_paused = true)]
+async fn a_batch_given_up_whole_is_not_handed_again() {
+    let dropped = |id| chunk(id, &[FAILED_DROP]);
+    let (calls, results) = dropping_batches!(dropped(1), dropped(2));
+    assert_eq!(calls, [vec![1, 2]]);
+    assert_eq!(results, Vec::<u64>::new());
 }
 
 macro_rules! batch_of_eight {
