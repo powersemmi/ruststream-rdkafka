@@ -94,6 +94,45 @@ pub(crate) fn passage(state: &ConnState, name: &str, headers: &HeaderMap) -> Pas
     }
 }
 
+/// Whether `headers` are those of a delivery settled here, as the copy the runtime publishes of
+/// one carries them. A publish of a delivery still at work answers no.
+pub(crate) fn of_settled_delivery(state: &ConnState, headers: &HeaderMap) -> bool {
+    let Some(source) = headers.get_str(EOS_SOURCE_HEADER).and_then(decode_source) else {
+        return false;
+    };
+    let Some(read) = source.read() else {
+        return false;
+    };
+    state
+        .eos_tracker(read.tracker())
+        .is_some_and(|tracker| tracker.is_settled(read.slot(), source.offset()))
+}
+
+/// Warns, once per subscription, of the dead letter of a rejected record that joins a
+/// transaction open on a transactional publisher, and so does not come to [`passage`].
+pub(crate) fn warn_bypass(state: &ConnState, name: &str, headers: &HeaderMap) {
+    let Some(source) = headers.get_str(EOS_SOURCE_HEADER).and_then(decode_source) else {
+        return;
+    };
+    let Some(read) = source.read() else {
+        return;
+    };
+    let Some(tracker) = state.eos_tracker(read.tracker()) else {
+        return;
+    };
+    if !tracker.is_dead_letter(name) || !tracker.first_bypass(read.slot(), source.offset()) {
+        return;
+    }
+    warn!(
+        target: "ruststream_rdkafka",
+        topic = %source.topic(),
+        dead_letter = %name,
+        "the dead letter of an exactly-once subscription joins the open transaction of the \
+         publisher bound with .out_retry(..), so it is not held to one per record nor tried \
+         again; bind .out_retry(KafkaPublish::default()), or leave the slot unbound",
+    );
+}
+
 /// The pauses before the second and the third try of a refused letter. Short: the letter only has
 /// to leave its batch, or the cluster a moment of trouble.
 const PAUSES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];

@@ -513,7 +513,7 @@ impl Partitioned for KafkaMessage {
 }
 
 /// The retry count `headers` carry, zero where they carry none.
-fn retry_count_of(headers: &HeaderMap) -> u64 {
+pub(crate) fn retry_count_of(headers: &HeaderMap) -> u64 {
     headers
         .get_str(RETRY_COUNT_HEADER)
         .and_then(|count| count.parse().ok())

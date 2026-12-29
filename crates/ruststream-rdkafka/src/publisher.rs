@@ -575,18 +575,19 @@ async fn send_via<'msg>(
     queue_timeout: Option<Duration>,
     msg: OutgoingMessage<'msg>,
     options: Option<&KafkaOptions>,
-    letters: Option<&ConnState>,
+    state: &ConnState,
 ) -> KafkaOutcome<'msg> {
     let parts = convert::headers_for_publish(msg.headers());
-    let letter = match letters {
-        Some(state) if parts.source => match letter::passage(state, msg.name(), msg.headers()) {
+    let letter = if parts.source {
+        match letter::passage(state, msg.name(), msg.headers()) {
             Passage::Send(letter) => letter,
             Passage::Answered => return Ok(()),
             Passage::Refused(error) => return refused(error, msg),
-        },
-        _ => None,
+        }
+    } else {
+        None
     };
-    if let (Some(letter), Some(state)) = (letter, letters) {
+    if let Some(letter) = letter {
         // Boxed, so an ordinary publish's future holds nothing of the tries of a dead letter.
         let tries = send_letter(state, letter, producer, queue_timeout, msg, options);
         return Box::pin(tries).await;
@@ -695,39 +696,47 @@ impl Publisher for KafkaPublisher {
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
     ) -> KafkaOutcome<'msg> {
-        if let Err(error) = self.state.ensure_open(msg.name()) {
-            return refused(error, msg);
-        }
-        #[cfg(feature = "testing")]
-        if let Some(cluster) = self.state.in_process() {
-            let letter = match letter::passage(&self.state, msg.name(), msg.headers()) {
-                Passage::Send(letter) => letter,
-                Passage::Answered => return Ok(()),
-                Passage::Refused(error) => return refused(error, msg),
-            };
-            let sent = match letter {
-                None => produce_in_process(cluster, &msg, options, None),
-                Some(letter) => {
-                    let once = || {
-                        let answer = produce_in_process(cluster, &msg, options, None);
-                        ready(Ok(ready(answer)))
-                    };
-                    let (closed, followed) = (self.state.closed(), self.state.followed());
-                    Box::pin(letter::send(&letter, msg.name(), closed, followed, once)).await
-                }
-            };
-            return match sent {
-                Ok(()) => Ok(()),
-                Err(error) => refused(error, msg),
-            };
-        }
-        match self.state.producer() {
-            Ok(producer) => {
-                let letters = Some(&*self.state);
-                send_via(producer, self.queue_timeout, msg, options, letters).await
+        send_plain(&self.state, self.queue_timeout, msg, options).await
+    }
+}
+
+/// Sends `msg` through the connection's plain producer, the dead letter of a record with the care
+/// [`letter::passage`] gives it.
+async fn send_plain<'msg>(
+    state: &ConnState,
+    queue_timeout: Option<Duration>,
+    msg: OutgoingMessage<'msg>,
+    options: Option<&KafkaOptions>,
+) -> KafkaOutcome<'msg> {
+    if let Err(error) = state.ensure_open(msg.name()) {
+        return refused(error, msg);
+    }
+    #[cfg(feature = "testing")]
+    if let Some(cluster) = state.in_process() {
+        let letter = match letter::passage(state, msg.name(), msg.headers()) {
+            Passage::Send(letter) => letter,
+            Passage::Answered => return Ok(()),
+            Passage::Refused(error) => return refused(error, msg),
+        };
+        let sent = match letter {
+            None => produce_in_process(cluster, &msg, options, None),
+            Some(letter) => {
+                let once = || {
+                    let answer = produce_in_process(cluster, &msg, options, None);
+                    ready(Ok(ready(answer)))
+                };
+                let (closed, followed) = (state.closed(), state.followed());
+                Box::pin(letter::send(&letter, msg.name(), closed, followed, once)).await
             }
+        };
+        return match sent {
+            Ok(()) => Ok(()),
             Err(error) => refused(error, msg),
-        }
+        };
+    }
+    match state.producer() {
+        Ok(producer) => send_via(producer, queue_timeout, msg, options, state).await,
+        Err(error) => refused(error, msg),
     }
 }
 
@@ -1794,6 +1803,16 @@ impl KafkaTransactionalPublisher {
         }
     }
 
+    /// Publishes `msg` outside any transaction, through the connection's plain producer, waiting
+    /// for room in its queue for at most this publisher's `queue_timeout`.
+    pub(crate) async fn send_outside<'msg>(
+        &self,
+        msg: OutgoingMessage<'msg>,
+        options: Option<&KafkaOptions>,
+    ) -> KafkaOutcome<'msg> {
+        send_plain(&self.inner.state, self.inner.queue_timeout, msg, options).await
+    }
+
     /// Publishes `msg` into the open transaction, waiting for room in the producer's queue for
     /// at most `queue_timeout`. Hands `msg` back, unsent, when none was begun or the last one
     /// settled.
@@ -1807,7 +1826,7 @@ impl KafkaTransactionalPublisher {
             let mut record = future_record(&msg, parts.key.as_deref(), parts.headers, options);
             let mut began = None;
             let mut full_since = None;
-            loop {
+            let sent = loop {
                 let attempt = self.try_queue(
                     record,
                     &mut began,
@@ -1841,7 +1860,11 @@ impl KafkaTransactionalPublisher {
                         sleep(QUEUE_FULL_PAUSE).await;
                     }
                 }
+            };
+            if sent.is_some() && parts.source {
+                letter::warn_bypass(&self.inner.state, msg.name(), msg.headers());
             }
+            sent
         };
         match sent {
             None => Err(msg),
@@ -2159,20 +2182,9 @@ impl Publisher for KafkaTransactionalPublisher {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        let msg = match self.send_transactional(msg, options).await {
-            Ok(outcome) => return outcome,
-            Err(msg) => msg,
-        };
-        #[cfg(feature = "testing")]
-        if let Some(cluster) = self.inner.state.in_process() {
-            return match produce_in_process(cluster, &msg, options, None) {
-                Ok(()) => Ok(()),
-                Err(error) => refused(error, msg),
-            };
-        }
-        match self.inner.state.producer() {
-            Ok(shared) => send_via(shared, self.inner.queue_timeout, msg, options, None).await,
-            Err(error) => refused(error, msg),
+        match self.send_transactional(msg, options).await {
+            Ok(outcome) => outcome,
+            Err(msg) => self.send_outside(msg, options).await,
         }
     }
 }
