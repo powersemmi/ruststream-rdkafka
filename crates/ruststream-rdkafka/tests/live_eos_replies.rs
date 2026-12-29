@@ -44,6 +44,7 @@ use tracing::{Event, Level, Metadata, Subscriber as TracingSubscriber};
 
 use crate::live::{self, create_topic};
 use crate::live_eos_commit::unique;
+use crate::live_eos_retry::await_fully_committed;
 
 /// The inputs of every mount.
 pub(crate) const INPUTS: [u64; 4] = [1, 2, 3, 4];
@@ -745,6 +746,11 @@ async fn run(mount: Mount, neighbour: Neighbour) -> Option<Run> {
     );
     let watch = async {
         deliveries(&calls, INPUTS.len()).await;
+        // A batch that publishes nothing is committed by a window of its own, which no output
+        // vouches for.
+        if matches!(mount, Mount::BatchEosReplies(Replies::Nothing)) {
+            await_fully_committed(&url, &names.group, &names.input, 1).await;
+        }
         run.committed_before_neighbour = committed_input();
         if neighbour != Neighbour::None {
             seed(&names.neighbour_input, NEIGHBOUR).await;
@@ -1028,7 +1034,15 @@ async fn h_a_restart_with_the_right_id_brings_every_held_record_once() {
             Arc::clone(&calls),
             None,
         );
-        App::run_until(service, deliveries(&calls, INPUTS.len()))
+        let watch = async {
+            deliveries(&calls, INPUTS.len()).await;
+            // The mount under the right id is the one that commits, and the handler's calls do
+            // not say when.
+            if matches!(mount, Mount::BatchNamed(_)) {
+                await_fully_committed(&url, &names.group, &names.input, 1).await;
+            }
+        };
+        App::run_until(service, watch)
             .await
             .expect("the service runs");
         assert_eq!(first_calls(&calls).concat(), INPUTS, "{mount:?}");

@@ -561,11 +561,11 @@ async fn a_letter_that_arrives_after_the_bound_is_reported_as_arrived() {
         log.a_worker_done_waiting().await;
         create_topic(&url, &run.dead, 1).await;
         log.a_line("INFO").await;
+        await_fully_committed(&url, &run.group, &run.input, 1).await;
     };
     App::run_until(app, watch).await.expect("run");
 
     assert_eq!(end_of(&url, &run.dead), 1, "the letter");
-    assert_fully_committed(&url, &run.group, &run.input, 1);
     let (info, errors) = (log.of("INFO"), log.of("ERROR"));
     assert_eq!((info.len(), errors.len()), (1, 0), "{info:?} {errors:?}");
     let arrived = &info[0].1;

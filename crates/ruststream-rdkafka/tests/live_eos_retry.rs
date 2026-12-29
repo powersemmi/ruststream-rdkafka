@@ -36,7 +36,8 @@ use ruststream_rdkafka::{
     KafkaEosPublish, KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::{sleep, timeout};
+use tokio::task;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::live::{self, create_topic};
 
@@ -314,13 +315,15 @@ async fn convert_capped(url: &str, mounted: Mounted, chunks: Vec<Chunk>) -> Capp
 
     let mut ids: Vec<u64> = Vec::new();
     let mut expected = publishable(&chunks);
-    let watch = read_outputs(&mut reader, expected.len(), &mut ids);
+    let watch = async {
+        read_outputs(&mut reader, expected.len(), &mut ids).await;
+        await_fully_committed(url, &group, &input, 1).await;
+    };
     App::run_until(app, watch).await.expect("run");
 
     ids.sort_unstable();
     expected.sort_unstable();
     assert_eq!(ids, expected, "every output is committed exactly once");
-    assert_fully_committed(url, &group, &input, 1);
     let input_records = end_of(url, &input);
     drop(reader);
     broker.shutdown().await.expect("shutdown");
@@ -382,8 +385,9 @@ where
     .await;
 }
 
-/// Asserts that `group` committed every partition of `topic` to its end.
-pub(crate) fn assert_fully_committed(url: &str, group: &str, topic: &str, partitions: i32) {
+/// The partitions of `topic` that `group` has not committed to their end: each with the committed
+/// offset and the end.
+fn uncommitted(url: &str, group: &str, topic: &str, partitions: i32) -> Vec<(i32, Offset, i64)> {
     let probe: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", url)
         .set("group.id", group)
@@ -396,16 +400,49 @@ pub(crate) fn assert_fully_committed(url: &str, group: &str, topic: &str, partit
     let committed = probe
         .committed_offsets(wanted, Duration::from_secs(10))
         .expect("committed offsets");
+    let mut behind = Vec::new();
     for element in committed.elements() {
         let (_, end) = probe
             .fetch_watermarks(topic, element.partition(), Duration::from_secs(10))
             .expect("watermarks");
-        assert_eq!(
-            element.offset(),
-            Offset::Offset(end),
-            "partition {} is committed to its end",
-            element.partition(),
+        if element.offset() != Offset::Offset(end) {
+            behind.push((element.partition(), element.offset(), end));
+        }
+    }
+    behind
+}
+
+/// Asserts that `group` committed every partition of `topic` to its end. For a run whose outputs
+/// already vouch for the offsets: an output is committed together with the offset of its record.
+/// Where nothing does, wait with [`await_fully_committed`] while the service runs.
+pub(crate) fn assert_fully_committed(url: &str, group: &str, topic: &str, partitions: i32) {
+    let behind = uncommitted(url, group, topic, partitions);
+    assert!(
+        behind.is_empty(),
+        "partitions not committed to their end (partition, committed, end): {behind:?}"
+    );
+}
+
+/// Waits until `group` has committed every partition of `topic` to its end. A record given up, or
+/// one that published nothing, is committed some time after its handler is done with it, by a
+/// window that runs when the service gets to it.
+pub(crate) async fn await_fully_committed(url: &str, group: &str, topic: &str, partitions: i32) {
+    let deadline = Instant::now() + PROMPT;
+    loop {
+        let (url, group, topic) = (url.to_owned(), group.to_owned(), topic.to_owned());
+        // Off the runtime: a probe blocks, and the service may share this thread.
+        let behind = task::spawn_blocking(move || uncommitted(&url, &group, &topic, partitions))
+            .await
+            .expect("probe task");
+        if behind.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "partitions not committed to their end within {PROMPT:?} \
+             (partition, committed, end): {behind:?}"
         );
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -486,13 +523,15 @@ async fn convert_within(
 
     let mut ids: Vec<u64> = Vec::new();
     let mut expected = publishable(&chunks);
-    let watch = read_outputs(&mut reader, expected.len(), &mut ids);
+    let watch = async {
+        read_outputs(&mut reader, expected.len(), &mut ids).await;
+        await_fully_committed(url, &group, &input, partitions).await;
+    };
     App::run_until(app, watch).await.expect("run");
 
     ids.sort_unstable();
     expected.sort_unstable();
     assert_eq!(ids, expected, "every output is committed exactly once");
-    assert_fully_committed(url, &group, &input, partitions);
     drop(reader);
     broker.shutdown().await.expect("shutdown");
     tries.lock().expect("tries mutex poisoned").clone()
@@ -837,6 +876,7 @@ async fn reply_never_taken(dead_letter: bool) {
         if let Some(letters) = &mut letters {
             read_outputs(letters, 1, &mut dead_ids).await;
         }
+        await_fully_committed(&url, &group, &input, 1).await;
     };
     App::run_until(app, watch).await.expect("run");
 
@@ -845,7 +885,6 @@ async fn reply_never_taken(dead_letter: bool) {
         seen.lock().expect("seen mutex poisoned")[&1],
         ["", "1", "2"]
     );
-    assert_fully_committed(&url, &group, &input, 1);
     if let Some(dead) = &dead {
         assert_eq!(dead_ids, [1], "the given-up record is in the dead letter");
         assert_eq!(end_of(&url, dead), 1, "and only once");
@@ -928,6 +967,7 @@ async fn convert_dead_lettered(
     let watch = async {
         read_outputs(&mut results, 1, &mut ids).await;
         read_outputs(&mut letters, 1, &mut dead_ids).await;
+        await_fully_committed(url, &group, &input, 1).await;
     };
     App::run_until(app, watch).await.expect("run");
 
@@ -940,7 +980,6 @@ async fn convert_dead_lettered(
         i64::try_from(letter).unwrap() - 1,
         &dead,
     );
-    assert_fully_committed(url, &group, &input, 1);
     assert_eq!(end_of(url, &input), 2, "no copy on the input");
     drop((results, letters));
     broker.shutdown().await.expect("shutdown");
