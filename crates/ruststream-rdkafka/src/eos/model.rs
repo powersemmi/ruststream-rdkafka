@@ -97,7 +97,11 @@ enum Action {
     /// Takes this many milliseconds, publishes, and answers `retry()` where that was refused: a
     /// handler still at work when another record's failure aborts the window.
     Late(u64),
+    /// Does what the record itself always does, whatever delivery it is (see [`liveness`]).
+    Standing(liveness::Standing),
 }
+
+mod liveness;
 
 #[derive(Debug, Clone, Copy)]
 enum Event {
@@ -203,10 +207,9 @@ struct Notes {
     /// Inputs whose dead letter has gone out: the reading it was in and the generation of the
     /// partition then. No replay after it hands the record to a handler.
     lettered: BTreeMap<Input, ((u64, u64), u64)>,
-    /// Records given up by `drop()` after their own publish failed: the reading it was in, and
-    /// the last generation of the partition whose replay has to pass them over. That is the
-    /// abort of the window they published into; a later one may run them again.
-    given_up: BTreeMap<Input, ((u64, u64), u64)>,
+    /// Records given up after their own publish failed, by `drop()` or at the cap, each with
+    /// the reading it was in: no handler runs them again in it.
+    given_up: BTreeMap<Input, (u64, u64)>,
     /// What happened, for the failure report.
     log: Vec<String>,
 }
@@ -317,10 +320,7 @@ fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
             let seen = format!("{} runs again after its dead letter", name(input));
             notes.broken.get_or_insert(seen);
         }
-        if let Some((given_up_in, last)) = notes.given_up.remove(&input)
-            && given_up_in == reading
-            && record.generations().0 <= last
-        {
+        if notes.given_up.get(&input) == Some(&reading) {
             let seen = format!("{} runs again after it was given up", name(input));
             notes.broken.get_or_insert(seen);
         }
@@ -344,6 +344,8 @@ struct Outcome {
     counts: bool,
     /// A publish of the delivery failed on its own.
     failed: bool,
+    /// The dead letter the subscription declares.
+    dead_letter: Option<&'static str>,
 }
 
 /// What the runtime does with a capped `retry()`: below the cap the record is requeued, at it
@@ -360,6 +362,7 @@ async fn retry(
         published,
         counts,
         failed,
+        dead_letter,
     } = outcome;
     let attempt = record.redelivery_count().expect("a transactional delivery");
     if attempt < CAP {
@@ -373,6 +376,14 @@ async fn retry(
         record.nack(true).await.expect("requeue");
         return;
     }
+    if failed {
+        note_given_up(&record, input, notes);
+    }
+    let Some(dead) = dead_letter else {
+        lock(notes).excused.insert(input);
+        record.nack(false).await.expect("reject");
+        return;
+    };
     let mut headers = record.headers().clone();
     headers.insert(Str::from_static(RETRY_COUNT_HEADER), attempt.to_string());
     let reading = reading(&record);
@@ -384,7 +395,7 @@ async fn retry(
     } else {
         name(input)
     };
-    let copy = OutgoingMessage::new(DEAD, payload.as_bytes()).with_headers(headers);
+    let copy = OutgoingMessage::new(dead, payload.as_bytes()).with_headers(headers);
     let letters = || {
         let publisher = &pipelines.own.inner.publisher;
         let cluster = publisher.state().in_process().expect("in process");
@@ -431,10 +442,8 @@ async fn retry(
 /// gone by since it was read.
 fn note_given_up(record: &KafkaMessage, input: Input, notes: &Shared) {
     let reading = reading(record);
-    let (delivered, current) = record.generations();
-    if delivered >= reading.1 {
-        let last = (delivered + 1).max(current);
-        lock(notes).given_up.insert(input, (reading, last));
+    if record.generations().0 >= reading.1 {
+        lock(notes).given_up.insert(input, reading);
     }
 }
 
@@ -472,8 +481,46 @@ fn note_published(
     if matches!(action, Action::Drop | Action::FailDrop) {
         notes.excused.extend(inputs.iter().copied());
     }
+    if let Action::Standing(standing) = action {
+        let dropped = inputs.iter().copied();
+        notes
+            .excused
+            .extend(dropped.filter(|&input| standing.fate(input) == liveness::Fate::Drop));
+    }
     notes.log.push(format!("{payload} {action:?}: {sent:?}"));
     drop(notes);
+}
+
+/// How the publishes `sent` of a delivery went, and what its `action` declares.
+fn judge(action: Action, sent: &[Result<(), String>]) -> Outcome {
+    let published = sent.iter().all(Result::is_ok);
+    // By the text, which the code must not do: a refusal as superseded, or because no
+    // transaction took the publish.
+    let refusals = sent.iter().filter_map(|result| result.as_ref().err());
+    let superseded = |refused: &&String| {
+        refused.contains("superseded by its replay") || refused.contains("has gone back")
+    };
+    let unopened = |refused: &&String| {
+        refused.contains("a transaction is already open")
+            || refused.contains("was sent but not answered")
+    };
+    let counts = refusals.clone().next().is_none()
+        || refusals
+            .clone()
+            .any(|refused| !superseded(&refused) && !unopened(&refused));
+    // Its own failure, which is what `drop()` gives the record up for.
+    let failed = refusals
+        .clone()
+        .any(|refused| !superseded(&refused) && !refused.contains("is held at offset"));
+    Outcome {
+        published,
+        counts,
+        failed,
+        dead_letter: match action {
+            Action::Standing(standing) => standing.dead_letter(),
+            _ => Some(DEAD),
+        },
+    }
 }
 
 async fn handle(
@@ -527,6 +574,9 @@ async fn handle(
         Action::Fail | Action::FailRetry { .. } | Action::FailDrop => {
             vec![publish(&pipelines.own, "no such topic").await]
         }
+        Action::Standing(standing) => {
+            vec![publish(&pipelines.own, standing.destination(&inputs)).await]
+        }
         Action::Foreign => vec![publish(&pipelines.foreign, "out").await],
         Action::Both => vec![
             publish(&pipelines.own, "out").await,
@@ -537,40 +587,22 @@ async fn handle(
     if let Action::Slow(millis) = action {
         sleep(Duration::from_millis(millis)).await;
     }
-    let published = sent.iter().all(Result::is_ok);
-    // By the text, which the code must not do: a refusal as superseded, or because no
-    // transaction took the publish.
-    let refusals = sent.iter().filter_map(|result| result.as_ref().err());
-    let superseded = |refused: &&String| {
-        refused.contains("superseded by its replay") || refused.contains("has gone back")
-    };
-    let unopened = |refused: &&String| {
-        refused.contains("a transaction is already open")
-            || refused.contains("was sent but not answered")
-    };
-    let counts = refusals.clone().next().is_none()
-        || refusals
-            .clone()
-            .any(|refused| !superseded(&refused) && !unopened(&refused));
-    // Its own failure, which is what `drop()` gives the record up for.
-    let failed = refusals
-        .clone()
-        .any(|refused| !superseded(&refused) && !refused.contains("is held at offset"));
-    let outcome = Outcome {
-        published,
-        counts,
-        failed,
-    };
+    let outcome = judge(action, &sent);
     for (record, input) in records.into_iter().zip(inputs) {
         match action {
             Action::Retry { refused } | Action::FailRetry { refused } => {
                 retry(pipelines, record, input, refused, outcome, notes).await;
             }
-            Action::Late(_) if !published => {
+            Action::Late(_) if !outcome.published => {
                 retry(pipelines, record, input, false, outcome, notes).await;
             }
+            Action::Standing(standing) => {
+                standing
+                    .settle(pipelines, record, input, outcome, notes)
+                    .await;
+            }
             Action::Drop | Action::FailDrop => {
-                if failed {
+                if outcome.failed {
                     note_given_up(&record, input, notes);
                 }
                 record.nack(false).await.expect("reject");
@@ -596,6 +628,8 @@ struct World {
     kept: Option<oneshot::Sender<()>>,
     /// Set while the test holds the producer's transaction, so that none begins.
     taken: bool,
+    /// The subscriptions declare a dead letter.
+    letter: bool,
     /// Inputs a seek or a rebalance asked to read again: they may have more than one result.
     again: BTreeSet<Input>,
     notes: Shared,
@@ -617,6 +651,10 @@ fn partitions() -> impl Iterator<Item = (usize, i32)> {
 
 impl World {
     async fn start() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(letter: bool) -> Self {
         let broker = KafkaBroker::new(["localhost:9092"])
             .connect_in_process()
             .await
@@ -653,6 +691,7 @@ impl World {
             intruders: [None, None],
             kept: None,
             taken: false,
+            letter,
             again: BTreeSet::new(),
             notes: Shared::default(),
         };
@@ -672,7 +711,11 @@ impl World {
             .group(TOPICS[at])
             .start(StartOffset::Earliest)
             .commit(Commit::Transactional("model".to_owned()))
-            .declare_retry(&RetryDeclaration::new().with_dead_letter(DEAD))
+            .declare_retry(&if self.letter {
+                RetryDeclaration::new().with_dead_letter(DEAD)
+            } else {
+                RetryDeclaration::new()
+            })
             .subscribe(&self.broker)
             .await
             .expect("subscribe");

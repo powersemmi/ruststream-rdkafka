@@ -378,6 +378,13 @@ enum Committed {
     Answered,
 }
 
+/// Whether the dead letter of a record given up has gone out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GivenUp {
+    Unlettered,
+    Lettered,
+}
+
 /// What becomes of a publish on behalf of a delivery to the dead-letter topic of its
 /// subscription (see [`CommitTracker::claim_letter`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,11 +445,9 @@ struct PartitionState {
     /// The refused publishes of the deliveries at or past the committed offset. A `retry()`
     /// takes its delivery out of them; the rest go with that offset, a seek or a revoke.
     refused: Vec<RefusedPublish>,
-    /// The offsets whose replays are passed over, each with the last generation that is. A drop
-    /// after the delivery's own publish failed outlives the abort of the window that failed and
-    /// no later one, whose replay runs the record again; a dead letter has no last generation.
-    /// Goes with the committed offset, a seek or a revoke.
-    given_up: BTreeMap<i64, u64>,
+    /// The offsets every later replay passes over: a delivery of theirs gave the record up, or
+    /// sent its dead letter. Goes with the committed offset, a seek or a revoke.
+    given_up: BTreeMap<i64, GivenUp>,
     /// The rejections awaiting their dead letter, by offset and the generation of the delivery.
     /// Each goes with its letter, or with the second commit past its offset.
     rejected: BTreeMap<(i64, u64), Rejection>,
@@ -488,14 +493,9 @@ impl PartitionState {
         self.lost = None;
     }
 
-    /// Whether the record at `offset` was given up and the window reading it has not been
-    /// aborted since.
+    /// Whether the record at `offset` was given up.
     fn gave_up(&self, offset: i64) -> bool {
-        !self.given_up.is_empty()
-            && self
-                .given_up
-                .get(&offset)
-                .is_some_and(|last| self.generation <= *last)
+        !self.given_up.is_empty() && self.given_up.contains_key(&offset)
     }
 
     /// Takes `offset`, pulled in `generation`, out of the notes of refused publishes, shortening
@@ -676,7 +676,7 @@ impl CommitTracker {
     }
 
     /// Gives up the record of a delivery dropped after its own publish failed: the window
-    /// aborts and reads the record again, and the replay passes over it (see
+    /// aborts and reads the record again, and every later replay passes over it (see
     /// [`delivered_retried`](Self::delivered_retried)). Nothing is marked for a delivery whose
     /// publishes did not fail, nor for one pulled before a seek or a revoke.
     ///
@@ -700,10 +700,8 @@ impl CommitTracker {
         if !gave_up || slot.generation < state.repositioned_at {
             return;
         }
-        // The abort may have gone by already, or be on its way.
-        let last = (slot.generation + 1).max(state.generation);
-        let marked = state.given_up.entry(offset).or_insert(last);
-        *marked = last.max(*marked);
+        // A letter already sent for the record stays noted.
+        state.given_up.entry(offset).or_insert(GivenUp::Unlettered);
         drop(partitions);
     }
 
@@ -744,10 +742,9 @@ impl CommitTracker {
         if !rejection.gave_up && (rejection.superseded || slot.generation < state.generation) {
             return Letter::Superseded;
         }
-        if state.given_up.get(&offset) == Some(&u64::MAX) {
+        if state.given_up.insert(offset, GivenUp::Lettered) == Some(GivenUp::Lettered) {
             return Letter::Duplicate;
         }
-        state.given_up.insert(offset, u64::MAX);
         drop(partitions);
         Letter::Send
     }
@@ -1322,7 +1319,7 @@ impl CommitTracker {
             for (&(offset, generation), rejection) in state.rejected.range_mut(..(settled.next, 0))
             {
                 if generation == settled.slot.generation && rejection.committed.is_none() {
-                    let answered = state.given_up.get(&offset) == Some(&u64::MAX);
+                    let answered = state.given_up.get(&offset) == Some(&GivenUp::Lettered);
                     rejection.committed = Some(if answered {
                         Committed::Answered
                     } else {
@@ -2484,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_given_up_is_passed_over_until_the_next_abort() {
+    fn a_record_given_up_is_passed_over_by_every_later_replay() {
         // How many aborts have gone by when the delivery is dropped.
         for late in 0..=2 {
             let tracker = CommitTracker::default();
@@ -2493,12 +2490,9 @@ mod tests {
                 assert!(!replayed(&tracker, 0), "{late} aborts before the drop");
             }
             dropped_after_own(&tracker, slot, 0);
-            if late == 0 {
-                assert!(replayed(&tracker, 0), "the abort of its own window");
-            } else {
-                assert!(tracker.delivered_retried(&topic(), 0, 0).2, "{late} aborts");
+            for abort in 1..=3 {
+                assert!(replayed(&tracker, 0), "abort {abort}, after {late}");
             }
-            assert!(!replayed(&tracker, 0), "the next abort, after {late}");
         }
     }
 
