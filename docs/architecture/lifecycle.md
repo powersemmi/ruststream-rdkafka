@@ -48,6 +48,8 @@ A service that only consumes runs no producer. The first publish opens the share
 Shutdown waits up to two seconds for the last commits of the exactly-once subscriptions, marks the
 connection closed, then flushes what the producer still holds within
 [`flush_timeout`](../components/broker/shutdown.md) (30 seconds).
+A worker still sending a [dead letter](../components/settlement/dead-letters.md#under-exactly-once) of
+an exactly-once subscription holds the shutdown before that.
 [`ClosedKafkaBroker`](api:ruststream_rdkafka::ClosedKafkaBroker) reports the records the flush left
 behind. A consumer closes when its subscription is dropped: it leaves the group and commits its
 stored position on the way. An exactly-once subscription commits it through its pipeline, before the

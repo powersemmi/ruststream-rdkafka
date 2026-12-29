@@ -20,6 +20,8 @@ A handler still settles each delivery, so the subscription's [`Commit`](../compo
 | [`Tracked`](api:ruststream_rdkafka::Commit::Tracked) | settles the offset | settles the offset | the record comes back | every record not settled is read again |
 | [`Transactional`](api:ruststream_rdkafka::Commit::Transactional) | settles the offset, committed with the pipeline's transaction | the same as `ack` | the record comes back, and with it the open window it published into | the open window is read again |
 
+After a delivery's publish failed, the two differ under `Transactional`: `ack` brings the record back and `drop` gives it up, as [Attempts](../components/transactions/exactly-once/index.md#attempts) says.
+
 The example is a payouts service: payouts must not be lost, page views may be.
 [Transactions and exactly-once](exactly-once.md) covers the third mode.
 

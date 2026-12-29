@@ -23,7 +23,7 @@ export const retries = {
   "title": "Kafka 上的一次重试：尝试上限决定把副本发到主题、发到死信主题，还是丢弃",
   "text": "以文字阅读本图",
   "record": ["一条记录", "x-ruststream-retry-count 说明这是第几次尝试"],
-  "outcome": ["处理器返回", "retry_after(delay)，或在有声明时返回 retry()"],
+  "outcome": ["处理器返回", "retry_after，或 EOS 之外有声明的 retry()"],
   "cap": ["max_attempts：这次尝试是否低于上限？"],
   "copy": ["低于上限：", "原记录", "结算，副本", "发往主题"],
   "deadLetter": ["到达上限：", "副本发往", "死信", "主题"],
@@ -60,7 +60,9 @@ Kafka 为每个分区和组保存一个已提交的偏移量。订阅的 [`Commi
 
 <Diagram name="retries" words={retries} />
 
-Kafka 既不扣留记录，也不统计投递次数，所以这两件事都由运行时来做。`retry_after` 结果，以及声明了 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) 或[死信主题](../components/settlement/dead-letters.md)的注册上的 `retry()`，在每种提交模式下都走这条路径。尝试次数随副本的 `x-ruststream-retry-count` 消息头传递，第一次投递算作一次。
+Kafka 既不扣留记录，也不统计投递次数，所以这两件事都由运行时来做。`retry_after` 结果，以及声明了 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) 或[死信主题](../components/settlement/dead-letters.md)的注册上的 `retry()`，都走这条路径。尝试次数随副本的 `x-ruststream-retry-count` 消息头传递，第一次投递算作一次。
+
+在 `Commit::Transactional` 下，未达上限的 `retry()` 不产生副本：回来的是记录本身，[尝试次数](../components/transactions/exactly-once/index.md#attempts)由服务统计。[死信](../components/settlement/dead-letters.md#under-exactly-once)和 `retry_after` 的副本在事务之外发出。发布失败之后，`drop` 放弃记录，`ack` 则让它回来。
 
 副本发往描述符报告的地址。[`KafkaTopic`](../components/subscriptions/kafka-topic.md) 订阅报告它自己的主题。[`KafkaTopics`](../components/subscriptions/kafka-topics.md) 或 [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) 订阅读取的是一个单次发布到达不了的集合，所以它的注册要[指定目的地](../components/settlement/to-source-topic.md)，否则应用拒绝启动。
 

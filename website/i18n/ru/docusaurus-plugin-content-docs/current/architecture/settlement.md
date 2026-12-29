@@ -23,7 +23,7 @@ export const retries = {
   "title": "Повтор в Kafka: предел попыток выбирает между копией в тему, темой dead-letter и отбрасыванием",
   "text": "Схема текстом",
   "record": ["Запись", "x-ruststream-retry-count говорит, какая это попытка"],
-  "outcome": ["Обработчик возвращает", "retry_after(delay) или retry() при объявлении"],
+  "outcome": ["Обработчик возвращает", "retry_after или объявленный retry() вне EOS"],
   "cap": ["max_attempts: попытка ниже предела?"],
   "copy": ["Ниже предела:", "оригинал", "завершается,", "копия уходит", "в тему"],
   "deadLetter": ["На пределе:", "копия уходит", "в тему", "dead-letter"],
@@ -77,8 +77,13 @@ Kafka хранит одно зафиксированное смещение на
 Kafka не придерживает записи и не считает доставки, поэтому и то и другое делает рантайм. Исход
 `retry_after`, а также `retry()` у регистрации, которая объявляет
 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) или [тему dead-letter](../components/settlement/dead-letters.md), идут этим
-путём в любом режиме фиксации. Номер попытки едет в заголовке копии `x-ruststream-retry-count`, и
+путём. Номер попытки едет в заголовке копии `x-ruststream-retry-count`, и
 первая доставка считается первой попыткой.
+
+При `Commit::Transactional` `retry()` ниже предела копии не делает: возвращается сама запись, а
+[попытки](../components/transactions/exactly-once/index.md#attempts) считает сервис. Копия в тему
+[dead-letter](../components/settlement/dead-letters.md#under-exactly-once) и копия `retry_after`
+уходят вне транзакции. После неудачной публикации `drop` отказывается от записи, а `ack` возвращает её.
 
 Копия уходит по адресу, который сообщает дескриптор. Подписка
 [`KafkaTopic`](../components/subscriptions/kafka-topic.md) сообщает свою тему. Подписка

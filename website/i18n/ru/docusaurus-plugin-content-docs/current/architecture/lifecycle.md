@@ -53,7 +53,9 @@ export const words = {
 Завершение работы до двух секунд ждёт последних фиксаций подписок exactly-once, помечает соединение
 закрытым, а затем в пределах
 [`flush_timeout`](../components/broker/shutdown.md) (30 секунд) отправляет то,
-что ещё держит продюсер. [`ClosedKafkaBroker`](api:ruststream_rdkafka::ClosedKafkaBroker)
+что ещё держит продюсер. Ещё до этого остановку задерживает воркер, который отправляет запись
+в [тему dead-letter](../components/settlement/dead-letters.md#under-exactly-once) подписки exactly-once.
+[`ClosedKafkaBroker`](api:ruststream_rdkafka::ClosedKafkaBroker)
 сообщает о записях, которые остались неотправленными. Консьюмер закрывается, когда удаляется его
 подписка: он выходит из группы и по пути фиксирует сохранённую позицию. Подписка exactly-once
 фиксирует её через свой конвейер, до выхода консьюмера из группы.
