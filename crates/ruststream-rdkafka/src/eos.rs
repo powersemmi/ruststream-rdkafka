@@ -9,6 +9,7 @@
 //! duplicate. Concurrent publishes may join an open transaction (only the control calls are
 //! exclusive), which is what lets a `workers(n, by_key)` pool share one transactional id.
 
+pub(crate) mod acked;
 #[cfg(test)]
 mod capture;
 pub(crate) mod letter;

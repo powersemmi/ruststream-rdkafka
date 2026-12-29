@@ -608,7 +608,7 @@ async fn send_via<'msg>(
 }
 
 /// Sends a dead letter through `producer`, as often as [`letter::send`] asks.
-async fn send_letter<'msg>(
+pub(crate) async fn send_letter<'msg>(
     state: &ConnState,
     letter: Box<DeadLetter>,
     producer: &FutureProducer,
@@ -638,7 +638,7 @@ impl ToBytes for LetterBytes<'_> {
 /// One try of a dead letter as far as the client's queue, its record built anew: librdkafka took
 /// the last one's headers. It waits for room as the client's `send` does; dropped before it
 /// resolves, the record was never handed over.
-async fn queue_letter(
+pub(crate) async fn queue_letter(
     producer: &FutureProducer,
     queue_timeout: Option<Duration>,
     msg: &OutgoingMessage<'_>,
@@ -671,7 +671,7 @@ async fn queue_letter(
 }
 
 /// What the cluster says of a queued record. Dropping this leaves the record with the client.
-fn answered(
+pub(crate) fn answered(
     delivery: DeliveryFuture,
 ) -> impl Future<Output = Result<(), KafkaError>> + Send + Unpin + 'static {
     delivery.map(|answer| {
@@ -765,7 +765,7 @@ async fn send_plain<'msg>(
 
 /// Hands one record to the in-process cluster, as `send_via` hands it to librdkafka.
 #[cfg(feature = "testing")]
-fn produce_in_process(
+pub(crate) fn produce_in_process(
     cluster: &Cluster,
     msg: &OutgoingMessage<'_>,
     options: Option<&KafkaOptions>,

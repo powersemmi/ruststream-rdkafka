@@ -13,7 +13,7 @@ use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, Settle, Str};
 
 use crate::convert;
-use crate::eos::{self, letter};
+use crate::eos::{self, acked};
 use crate::record::{HeldRecord, Shared};
 use crate::seek::{KafkaPosition, KafkaSeeker, RecordPosition};
 use crate::tracker::{Batch, CommitTracker, PartitionSlot, ReadPosition, Spent};
@@ -364,10 +364,8 @@ impl KafkaMessage {
 
     /// Settles a delivery the handler does not acknowledge.
     pub(crate) fn settle(self) -> Result<(), AckError> {
-        if let Some(spent) = self.settle_record()? {
-            spent.report(self.tracker().dead_letter());
-        }
-        Ok(())
+        // A record given up here has no letter from the broker: dropping it reports the loss.
+        self.settle_record().map(drop)
     }
 
     /// The record an acknowledgement gave up: sent to the dead letter, or reported lost. Apart
@@ -377,9 +375,9 @@ impl KafkaMessage {
     fn give_up_acked(self, spent: Box<Spent>) -> Acked {
         if self.tracker().dead_letter().is_some() {
             // Boxed, so an ordinary acknowledgement holds nothing of a letter's tries.
-            Acked::Letter(Box::pin(letter::send_acked(self, spent)))
+            Acked::Letter(Box::pin(acked::send_acked(self, spent)))
         } else {
-            spent.report(None);
+            drop(spent);
             Acked::Done(Some(Ok(())))
         }
     }

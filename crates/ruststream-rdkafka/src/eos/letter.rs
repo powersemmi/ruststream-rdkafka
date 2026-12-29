@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use rdkafka::error::{KafkaError as ClientError, RDKafkaErrorCode};
-use ruststream::runtime::RETRY_COUNT_HEADER;
-use ruststream::{AckError, HeaderMap, IncomingMessage as _, OutgoingMessage, Str};
+use ruststream::HeaderMap;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout_at};
@@ -21,8 +20,7 @@ use tracing::{error, info, warn};
 use super::{EOS_SOURCE_HEADER, decode_source};
 use crate::broker::ConnState;
 use crate::error::KafkaError;
-use crate::message::KafkaMessage;
-use crate::tracker::{Letter, Spent};
+use crate::tracker::Letter;
 
 /// What becomes of a publish that carries a delivery's source.
 pub(crate) enum Passage {
@@ -361,51 +359,6 @@ fn watch(letters: &Mutex<Letters>, id: u64, cx: &mut Context<'_>) -> Poll<()> {
         late.ended(outcome);
     }
     Poll::Ready(())
-}
-
-/// Sends the dead letter of a record given up at its acknowledgement: the copy the runtime
-/// publishes of a rejected delivery, its payload and headers with the retry count one higher,
-/// handed to the pipeline's plain producer as that copy is. The runtime saw an `ack()`, so it
-/// publishes none and runs no `.error`; what becomes of the letter is logged here and by
-/// [`send`].
-///
-/// # Cancel safety
-///
-/// Not cancel safe: dropping the future gives the letter up.
-pub(crate) async fn send_acked(delivery: KafkaMessage, spent: Box<Spent>) -> Result<(), AckError> {
-    let tracker = delivery.tracker();
-    let dead_letter = tracker.dead_letter();
-    let publisher = tracker
-        .pipeline
-        .get()
-        .and_then(|link| link.get())
-        .map(|pipeline| pipeline.publisher.clone());
-    let (Some(name), Some(publisher)) = (dead_letter, publisher) else {
-        spent.report(dead_letter);
-        return Ok(());
-    };
-    if tracker.first_acked_letter() {
-        warn!(
-            target: "ruststream_rdkafka",
-            topic = %delivery.topic(),
-            dead_letter = %name,
-            "a record whose acknowledged publish failed at its last attempt is sent to the \
-             dead letter by the broker, past the transforms and publish layers of \
-             .out_retry(..)",
-        );
-    }
-    let mut headers = delivery.headers().clone();
-    let attempts = delivery.retry_count() + 1;
-    headers.insert(Str::from_static(RETRY_COUNT_HEADER), attempts.to_string());
-    let copy = OutgoingMessage::new(name, delivery.payload()).with_headers(headers);
-    // A refusal of the cluster is a `Publish` error and `send` has logged it. Any other, a closed
-    // broker among them, came before the letter's first try.
-    if let Err(refusal) = publisher.send_outside(copy, None).await
-        && !matches!(refusal.error(), KafkaError::Publish(_))
-    {
-        spent.report(dead_letter);
-    }
-    Ok(())
 }
 
 /// Publishes a dead letter: once where the refusal is lasting, else up to three times. `queue`
