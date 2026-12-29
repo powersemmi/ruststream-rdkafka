@@ -78,6 +78,16 @@ pub(crate) struct ReadPosition {
 }
 
 impl ReadPosition {
+    /// The number of the subscription's tracker.
+    pub(crate) const fn tracker(self) -> u64 {
+        self.tracker
+    }
+
+    /// The read the delivery was pulled under.
+    pub(crate) const fn slot(self) -> PartitionSlot {
+        self.slot
+    }
+
     /// The partition this is a position of, among every partition of every subscription.
     pub(crate) const fn partition(self) -> (u64, usize) {
         (self.tracker, self.slot.index())
@@ -337,6 +347,43 @@ struct RefusedPublish {
     cause: Refused,
 }
 
+/// The rejection of one delivery of a subscription that declares a dead letter, kept for the
+/// publish of that letter.
+#[derive(Debug, Clone, Copy)]
+struct Rejection {
+    /// A publish of the delivery failed on its own.
+    own: bool,
+    /// The record was already being read again when the delivery was rejected.
+    superseded: bool,
+    /// What the commit of the delivery's own settle found, `None` until one took it.
+    committed: Option<Committed>,
+}
+
+/// The record of a rejection, as the commit that took its offset left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    /// Nobody reads it again, so its letter leaves whatever happens to the partition.
+    Unanswered,
+    /// Another delivery of the record has sent its letter.
+    Answered,
+}
+
+/// What becomes of a publish on behalf of a delivery to the dead-letter topic of its
+/// subscription (see [`CommitTracker::claim_letter`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Letter {
+    /// The delivery was not rejected here, so the publish is the handler's own.
+    NotOurs,
+    /// The record is read again and no publish of the delivery failed: the replay answers for it.
+    Superseded,
+    /// A seek or a revoke came first, so the record is left to the new read position.
+    Repositioned,
+    /// Another delivery of the record has sent its letter.
+    Duplicate,
+    /// The letter leaves, and the record is not run again.
+    Send,
+}
+
 #[derive(Debug)]
 struct PartitionState {
     /// The partition this state belongs to, so the pipeline can name it back.
@@ -381,10 +428,14 @@ struct PartitionState {
     /// The refused publishes of the deliveries at or past the committed offset. A `retry()`
     /// takes its delivery out of them; the rest go with that offset, a seek or a revoke.
     refused: Vec<RefusedPublish>,
-    /// The offsets dropped after their own publish failed, each with the last generation it is
-    /// passed over in: it outlives the abort of the window that failed and no later one, whose
-    /// replay runs the record again. Goes with the committed offset, a seek or a revoke.
+    /// The offsets whose replays are passed over, each with the last generation that is. A drop
+    /// after the delivery's own publish failed outlives the abort of the window that failed and
+    /// no later one, whose replay runs the record again; a dead letter has no last generation.
+    /// Goes with the committed offset, a seek or a revoke.
     given_up: BTreeMap<i64, u64>,
+    /// The rejections awaiting their dead letter, by offset and the generation of the delivery.
+    /// Each goes with its letter, or with the second commit past its offset.
+    rejected: BTreeMap<(i64, u64), Rejection>,
     /// The generation the last seek or revoke opened: a delivery pulled before it counts nothing.
     repositioned_at: u64,
 }
@@ -408,6 +459,7 @@ impl PartitionState {
             attempts: BTreeMap::new(),
             refused: Vec::new(),
             given_up: BTreeMap::new(),
+            rejected: BTreeMap::new(),
             repositioned_at: 0,
         }
     }
@@ -499,6 +551,8 @@ impl PartitionState {
 #[derive(Debug, Default)]
 pub(crate) struct CommitTracker {
     id: TrackerId,
+    /// The topic the subscription's rejected records are sent to, where it declares one.
+    dead_letter: OnceLock<Box<str>>,
     partitions: Mutex<Assigned>,
     /// The exactly-once pipeline that commits this subscription's positions, under
     /// `Commit::Transactional`.
@@ -606,22 +660,80 @@ impl CommitTracker {
     /// aborts and reads the record again, and the replay passes over it (see
     /// [`delivered_retried`](Self::delivered_retried)). Nothing is marked for a delivery whose
     /// publishes did not fail, nor for one pulled before a seek or a revoke.
+    ///
+    /// Where a dead letter is declared, the rejection is also kept for
+    /// [`claim_letter`](Self::claim_letter).
     pub(crate) fn give_up(&self, slot: PartitionSlot, offset: i64) {
+        let declared = self.dead_letter.get().is_some();
         let mut partitions = self
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
         let state = &mut partitions.states[slot.index()];
-        if state.refused.is_empty()
-            || slot.generation < state.repositioned_at
-            || state.take_refused(slot.generation, offset) != Some(Refused::Own)
-        {
+        let own = !state.refused.is_empty()
+            && state.take_refused(slot.generation, offset) == Some(Refused::Own);
+        if declared {
+            let superseded = slot.generation < state.generation;
+            let rejection = Rejection {
+                own,
+                superseded,
+                committed: None,
+            };
+            state.rejected.insert((offset, slot.generation), rejection);
+        }
+        if !own || slot.generation < state.repositioned_at {
             return;
         }
         // The abort may have gone by already, or be on its way.
         let last = (slot.generation + 1).max(state.generation);
-        state.given_up.insert(offset, last);
+        let marked = state.given_up.entry(offset).or_insert(last);
+        *marked = last.max(*marked);
         drop(partitions);
+    }
+
+    /// Names the topic the subscription's rejected records are sent to.
+    pub(crate) fn declare_dead_letter<'a>(&self, topic: impl Into<Option<&'a str>>) {
+        // A tracker serves one subscription, so nothing has named it before.
+        if let Some(topic) = topic.into() {
+            let _ = self.dead_letter.set(topic.into());
+        }
+    }
+
+    /// Whether `topic` is where the subscription's rejected records are sent.
+    pub(crate) fn is_dead_letter(&self, topic: &str) -> bool {
+        self.dead_letter.get().is_some_and(|name| **name == *topic)
+    }
+
+    /// Decides a publish to the dead-letter topic on behalf of the delivery of `offset` pulled
+    /// under `slot`. A letter that leaves takes its record over under the same lock, so no abort
+    /// comes between the decision and the mark: every later replay passes over the record.
+    pub(crate) fn claim_letter(&self, slot: PartitionSlot, offset: i64) -> Letter {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[slot.index()];
+        let Some(rejection) = state.rejected.remove(&(offset, slot.generation)) else {
+            return Letter::NotOurs;
+        };
+        // Ahead of every other look: a committed record is lost unless its letter leaves now.
+        match rejection.committed {
+            Some(Committed::Unanswered) => return Letter::Send,
+            Some(Committed::Answered) => return Letter::Duplicate,
+            None => {}
+        }
+        if slot.generation < state.repositioned_at {
+            return Letter::Repositioned;
+        }
+        if !rejection.own && (rejection.superseded || slot.generation < state.generation) {
+            return Letter::Superseded;
+        }
+        if state.given_up.get(&offset) == Some(&u64::MAX) {
+            return Letter::Duplicate;
+        }
+        state.given_up.insert(offset, u64::MAX);
+        drop(partitions);
+        Letter::Send
     }
 
     /// The generation `slot` was taken in, and the one its partition is in now.
@@ -1147,7 +1259,30 @@ impl CommitTracker {
             .lock()
             .expect("commit tracker mutex poisoned");
         let state = &mut partitions.states[settled.slot.index()];
+        // Also where the partition has been moved since: the offsets are committed all the same.
+        // Only the rejections of the generation that settled them: an older one's settle did
+        // nothing, and the record is answered for by its replay.
+        if !state.rejected.is_empty() {
+            for (&(offset, generation), rejection) in state.rejected.range_mut(..(settled.next, 0))
+            {
+                if generation == settled.slot.generation && rejection.committed.is_none() {
+                    let answered = state.given_up.get(&offset) == Some(&u64::MAX);
+                    rejection.committed = Some(if answered {
+                        Committed::Answered
+                    } else {
+                        Committed::Unanswered
+                    });
+                }
+            }
+        }
         if state.generation == settled.slot.generation {
+            // A rejection outlives the commit that covers it: its letter follows the settle,
+            // and that commit may come in between.
+            if !state.rejected.is_empty()
+                && let Some(before) = state.resume
+            {
+                state.rejected = state.rejected.split_off(&(before, 0));
+            }
             state.resume = Some(settled.next);
             if !state.attempts.is_empty() {
                 state.attempts = state.attempts.split_off(&settled.next);
@@ -2355,5 +2490,193 @@ mod tests {
             dropped_after_own(&tracker, slot, 0);
             assert!(!tracker.delivered_retried(&topic(), 0, 0).2, "seek: {seek}");
         }
+    }
+
+    /// A delivery of offset 0 of a subscription with a dead letter.
+    fn declared() -> (CommitTracker, PartitionSlot) {
+        let tracker = CommitTracker::default();
+        tracker.declare_dead_letter("dead");
+        let slot = tracker.delivered(&topic(), 0, 0);
+        (tracker, slot)
+    }
+
+    /// Settles `offset` and commits past it.
+    fn commit(tracker: &CommitTracker, offset: i64, slot: PartitionSlot) {
+        settle_in(tracker, offset, slot);
+        for settled in tracker.settled() {
+            tracker.committed(&settled);
+        }
+    }
+
+    #[test]
+    fn only_a_rejected_delivery_has_a_letter() {
+        let (tracker, slot) = declared();
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::NotOurs);
+        tracker.give_up(slot, 0);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Send);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::NotOurs);
+    }
+
+    #[test]
+    fn a_letter_takes_its_record_over_every_later_abort() {
+        let (tracker, slot) = declared();
+        tracker.give_up(slot, 0);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Send);
+        for abort in 0..3 {
+            assert!(replayed(&tracker, 0), "abort {abort}");
+        }
+    }
+
+    #[test]
+    fn a_seek_or_a_revoke_between_the_rejection_and_the_letter_refuses_it() {
+        let mut revoked = TopicPartitionList::new();
+        revoked.add_partition("t", 0);
+        for (seek, own) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (tracker, slot) = declared();
+            if own {
+                dropped_after_own(&tracker, slot, 0);
+            } else {
+                tracker.give_up(slot, 0);
+            }
+            if seek {
+                tracker.reposition(&topic(), 0);
+            } else {
+                tracker.revoke(&revoked);
+            }
+            assert_eq!(
+                tracker.claim_letter(slot, 0),
+                Letter::Repositioned,
+                "seek: {seek}, own: {own}"
+            );
+            assert!(!tracker.delivered_retried(&topic(), 0, 0).2);
+        }
+    }
+
+    #[test]
+    fn an_abort_leaves_the_letter_to_the_replay_unless_the_delivery_failed_itself() {
+        // Whether the abort goes by before the rejection, or between it and the letter.
+        for before in [true, false] {
+            for own in [false, true] {
+                let (tracker, slot) = declared();
+                if before {
+                    replayed(&tracker, 0);
+                }
+                if own {
+                    dropped_after_own(&tracker, slot, 0);
+                } else {
+                    tracker.give_up(slot, 0);
+                }
+                if !before {
+                    replayed(&tracker, 0);
+                }
+                let expected = if own {
+                    Letter::Send
+                } else {
+                    Letter::Superseded
+                };
+                assert_eq!(
+                    tracker.claim_letter(slot, 0),
+                    expected,
+                    "before: {before}, own: {own}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_letter_whose_offset_is_committed_first_leaves() {
+        for abort in [false, true] {
+            let (tracker, slot) = declared();
+            tracker.give_up(slot, 0);
+            commit(&tracker, 0, slot);
+            if abort {
+                tracker.rewind(&topic(), 0);
+            }
+            assert_eq!(
+                tracker.claim_letter(slot, 0),
+                Letter::Send,
+                "abort: {abort}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seek_or_a_revoke_after_the_commit_leaves_the_letter_to_go() {
+        let mut revoked = TopicPartitionList::new();
+        revoked.add_partition("t", 0);
+        // Nobody reads a committed record again, whatever moves the partition afterwards.
+        for (seek, abort) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (tracker, slot) = declared();
+            tracker.give_up(slot, 0);
+            commit(&tracker, 0, slot);
+            if abort {
+                tracker.rewind(&topic(), 0);
+            }
+            if seek {
+                tracker.reposition(&topic(), 0);
+            } else {
+                tracker.revoke(&revoked);
+            }
+            assert_eq!(
+                tracker.claim_letter(slot, 0),
+                Letter::Send,
+                "seek: {seek}, abort: {abort}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_revoke_of_a_settled_record_not_yet_committed_refuses_its_letter() {
+        let (tracker, slot) = declared();
+        tracker.give_up(slot, 0);
+        settle_in(&tracker, 0, slot);
+        tracker.reposition(&topic(), 0);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Repositioned);
+    }
+
+    #[test]
+    fn a_commit_does_not_bring_a_second_letter_for_a_record() {
+        let (tracker, slot) = declared();
+        replayed(&tracker, 0);
+        let again = self::slot(&tracker, "t", 0);
+        dropped_after_own(&tracker, slot, 0);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Send);
+        // The replay was at work already: it is rejected and committed before its letter asks.
+        tracker.give_up(again, 0);
+        commit(&tracker, 0, again);
+        assert_eq!(tracker.claim_letter(again, 0), Letter::Duplicate);
+    }
+
+    #[test]
+    fn a_second_commit_forgets_a_rejection_with_no_letter() {
+        let (tracker, slot) = declared();
+        let next = tracker.delivered(&topic(), 0, 1);
+        tracker.give_up(slot, 0);
+        commit(&tracker, 0, slot);
+        commit(&tracker, 1, next);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::NotOurs);
+    }
+
+    #[test]
+    fn a_second_delivery_of_a_record_sends_no_second_letter() {
+        let (tracker, slot) = declared();
+        replayed(&tracker, 0);
+        let again = self::slot(&tracker, "t", 0);
+        dropped_after_own(&tracker, slot, 0);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Send);
+        // The replay was at work already, and fails as the first delivery did.
+        dropped_after_own(&tracker, again, 0);
+        assert_eq!(tracker.claim_letter(again, 0), Letter::Duplicate);
+        assert!(replayed(&tracker, 0), "the mark keeps no last abort");
+    }
+
+    #[test]
+    fn a_delivery_rejected_behind_its_replay_has_no_letter_once_the_replay_commits() {
+        let (tracker, slot) = declared();
+        replayed(&tracker, 0);
+        tracker.give_up(slot, 0);
+        let again = self::slot(&tracker, "t", 0);
+        commit(&tracker, 0, again);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Superseded);
     }
 }

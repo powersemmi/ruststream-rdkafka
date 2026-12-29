@@ -5,7 +5,9 @@ use std::future::{Future, ready};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
-use ruststream::{AddressedCopies, RedeliveryAddress, RedeliveryAddressed, SubscriptionSource};
+use ruststream::{
+    AddressedCopies, RedeliveryAddress, RedeliveryAddressed, RetryDeclaration, SubscriptionSource,
+};
 
 use super::{Assignment, Commit, GroupSettings, LaneKey, Reader, StartOffset, SubscriptionPlan};
 use crate::broker::ConnectedKafkaBroker;
@@ -273,6 +275,11 @@ impl SubscriptionSource<ConnectedKafkaBroker> for KafkaTopic {
 
     fn name(&self) -> &str {
         &self.topic
+    }
+
+    fn declare_retry(mut self, declaration: &RetryDeclaration) -> Self {
+        self.settings.declare_retry(declaration);
+        self
     }
 
     async fn subscribe(

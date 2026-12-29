@@ -3,7 +3,7 @@
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
-use ruststream::{NamedCopies, SubscriptionSource};
+use ruststream::{NamedCopies, RetryDeclaration, SubscriptionSource};
 
 use super::{Assignment, Commit, GroupSettings, LaneKey, Reader, StartOffset, SubscriptionPlan};
 use crate::broker::ConnectedKafkaBroker;
@@ -333,6 +333,11 @@ impl SubscriptionSource<ConnectedKafkaBroker> for KafkaTopics {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn declare_retry(mut self, declaration: &RetryDeclaration) -> Self {
+        self.settings.declare_retry(declaration);
+        self
     }
 
     async fn subscribe(

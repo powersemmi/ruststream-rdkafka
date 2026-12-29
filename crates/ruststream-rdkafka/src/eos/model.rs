@@ -25,9 +25,9 @@ use proptest::{
 };
 use ruststream::{
     BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, IncomingMessage as _,
-    OutgoingMessage, PublishPolicy as _, Publisher as _, Seekable as _, Seeker as _, Settle as _,
-    Str, Subscriber as _, SubscriptionSource as _, TransactionalPublisher as _,
-    runtime::RETRY_COUNT_HEADER, testing::InProcess as _,
+    OutgoingMessage, PublishPolicy as _, Publisher as _, RetryDeclaration, Seekable as _,
+    Seeker as _, Settle as _, Str, Subscriber as _, SubscriptionSource as _,
+    TransactionalPublisher as _, runtime::RETRY_COUNT_HEADER, testing::InProcess as _,
 };
 use tokio::{
     runtime, spawn,
@@ -200,18 +200,13 @@ struct Notes {
     /// Inputs whose handler published and then answered `retry()` at the cap: they have their
     /// result and their dead letter.
     both: BTreeSet<Input>,
-    /// A record dropped at the cap after its own publish failed, with a dead letter: its window
-    /// aborts and it may run again, so it may be dead-lettered more than once, and have a result
-    /// beside its dead letter. The next commit takes the dead letter into the window, and this
-    /// excuse with it.
-    runs_again_after_failed_publish: BTreeSet<Input>,
+    /// Inputs whose dead letter has gone out: the reading it was in and the generation of the
+    /// partition then. No replay after it hands the record to a handler.
+    lettered: BTreeMap<Input, ((u64, u64), u64)>,
     /// Records given up by `drop()` after their own publish failed: the reading it was in, and
     /// the last generation of the partition whose replay has to pass them over. That is the
     /// abort of the window they published into; a later one may run them again.
     given_up: BTreeMap<Input, ((u64, u64), u64)>,
-    /// Whether anything aborted a window or could: a record whose publishes went well is then
-    /// handled once more at the same attempt, so its dead letter may come twice.
-    disturbed: bool,
     /// What happened, for the failure report.
     log: Vec<String>,
 }
@@ -315,6 +310,13 @@ fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
     for (record, &input) in records.iter().zip(inputs) {
         let attempt = record.redelivery_count().expect("a transactional delivery");
         let reading = reading(record);
+        if let Some(&(lettered_in, then)) = notes.lettered.get(&input)
+            && lettered_in == reading
+            && record.generations().0 > then
+        {
+            let seen = format!("{} runs again after its dead letter", name(input));
+            notes.broken.get_or_insert(seen);
+        }
         if let Some((given_up_in, last)) = notes.given_up.remove(&input)
             && given_up_in == reading
             && record.generations().0 <= last
@@ -333,6 +335,17 @@ fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
     }
 }
 
+/// How the publishes of a delivery answered with `retry()` went.
+#[derive(Clone, Copy)]
+struct Outcome {
+    /// Every publish was accepted.
+    published: bool,
+    /// The `retry()` raises the count: the publishes were not refused only as superseded.
+    counts: bool,
+    /// A publish of the delivery failed on its own.
+    failed: bool,
+}
+
 /// What the runtime does with a capped `retry()`: below the cap the record is requeued, at it
 /// the record is rejected and its copy goes to the dead letter.
 async fn retry(
@@ -340,10 +353,14 @@ async fn retry(
     record: KafkaMessage,
     input: Input,
     refused: bool,
-    published: bool,
-    counts: bool,
+    outcome: Outcome,
     notes: &Shared,
 ) {
+    let Outcome {
+        published,
+        counts,
+        failed,
+    } = outcome;
     let attempt = record.redelivery_count().expect("a transactional delivery");
     if attempt < CAP {
         let now = reading(&record);
@@ -358,21 +375,41 @@ async fn retry(
     }
     let mut headers = record.headers().clone();
     headers.insert(Str::from_static(RETRY_COUNT_HEADER), attempt.to_string());
+    let reading = reading(&record);
+    let generations = record.generations();
     record.nack(false).await.expect("reject");
-    let destination = if refused { "no such topic" } else { DEAD };
-    let payload = name(input);
-    let copy = OutgoingMessage::new(destination, payload.as_bytes()).with_headers(headers);
-    let sent = pipelines.dead.publish(copy, None).await.is_ok();
-    let line = format!("{payload} dead letter: {sent}");
-    let mut notes = lock(notes);
-    if published {
-        notes.both.insert(input);
+    // The cluster takes no record this large, so the letter is refused.
+    let payload = if refused {
+        "x".repeat(2_000_000)
     } else {
-        notes.runs_again_after_failed_publish.insert(input);
-    }
-    // A dead letter the cluster refuses is logged and lost.
-    if !sent {
-        notes.excused.insert(input);
+        name(input)
+    };
+    let copy = OutgoingMessage::new(DEAD, payload.as_bytes()).with_headers(headers);
+    let sent = pipelines.dead.publish(copy, None).await;
+    let line = match &sent {
+        Ok(()) => format!("{} dead letter: sent", name(input)),
+        Err(refusal) => format!("{} dead letter: {}", name(input), refusal.error()),
+    };
+    // Where the record is left to its replay or to a new read position, it has to end there.
+    let kept_back = sent
+        .as_ref()
+        .is_err_and(|refusal| refusal.error().to_string().contains("was not sent"));
+    let mut notes = lock(notes);
+    if !kept_back {
+        // The record was being read again already and no publish of the delivery failed, so the
+        // replay answers for it.
+        if !failed && generations.1 > generations.0 {
+            let seen = format!("{} is dead-lettered for a neighbour's abort", name(input));
+            notes.broken.get_or_insert(seen);
+        }
+        notes.lettered.insert(input, (reading, generations.1));
+        if published {
+            notes.both.insert(input);
+        }
+        // A dead letter the cluster refuses is logged and lost.
+        if sent.is_err() {
+            notes.excused.insert(input);
+        }
     }
     notes.log.push(line);
     drop(notes);
@@ -423,8 +460,6 @@ fn note_published(
     if matches!(action, Action::Drop | Action::FailDrop) {
         notes.excused.extend(inputs.iter().copied());
     }
-    notes.disturbed |= !matches!(action, Action::Publish | Action::Skip | Action::Drop)
-        && !matches!(action, Action::Slow(millis) if u128::from(millis) < TRANSACTION.as_millis());
     notes.log.push(format!("{payload} {action:?}: {sent:?}"));
     drop(notes);
 }
@@ -502,13 +537,18 @@ async fn handle(
     let failed = refusals
         .clone()
         .any(|refused| !superseded(&refused) && !refused.contains("is held at offset"));
+    let outcome = Outcome {
+        published,
+        counts,
+        failed,
+    };
     for (record, input) in records.into_iter().zip(inputs) {
         match action {
             Action::Retry { refused } | Action::FailRetry { refused } => {
-                retry(pipelines, record, input, refused, published, counts, notes).await;
+                retry(pipelines, record, input, refused, outcome, notes).await;
             }
             Action::Late(_) if !published => {
-                retry(pipelines, record, input, false, published, counts, notes).await;
+                retry(pipelines, record, input, false, outcome, notes).await;
             }
             Action::Drop | Action::FailDrop => {
                 if failed {
@@ -613,6 +653,7 @@ impl World {
             .group(TOPICS[at])
             .start(StartOffset::Earliest)
             .commit(Commit::Transactional("model".to_owned()))
+            .declare_retry(&RetryDeclaration::new().with_dead_letter(DEAD))
             .subscribe(&self.broker)
             .await
             .expect("subscribe");
@@ -637,25 +678,16 @@ impl World {
         }
         worker.task.abort();
         let _ = (&mut worker.task).await;
+        // What the old subscription had not committed is read again, letters sent for it or not.
+        self.read_again(at);
         // The hold goes with the subscription that took it.
         lock(&self.notes).held.retain(|held, _| held.0 != at);
-        lock(&self.notes).disturbed = true;
         self.subscriptions[at] = self.subscribe(at).await;
         self.subscriptions[at].reopened = true;
     }
 
     async fn apply(&mut self, event: Event) {
         self.note(format!("-- {event:?}"));
-        if matches!(
-            event,
-            Event::Seek { .. }
-                | Event::Revoke(_)
-                | Event::GiveBack(_)
-                | Event::BeginFails
-                | Event::KeepAnswer { done: false }
-        ) {
-            lock(&self.notes).disturbed = true;
-        }
         match event {
             Event::Handle(at, action) => self.subscriptions[at].worker.ask(action),
             Event::KeepAnswer { done } => {
@@ -728,7 +760,7 @@ impl World {
         sleep(Duration::from_millis(1)).await;
     }
 
-    /// A rebalance reads the uncommitted records of the subscription again.
+    /// A rebalance or a restart reads the uncommitted records of the subscription again.
     fn read_again(&mut self, at: usize) {
         for partition in 0..PARTITIONS {
             let from = self.committed(at, partition);
@@ -893,13 +925,10 @@ impl World {
                 if count > 1 {
                     return Err(format!("{} has {count} results", name(input)));
                 }
-                if notes.runs_again_after_failed_publish.contains(&input) {
-                    continue;
-                }
-                if dead > 1 && !notes.disturbed {
+                if dead > 1 {
                     return Err(format!("{} has {dead} dead letters", name(input)));
                 }
-                if count > 0 && dead > 0 && !notes.disturbed && !notes.both.contains(&input) {
+                if count > 0 && dead > 0 && !notes.both.contains(&input) {
                     return Err(format!("{} has a result and a dead letter", name(input)));
                 }
             }
@@ -922,6 +951,9 @@ impl World {
             return Ok(());
         }
         self.note("-- restart".to_owned());
+        for at in 0..TOPICS.len() {
+            self.read_again(at);
+        }
         self.subscriptions.clear();
         sleep(Duration::from_secs(30)).await;
         lock(&self.notes).held.clear();

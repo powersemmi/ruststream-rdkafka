@@ -43,6 +43,7 @@ use ruststream::Str;
 
 use crate::broker::{ConnState, ConnectedKafkaBroker};
 use crate::convert;
+use crate::eos::letter::{self, Passage};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, ProducerId, create_offline};
@@ -573,16 +574,30 @@ async fn send_via<'msg>(
     queue_timeout: Option<Duration>,
     msg: OutgoingMessage<'msg>,
     options: Option<&KafkaOptions>,
+    letters: Option<&ConnState>,
 ) -> KafkaOutcome<'msg> {
+    let parts = convert::headers_for_publish(msg.headers());
+    let letter = match letters {
+        Some(state) if parts.source => match letter::passage(state, msg.name(), msg.headers()) {
+            Passage::Send(letter) => letter,
+            Passage::Answered => return Ok(()),
+            Passage::Refused(error) => return refused(error, msg),
+        },
+        _ => None,
+    };
     let sent = {
-        let parts = convert::headers_for_publish(msg.headers());
         let record = future_record(&msg, parts.key.as_deref(), parts.headers, options);
         let queue_timeout = queue_timeout.map_or(Timeout::Never, Timeout::After);
         producer.send(record, queue_timeout).await
     };
     match delivered(sent) {
         Ok(()) => Ok(()),
-        Err(error) => refused(error, msg),
+        Err(mut error) => {
+            if let Some(letter) = letter {
+                error = letter::refused(&letter, msg.name(), error);
+            }
+            refused(error, msg)
+        }
     }
 }
 
@@ -627,13 +642,26 @@ impl Publisher for KafkaPublisher {
         }
         #[cfg(feature = "testing")]
         if let Some(cluster) = self.state.in_process() {
+            let letter = match letter::passage(&self.state, msg.name(), msg.headers()) {
+                Passage::Send(letter) => letter,
+                Passage::Answered => return Ok(()),
+                Passage::Refused(error) => return refused(error, msg),
+            };
             return match produce_in_process(cluster, &msg, options, None) {
                 Ok(()) => Ok(()),
-                Err(error) => refused(error, msg),
+                Err(mut error) => {
+                    if let Some(letter) = letter {
+                        error = letter::refused(&letter, msg.name(), error);
+                    }
+                    refused(error, msg)
+                }
             };
         }
         match self.state.producer() {
-            Ok(producer) => send_via(producer, self.queue_timeout, msg, options).await,
+            Ok(producer) => {
+                let letters = Some(&*self.state);
+                send_via(producer, self.queue_timeout, msg, options, letters).await
+            }
             Err(error) => refused(error, msg),
         }
     }
@@ -2079,7 +2107,7 @@ impl Publisher for KafkaTransactionalPublisher {
             };
         }
         match self.inner.state.producer() {
-            Ok(shared) => send_via(shared, self.inner.queue_timeout, msg, options).await,
+            Ok(shared) => send_via(shared, self.inner.queue_timeout, msg, options, None).await,
             Err(error) => refused(error, msg),
         }
     }
