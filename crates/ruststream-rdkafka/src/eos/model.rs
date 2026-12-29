@@ -385,16 +385,28 @@ async fn retry(
         name(input)
     };
     let copy = OutgoingMessage::new(DEAD, payload.as_bytes()).with_headers(headers);
+    let letters = || {
+        let publisher = &pipelines.own.inner.publisher;
+        let cluster = publisher.state().in_process().expect("in process");
+        cluster.published(DEAD).len()
+    };
+    let before = letters();
     let sent = pipelines.dead.publish(copy, None).await;
+    let left = letters() > before;
     let line = match &sent {
-        Ok(()) => format!("{} dead letter: sent", name(input)),
+        Ok(()) if left => format!("{} dead letter: sent", name(input)),
+        Ok(()) => format!("{} dead letter: not sent", name(input)),
         Err(refusal) => format!("{} dead letter: {}", name(input), refusal.error()),
     };
     // Where the record is left to its replay or to a new read position, it has to end there.
-    let kept_back = sent
+    let refused_as_moved = sent
         .as_ref()
         .is_err_and(|refusal| refusal.error().to_string().contains("was not sent"));
     let mut notes = lock(notes);
+    // Answered with success and nothing sent: a second letter of a record, or one left to the
+    // record's replay.
+    let kept_back =
+        refused_as_moved || (sent.is_ok() && !left && !notes.lettered.contains_key(&input));
     if !kept_back {
         // The record was being read again already and no publish of the delivery failed, so the
         // replay answers for it.

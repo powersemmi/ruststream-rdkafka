@@ -336,3 +336,57 @@ async fn a_published_record_retried_at_the_cap_has_a_result_and_a_letter() {
     assert_eq!(letters!(tb), [1]);
     tb.shutdown().await.expect("shutdown");
 }
+
+/// Publishes a result and, when that is refused, retries with a reaction to a lost copy that
+/// notes the record.
+#[subscriber(KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())))]
+async fn convert_or_note_the_loss(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Calls>,
+    Ctx(position): Ctx<Position>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let n = ctx.state().note(chunk.id, None);
+    let this = chunk.tries.get(n).or_else(|| chunk.tries.last()).copied();
+    let this = this.unwrap_or_default();
+    sleep(Duration::from_millis(this.work_ms)).await;
+    let pad = if this.publish == Publish::Refused {
+        "x".repeat(2_000_000)
+    } else {
+        String::new()
+    };
+    let sent = conversions
+        .message(&Converted { id: chunk.id, pad })
+        .to(OUTPUT)
+        .source(position)
+        .publish()
+        .await;
+    if sent.is_ok() {
+        return HandlerOutcome::ack();
+    }
+    let lost = Arc::clone(&ctx.state().1);
+    let id = chunk.id;
+    HandlerOutcome::retry().error(move |_| async move {
+        lost.lock().expect("calls mutex poisoned").push(id);
+    })
+}
+
+/// A letter that stays home because its record is read again is no lost message.
+#[tokio::test(start_paused = true)]
+async fn a_letter_kept_back_for_a_replay_reports_no_loss() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert_or_note_the_loss.workers(nonzero!(4)))
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(tb, chunk(1, &[AT_WORK]), chunk(2, &[POISON]));
+    assert_eq!(
+        *calls.1.lock().expect("calls mutex poisoned"),
+        Vec::<u64>::new()
+    );
+    assert_eq!(results!(tb), [1], "{:?}", calls.of(1));
+    assert_eq!(letters!(tb), [2], "{:?}", calls.of(1));
+    tb.shutdown().await.expect("shutdown");
+}
