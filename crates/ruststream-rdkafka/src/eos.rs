@@ -3253,7 +3253,7 @@ mod tests {
         acknowledged.await.expect("settled all the same");
 
         let cluster = pipeline.inner.publisher.state().in_process();
-        assert!(cluster.expect("in process").published("dead").is_empty());
+        assert_eq!(cluster.expect("in process").published("dead").len(), 0);
         let mut unsent = log.of("WARN");
         unsent.retain(|line| line.contains("was not sent"));
         assert_eq!(unsent.len(), 1, "{:?}", log.of("WARN"));
