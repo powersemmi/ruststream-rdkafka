@@ -1055,8 +1055,8 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A result published from a batch commits together with the offsets of the whole batch, and an
 /// aborted window delivers the whole batch again.
 ///
-/// A delivery dropped with `drop()` after its own publish failed is the exception to both: the
-/// replay passes over it, and its offset is committed with no result.
+/// A delivery dropped with `drop()` after its own publish failed is the exception to both: every
+/// later replay passes over it, and its offset is committed with no result.
 ///
 /// A handler still running when its window aborts is running for a record that is delivered
 /// again. What it publishes from then on under a position taken from its delivery is refused,

@@ -443,10 +443,10 @@ impl Settle for KafkaMessage {
     /// subscription, which delivers it again; its offset stays unsettled until then. Under
     /// `Commit::Transactional` a delivery that published into the open window aborts it instead,
     /// and the window's replay delivers it again. A delivery dropped with `requeue = false` after
-    /// its own publish failed is not delivered by that replay: it settles, and the window that
-    /// follows commits its offset. A later abort of the partition's window may deliver it once
-    /// more. With several unkeyed workers that replay may reach a free worker before the first
-    /// handler has answered, so the record may run up to once per worker. Under `Commit::Auto`
+    /// its own publish failed is not delivered again: it settles, and the window that follows
+    /// commits its offset, whatever else aborts before that. A seek or a revoke reads it again.
+    /// With several unkeyed workers the replay may reach a free worker before the first handler
+    /// has answered, so the record may run up to once per worker. Under `Commit::Auto`
     /// `requeue = false` is an advisory no-op and `requeue = true` is unsupported (see the
     /// type-level settlement mapping).
     ///
@@ -482,8 +482,8 @@ impl Settle for KafkaMessage {
                 eos::retry(self, slot);
                 Ok(())
             }
-            // Dropped after its own publish failed: the aborting window reads it again, and the
-            // replay passes over it.
+            // Dropped after its own publish failed: the aborting window reads it again, and every
+            // later replay passes over it.
             (false, Settlement::Transactional { slot, .. }) => {
                 self.record.shared().tracker.give_up(*slot, self.offset);
                 self.settle()

@@ -97,7 +97,7 @@ struct Converted {
 struct Conversions;
 
 /// The attempt header each call saw, by input.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 struct Calls(
     Arc<Mutex<HashMap<u64, Vec<String>>>>,
     /// The inputs whose second publish was refused as superseded.
@@ -443,27 +443,6 @@ async fn workers_give_one_record_up_and_keep_the_other() {
     );
     assert_eq!(calls.of(2), [""]);
     assert_eq!(results!(tb), [1]);
-    tb.shutdown().await.expect("shutdown");
-}
-
-/// A neighbour's later abort voids the window that passed over the given-up record, so it may
-/// run again. It ends given up again.
-#[tokio::test(start_paused = true)]
-async fn a_later_abort_may_run_a_given_up_record_again() {
-    let calls = Calls::default();
-    let tb = service!(calls, |b| b
-        .include(convert)
-        .out(Conversions, eos())
-        .build());
-    let failing_once = [
-        attempt(Publish::Yes, Answer::Ack),
-        attempt(Publish::Refused, Answer::Ack),
-        attempt(Publish::Yes, Answer::Ack),
-    ];
-    seed!(tb, chunk(1, &[FAILED_DROP]), chunk(2, &failing_once));
-    let given_up = calls.of(1);
-    assert_eq!(given_up, ["", ""], "{:?}", calls.of(2));
-    assert_eq!(results!(tb), [2]);
     tb.shutdown().await.expect("shutdown");
 }
 
@@ -1041,4 +1020,5 @@ async fn a_handlers_own_retry_counts_after_a_neighbours_abort() {
 }
 
 mod copies;
+mod given_up;
 mod letter;
