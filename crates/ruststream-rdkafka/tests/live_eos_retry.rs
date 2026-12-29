@@ -656,6 +656,23 @@ async fn a_dropped_record_whose_publish_was_refused_does_not_come_back() {
     assert_eq!(tries[&1], 1);
 }
 
+/// Several such records of one partition do not wake each other: the records around them have their
+/// results, and the group's position passes the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_records_whose_publishes_were_refused_do_not_come_back() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunks = (1..=7)
+        .map(|id| Chunk {
+            id,
+            unpublishable: id % 2 == 0,
+            ..Chunk::default()
+        })
+        .collect();
+    convert_all(&url, nonzero!(4), 1, chunks).await;
+}
+
 /// At the cap with no dead letter, a record whose publish is refused every time is given up: three
 /// calls, no result, and the group's position passes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
