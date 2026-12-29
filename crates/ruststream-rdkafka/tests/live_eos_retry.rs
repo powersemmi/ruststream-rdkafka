@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::ready;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,9 +21,10 @@ use futures::StreamExt;
 use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
-    App, AppInfo, Ctx, HandlerOutcome, Out, PublishExt as _, RETRY_COUNT_HEADER, RustStream,
-    SubscriberSettings as _,
+    App, AppInfo, Context, Ctx, Handle, HandlerOutcome, Out, PublishExt as _, RETRY_COUNT_HEADER,
+    RustStream, SubscriberSettings as _, subscriber,
 };
+use ruststream::schemars::JsonSchema;
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutSlot, Outgoing, PublishPolicy, Publisher, Settle,
     Subscriber, nonzero, subscriber,
@@ -30,8 +32,8 @@ use ruststream::{
 use ruststream_rdkafka::context::keys::Position;
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
-    Commit, EosOptions, EosPublishSteps as _, KafkaBroker, KafkaEosPublish, KafkaPublish,
-    KafkaPublishSteps as _, KafkaTopic, StartOffset,
+    Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
+    KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
@@ -61,7 +63,8 @@ fn unique(base: &str) -> String {
 }
 
 /// A unit of work that says how many of its tries fail before publishing, and how many after.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Outgoing)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Outgoing, JsonSchema)]
+#[schemars(crate = "ruststream::schemars")]
 struct Chunk {
     id: u64,
     work_ms: u64,
@@ -76,7 +79,8 @@ struct Chunk {
     unpublishable: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, Outgoing)]
+#[derive(Debug, Serialize, Deserialize, Outgoing, JsonSchema)]
+#[schemars(crate = "ruststream::schemars")]
 struct Converted {
     id: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -694,6 +698,111 @@ async fn a_record_past_the_cap_with_no_dead_letter_is_given_up() {
     let run = convert_capped(&url, Mounted::One, chunks).await;
     assert_eq!(run.seen[&1], ["", "1", "2"]);
     assert_eq!(run.input_records, 2);
+}
+
+/// A body whose reply to an unpublishable chunk the cluster never takes. The runtime acknowledges
+/// the delivery after the refusal.
+struct Answers(Converter);
+
+impl Handle<Chunk, Converted> for Answers {
+    fn handle(
+        &self,
+        chunk: &Chunk,
+        _outs: &(),
+        ctx: &mut Context<'_>,
+    ) -> impl Future<Output = Result<Converted, HandlerOutcome>> {
+        let header = ctx.headers().get_str(RETRY_COUNT_HEADER).unwrap_or("");
+        self.0.note(chunk.id, header);
+        ready(Ok(Converted::of(chunk)))
+    }
+}
+
+/// A reply too large for the cluster is acknowledged, and still spends an attempt: under
+/// `max_attempts(3)` its record runs three times and is given up, the record behind it has its one
+/// result, and the group's position passes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_the_cluster_never_takes_is_given_up_at_the_cap() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, output) = (unique("reply-in"), unique("reply-out"));
+    let (group, pipeline) = (unique("reply-group"), unique("reply-pipeline"));
+    create_topic(&url, &input, 1).await;
+    create_topic(&url, &output, 1).await;
+
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for chunk in [
+        Chunk {
+            id: 1,
+            unpublishable: true,
+            ..Chunk::default()
+        },
+        Chunk {
+            id: 2,
+            ..Chunk::default()
+        },
+    ] {
+        seeder
+            .message(&chunk)
+            .to(&input)
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let mut reader = broker
+        .subscribe_with(
+            KafkaTopic::new(&output)
+                .group(unique("reply-reader"))
+                .start(StartOffset::Earliest)
+                .commit(Commit::Tracked),
+        )
+        .await
+        .expect("subscribe the output");
+
+    let converter = Converter {
+        output: output.clone(),
+        tries: Arc::default(),
+        seen: Arc::default(),
+    };
+    let seen = Arc::clone(&converter.seen);
+    let source = KafkaTopic::new(&input)
+        .group(&group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(pipeline.clone()));
+    let handler = subscriber(input.clone(), Answers(converter))
+        .map_source(|_| source)
+        .reply()
+        .to(output.clone())
+        .build();
+    let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
+    let app = RustStream::new(AppInfo::new("answered", "0.0.0")).with_broker(
+        KafkaBroker::new([url.clone()]),
+        |b| {
+            b.include(handler)
+                .out_reply(publish)
+                .transform(EosReplies)
+                .max_attempts(nonzero!(3u32))
+                .build()
+        },
+    );
+
+    let mut ids: Vec<u64> = Vec::new();
+    let watch = read_outputs(&mut reader, 1, &mut ids);
+    App::run_until(app, watch).await.expect("run");
+
+    assert_eq!(ids, [2], "the neighbour has its one result");
+    assert_eq!(
+        seen.lock().expect("seen mutex poisoned")[&1],
+        ["", "1", "2"]
+    );
+    assert_fully_committed(&url, &group, &input, 1);
+    drop(reader);
+    broker.shutdown().await.expect("shutdown");
 }
 
 /// Runs the capped handler over `chunks` on one partition with `workers` and a dead letter, under

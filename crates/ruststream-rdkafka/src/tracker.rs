@@ -10,9 +10,12 @@
 //! position correct under concurrent handler lanes. librdkafka's auto-commit flushes the
 //! stored position in the background and once more when the consumer closes.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fmt;
+use std::convert::Infallible;
+use std::fmt::{self, Display};
 use std::mem;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,7 +32,7 @@ use ruststream::Str;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::attention::Attention;
 use crate::eos::{PipelineInner, PipelineLink};
@@ -37,6 +40,7 @@ use crate::error::KafkaError;
 use crate::pulse::DEFAULT_MAX_POLL_INTERVAL;
 use crate::seek::{self, KafkaPosition};
 use crate::startup::Startup;
+use crate::subscription::GroupSettings;
 
 /// Which partition's bookkeeping a delivery settles into, and which read position it belongs to.
 ///
@@ -102,7 +106,7 @@ impl ReadPosition {
     }
 }
 
-impl fmt::Display for ReadPosition {
+impl Display for ReadPosition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -349,12 +353,51 @@ pub(crate) enum Refused {
 }
 
 /// The refused publishes of the deliveries of `lowest..=highest` pulled in `generation`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RefusedPublish {
     generation: u64,
     lowest: i64,
     highest: i64,
     cause: Refused,
+    /// What the publish that failed on its own said, where a record can be dropped over it.
+    error: Option<Arc<str>>,
+}
+
+/// A record dropped at the cap because the delivery that spent its last attempt was
+/// acknowledged, so that the error is logged once the partitions are unlocked.
+struct Spent {
+    topic: Str,
+    partition: i32,
+    offset: i64,
+    attempts: u64,
+    error: Option<Arc<str>>,
+}
+
+impl Spent {
+    fn report(&self, dead_letter: Option<&str>) {
+        let message = dead_letter.map_or_else(
+            || {
+                "a record is dropped: its publish failed at its last attempt and it was \
+                acknowledged"
+                    .to_owned()
+            },
+            |topic| {
+                format!(
+                    "a record is dropped and was NOT sent to the dead letter {topic}: its \
+                     publish failed at its last attempt and it was acknowledged"
+                )
+            },
+        );
+        error!(
+            target: "ruststream_rdkafka",
+            topic = %self.topic,
+            partition = self.partition,
+            offset = self.offset,
+            attempts = self.attempts,
+            cause = self.error.as_deref().unwrap_or("not recorded"),
+            "{message}",
+        );
+    }
 }
 
 /// The rejection of one delivery, kept for the copy the runtime publishes of it.
@@ -438,11 +481,11 @@ struct PartitionState {
     /// The lowest offset whose publish failed before any transaction could abort for it. The
     /// partition is taken back to be read again once no window is open.
     lost: Option<i64>,
-    /// The retry count of each record answered with `retry()` under `Commit::Transactional`, by
-    /// offset. It outlives an aborted window and its replay, and goes with the committed offset,
-    /// a seek or a revoke.
+    /// The retry count of each record answered with `retry()` under `Commit::Transactional`, or
+    /// acknowledged after its own publish failed, by offset. It outlives an aborted window and its
+    /// replay, and goes with the committed offset, a seek or a revoke.
     attempts: BTreeMap<i64, u64>,
-    /// The refused publishes of the deliveries at or past the committed offset. A `retry()`
+    /// The refused publishes of the deliveries at or past the committed offset. A settlement
     /// takes its delivery out of them; the rest go with that offset, a seek or a revoke.
     refused: Vec<RefusedPublish>,
     /// The offsets every later replay passes over: a delivery of theirs gave the record up, or
@@ -500,9 +543,14 @@ impl PartitionState {
 
     /// Takes `offset`, pulled in `generation`, out of the notes of refused publishes, shortening
     /// or splitting a batch's range around it, and says why they refused it, if they did (see
-    /// [`Refused`] for which of several counts).
-    fn take_refused(&mut self, generation: u64, offset: i64) -> Option<Refused> {
+    /// [`Refused`] for which of several counts), with the error of the publish where it was kept.
+    fn take_refused(
+        &mut self,
+        generation: u64,
+        offset: i64,
+    ) -> Option<(Refused, Option<Arc<str>>)> {
         let mut cause = None;
+        let mut error = None;
         let mut index = 0;
         while index < self.refused.len() {
             let note = &mut self.refused[index];
@@ -511,6 +559,9 @@ impl PartitionState {
                 continue;
             }
             cause = cause.max(Some(note.cause));
+            if note.error.is_some() {
+                error.clone_from(&note.error);
+            }
             match (note.lowest == offset, note.highest == offset) {
                 (true, true) => {
                     self.refused.swap_remove(index);
@@ -521,7 +572,7 @@ impl PartitionState {
                 (false, false) => {
                     let above = RefusedPublish {
                         lowest: offset + 1,
-                        ..*note
+                        ..note.clone()
                     };
                     note.highest = offset - 1;
                     self.refused.push(above);
@@ -529,7 +580,7 @@ impl PartitionState {
             }
             index += 1;
         }
-        cause
+        cause.map(|cause| (cause, error))
     }
 
     /// The lowest offset nothing may be committed at or past.
@@ -556,6 +607,8 @@ pub(crate) struct CommitTracker {
     id: TrackerId,
     /// The topic the subscription's rejected records are sent to, where it declares one.
     dead_letter: OnceLock<Box<str>>,
+    /// The attempts the subscription gives a record, where it declares a cap.
+    max_attempts: OnceLock<NonZeroU32>,
     /// Whether a dead letter of the subscription has been warned of as leaving past its care.
     bypassed: AtomicBool,
     /// How long publishes may wait for dead letters while the stream hands nothing out.
@@ -690,7 +743,9 @@ impl CommitTracker {
         let state = &mut partitions.states[slot.index()];
         // A handler that drops a record no transaction opened for gives it up all the same.
         let gave_up = !state.refused.is_empty()
-            && state.take_refused(slot.generation, offset) >= Some(Refused::Unopened);
+            && state
+                .take_refused(slot.generation, offset)
+                .is_some_and(|(cause, _)| cause >= Refused::Unopened);
         let rejection = Rejection {
             gave_up,
             superseded: slot.generation < state.generation,
@@ -710,6 +765,20 @@ impl CommitTracker {
         // A tracker serves one subscription, so nothing has named it before.
         if let Some(topic) = topic.into() {
             let _ = self.dead_letter.set(topic.into());
+        }
+    }
+
+    /// Keeps what the registration declared that the tracker acts on.
+    pub(crate) fn declare_retry(&self, settings: &GroupSettings) {
+        self.declare_dead_letter(settings.dead_letter.as_deref());
+        self.declare_cap(settings.max_attempts);
+    }
+
+    /// Keeps the attempts the subscription gives a record.
+    pub(crate) fn declare_cap(&self, max_attempts: Option<NonZeroU32>) {
+        // As above, nothing has named it before.
+        if let Some(cap) = max_attempts {
+            let _ = self.max_attempts.set(cap);
         }
     }
 
@@ -817,6 +886,34 @@ impl CommitTracker {
         highest: i64,
         cause: Refused,
     ) {
+        self.note(index, generation, (lowest, highest), cause, None);
+    }
+
+    /// [`note_refused`](Self::note_refused) for a publish that failed on its own with `error`,
+    /// which is kept where the subscription has a cap a record can be dropped at.
+    pub(crate) fn note_own_failure(
+        &self,
+        index: usize,
+        generation: u64,
+        lowest: i64,
+        highest: i64,
+        error: &dyn Display,
+    ) {
+        let error = self
+            .max_attempts
+            .get()
+            .map(|_| Arc::from(error.to_string()));
+        self.note(index, generation, (lowest, highest), Refused::Own, error);
+    }
+
+    fn note(
+        &self,
+        index: usize,
+        generation: u64,
+        (lowest, highest): (i64, i64),
+        cause: Refused,
+        error: Option<Arc<str>>,
+    ) {
         let mut partitions = self
             .partitions
             .lock()
@@ -826,12 +923,16 @@ impl CommitTracker {
             note.generation == generation && note.lowest == lowest && note.highest == highest
         });
         match same {
-            Some(note) => note.cause = note.cause.max(cause),
+            Some(note) => {
+                note.cause = note.cause.max(cause);
+                note.error = error.or_else(|| note.error.take());
+            }
             None => notes.push(RefusedPublish {
                 generation,
                 lowest,
                 highest,
                 cause,
+                error,
             }),
         }
         drop(partitions);
@@ -857,7 +958,7 @@ impl CommitTracker {
         if !state.refused.is_empty()
             && state
                 .take_refused(slot.generation, offset)
-                .is_some_and(|cause| cause != Refused::Own)
+                .is_some_and(|(cause, _)| cause != Refused::Own)
         {
             return state.attempts.get(&offset).copied();
         }
@@ -1382,7 +1483,79 @@ impl CommitTracker {
             .lock()
             .expect("commit tracker mutex poisoned");
         // A slot is only ever handed out by `delivered`, and the list it indexes never shrinks.
+        self.settle_in_state(&mut partitions.states[slot.index()], slot, offset, store)
+    }
+
+    /// [`settle_with`](Self::settle_with) under `Commit::Transactional`, where an
+    /// acknowledgement that follows a publish of the delivery's own failure is an attempt of the
+    /// record, the one `attempt` names. The last attempt the cap allows drops the record.
+    // The guard spans the count and the settlement: no replay is pulled between them.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(crate) fn settle_published(
+        &self,
+        slot: PartitionSlot,
+        offset: i64,
+        attempt: impl FnOnce() -> u64,
+    ) {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
         let state = &mut partitions.states[slot.index()];
+        let spent = if state.refused.is_empty() {
+            None
+        } else {
+            self.count_acked(state, slot, offset, attempt)
+        };
+        let settled: Result<(), Infallible> =
+            self.settle_in_state(state, slot, offset, |_position, _target| Ok(()));
+        settled.expect("no-op store cannot fail");
+        drop(partitions);
+        if let Some(spent) = spent {
+            spent.report(self.dead_letter.get().map(|topic| &**topic));
+        }
+    }
+
+    /// Counts the delivery of `offset` being acknowledged, where a publish of it failed on its
+    /// own, and gives its record up where that spent the last attempt.
+    fn count_acked(
+        &self,
+        state: &mut PartitionState,
+        slot: PartitionSlot,
+        offset: i64,
+        attempt: impl FnOnce() -> u64,
+    ) -> Option<Spent> {
+        let (cause, error) = state.take_refused(slot.generation, offset)?;
+        if cause != Refused::Own || slot.generation < state.repositioned_at {
+            return None;
+        }
+        let kept = state.attempts.entry(offset).or_default();
+        *kept = attempt().max(*kept);
+        let attempts = *kept;
+        if attempts < u64::from(self.max_attempts.get()?.get()) {
+            return None;
+        }
+        let Entry::Vacant(mark) = state.given_up.entry(offset) else {
+            return None;
+        };
+        mark.insert(GivenUp::Unlettered);
+        Some(Spent {
+            topic: state.topic.clone(),
+            partition: state.partition,
+            offset,
+            attempts,
+            error,
+        })
+    }
+
+    #[allow(clippy::significant_drop_tightening)]
+    fn settle_in_state<E>(
+        &self,
+        state: &mut PartitionState,
+        slot: PartitionSlot,
+        offset: i64,
+        store: impl FnOnce(i64, StoreTarget<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         if state.generation != slot.generation {
             // The delivery was pulled before a reposition: its offset says nothing about the
             // position the subscription reads from now, so settling it must not move anything.
@@ -2761,5 +2934,51 @@ mod tests {
         let again = self::slot(&tracker, "t", 0);
         commit(&tracker, 0, again);
         assert_eq!(tracker.claim_letter(slot, 0), Letter::Superseded);
+    }
+
+    /// The attempt a delivery of `offset` acknowledged now leaves its record at.
+    fn acknowledged(tracker: &CommitTracker, slot: PartitionSlot, attempt: u64) -> u64 {
+        tracker.settle_published(slot, 0, || attempt);
+        tracker.count_retry(slot, 0, 0).expect("a count is kept")
+    }
+
+    #[test]
+    fn an_acknowledgement_counts_its_own_failed_publish_alone() {
+        for (cause, count) in [
+            (Refused::Superseded, 0),
+            (Refused::Unopened, 0),
+            (Refused::Own, 2),
+        ] {
+            let tracker = CommitTracker::default();
+            let slot = tracker.delivered(&topic(), 0, 0);
+            tracker.note_refused(0, 0, 0, 0, cause);
+            assert_eq!(acknowledged(&tracker, slot, 2), count, "{cause:?}");
+            assert!(!tracker.given_up(slot, 0), "no cap is declared");
+        }
+    }
+
+    #[test]
+    fn the_last_attempt_gives_the_record_up_at_the_answer() {
+        let tracker = CommitTracker::default();
+        tracker.declare_cap(NonZeroU32::new(2));
+        let slot = tracker.delivered(&topic(), 0, 0);
+        tracker.note_own_failure(0, 0, 0, 0, &"too large");
+        tracker.settle_published(slot, 0, || 1);
+        assert!(!tracker.given_up(slot, 0), "an attempt is left");
+        let again = tracker.delivered(&topic(), 0, 0);
+        tracker.note_own_failure(0, 0, 0, 0, &"too large");
+        tracker.settle_published(again, 0, || 2);
+        assert!(tracker.given_up(again, 0));
+    }
+
+    #[test]
+    fn a_failed_publish_of_a_delivery_behind_a_seek_counts_nothing() {
+        let tracker = CommitTracker::default();
+        tracker.declare_cap(NonZeroU32::new(1));
+        let slot = tracker.delivered(&topic(), 0, 0);
+        tracker.reposition(&topic(), 0);
+        tracker.note_own_failure(0, 0, 0, 0, &"too large");
+        tracker.settle_published(slot, 0, || 1);
+        assert!(!tracker.given_up(slot, 0));
     }
 }

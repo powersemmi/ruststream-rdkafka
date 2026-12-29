@@ -1024,8 +1024,8 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// it waits until every delivery that published into it has settled (the shared watermark
 /// reached the enrolled offsets), adds the settled source positions and their group metadata to
 /// the transaction, and commits. On any failure - a failed publish, a settle stall (a handler
-/// that has not finished when nine tenths of the transaction's time have passed), a rebalance revoking an enrolled
-/// partition, a commit error - the window aborts and the consumers seek back, so the whole
+/// that has not finished when nine tenths of the transaction's time have passed), a rebalance
+/// revoking an enrolled partition, a commit error - the window aborts and the consumers seek back, so the whole
 /// window redelivers and republishes into a fresh transaction; committed output still never
 /// duplicates.
 ///
@@ -1049,14 +1049,23 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A handler that answers `retry()` gets its delivery again at once. When the delivery had
 /// published into the open window, the window aborts and is delivered again whole. When it had
 /// published nothing, it alone comes back, and a window holding later records of its partition
-/// stays open until it settles, for up to nine tenths of the transaction timeout: the partition's committed
-/// position never passes it.
+/// stays open until it settles, for up to nine tenths of the transaction timeout: the
+/// partition's committed position never passes it.
 ///
 /// A result published from a batch commits together with the offsets of the whole batch, and an
 /// aborted window delivers the whole batch again.
 ///
 /// A delivery dropped with `drop()` after its own publish failed is the exception to both: every
 /// later replay passes over it, and its offset is committed with no result.
+///
+/// A delivery acknowledged after its own publish failed comes back with the window, and that was
+/// an attempt of its record, as a `retry()` is. A reply is acknowledged so, and so is a handler
+/// that answers `ack()` to a refused publish of a slot. At the last attempt `max_attempts(..)`
+/// allows, the record is dropped with an error in the log and no dead letter, whatever the
+/// handler meant by the `ack()`: a result published "best effort" is lost with its input. A
+/// batch's publish is every record's of the batch, so they all count it. A publish refused only
+/// because another record's failure aborted the window counts for nothing. To have such a record
+/// reach its dead letter, answer `retry()` to the refused publish.
 ///
 /// A handler still running when its window aborts is running for a record that is delivered
 /// again. What it publishes from then on under a position taken from its delivery is refused,
@@ -1465,6 +1474,30 @@ impl EosPipeline {
         };
         if let Some(tracker) = self.tracker_of(read.partition()) {
             note_refused(&tracker, source, cause);
+        }
+    }
+
+    /// [`note_failed`](Self::note_failed) for a publish that failed on its own with `error`.
+    fn note_own_failure(&self, source: &RecordPosition, error: &KafkaError) {
+        let Some(read) = source.read() else {
+            return;
+        };
+        if let Some(tracker) = self.tracker_of(read.partition()) {
+            if let Some(parts) = source.batch() {
+                for part in parts {
+                    tracker.note_own_failure(
+                        part.index(),
+                        part.generation(),
+                        part.lowest,
+                        part.highest,
+                        error,
+                    );
+                }
+            } else {
+                let offset = source.offset();
+                let index = read.partition().1;
+                tracker.note_own_failure(index, read.generation(), offset, offset, error);
+            }
         }
     }
 
@@ -2525,6 +2558,10 @@ fn decode_source(value: &str) -> Option<RecordPosition> {
 /// making the publishing-handler form exactly-once end to end - the handler just returns the
 /// value. The chain takes the codec the same way, with a `.codec(..)` step.
 ///
+/// A reply the cluster does not take, one too large for example, is acknowledged too, and the
+/// record is read again. That counts as an attempt: at the cap of `max_attempts(..)` the record
+/// is dropped with an error in the log, and no dead letter is sent (see [`EosPipeline`]).
+///
 /// Write both: the transform on the mount, and
 /// [`Commit::Transactional`](crate::Commit::Transactional) with the pipeline's id on the
 /// subscription. A delivery is acknowledged although its reply was not published, so where one
@@ -2666,7 +2703,8 @@ impl Publisher for EosPipeline {
     /// Returns [`KafkaError::InvalidOptions`] when the options name no source, or a position built
     /// by hand for a partition that none of the pipeline's subscriptions, or several of them, has
     /// delivered from, or that is read in batches, or a delivery of a subscription that has stopped
-    /// or does not name this pipeline's id in [`Commit::Transactional`](crate::Commit::Transactional),
+    /// or does not name this pipeline's id in
+    /// [`Commit::Transactional`](crate::Commit::Transactional),
     /// [`KafkaError::Closed`] once the broker has shut down, and [`KafkaError::Publish`] when
     /// opening the transaction or producing the record fails, or when the delivery's window
     /// aborted and its record is being delivered again. The right response to a failed publish is
@@ -2728,8 +2766,10 @@ impl Publisher for EosPipeline {
         if let Err(refused) = &sent {
             // Ahead of `admitted`, whose drop fails the window and wakes it: what is read here
             // is what had failed it before this publish ended.
-            let cause = admitted.cause_of(refused.error());
-            self.note_failed(source, cause);
+            match admitted.cause_of(refused.error()) {
+                Refused::Own => self.note_own_failure(source, refused.error()),
+                cause => self.note_failed(source, cause),
+            }
             admitted.failed = true;
         }
         sent

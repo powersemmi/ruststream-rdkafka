@@ -1,6 +1,5 @@
 //! The delivery type yielded by [`KafkaSubscriber`](crate::KafkaSubscriber).
 
-use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, ready};
 use std::io::Write as _;
@@ -373,12 +372,10 @@ impl KafkaMessage {
                 })
                 .map_err(|err| AckError::Broker(Box::new(err))),
             Settlement::Transactional { slot, .. } => {
-                let infallible: Result<(), Infallible> = self.record.shared().tracker.settle_with(
-                    *slot,
-                    self.offset,
-                    |_position, _target| Ok(()),
-                );
-                infallible.expect("no-op store cannot fail");
+                self.record
+                    .shared()
+                    .tracker
+                    .settle_published(*slot, self.offset, || self.retry_count() + 1);
                 Ok(())
             }
         }

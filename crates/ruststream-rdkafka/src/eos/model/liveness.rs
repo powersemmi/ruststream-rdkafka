@@ -1,8 +1,7 @@
 //! The partition goes on: with any number of records that always fail and are given up, every
 //! committed offset reaches the end of its records, with nothing repaired on the way.
 //!
-//! Left out: a record that fails for ever and is acknowledged, which goes round until
-//! powersemmi/ruststream#931, and a `retry()` with no cap, which is the service's own wish.
+//! Left out: a `retry()` with no cap, which is the service's own wish.
 
 use proptest::array::{uniform2, uniform6};
 
@@ -17,6 +16,8 @@ pub(super) enum Fate {
     Drop,
     /// Its publish fails, and it answers `retry()` up to the cap.
     Cap,
+    /// Its publish fails, and it acknowledges all the same.
+    Ack,
 }
 
 /// The fates of the records of one subscription, and what it declares for the ones at the cap.
@@ -57,7 +58,8 @@ impl Standing {
         notes: &Shared,
     ) {
         match self.fate(input) {
-            Fate::Good if outcome.published => record.ack().await.expect("ack"),
+            Fate::Good if outcome.published => acknowledge(record, input, outcome, notes).await,
+            Fate::Ack => acknowledge(record, input, outcome, notes).await,
             Fate::Drop => {
                 if outcome.failed {
                     note_given_up(&record, input, notes);
@@ -102,7 +104,14 @@ async fn goes_on(letter: bool, fates: [[Fate; 6]; 2]) -> Result<(), String> {
 
 #[test]
 fn a_partition_reaches_its_end_whatever_records_are_given_up() {
-    let fate = || prop_oneof![Just(Fate::Good), Just(Fate::Drop), Just(Fate::Cap)];
+    let fate = || {
+        prop_oneof![
+            Just(Fate::Good),
+            Just(Fate::Drop),
+            Just(Fate::Cap),
+            Just(Fate::Ack)
+        ]
+    };
     let cases = env::var("KAFKA_EOS_MODEL_CASES")
         .ok()
         .and_then(|cases| cases.parse().ok())
