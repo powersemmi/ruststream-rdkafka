@@ -1771,7 +1771,9 @@ impl<'a> Admitted<'a> {
 impl Admitted<'_> {
     /// Fails the window for the publish admitted here, which ended with `error`, and says why it
     /// did: superseded where the window's transaction was ended under it, and the window had
-    /// failed already or is gone, so the failure is not this publish's own.
+    /// failed already or is gone, so the failure is not this publish's own. A producer that died,
+    /// fenced by another instance for example, refuses any record, so that is no record's own
+    /// failure either.
     ///
     /// The client purges the neighbours of a record in the breath it refuses it in, so theirs may
     /// be heard of first: such a publish waits [`CULPRIT_WAIT`] for one that failed on its own.
@@ -1785,13 +1787,14 @@ impl Admitted<'_> {
         let mut waited = !ended;
         loop {
             let moved = self.inner.phase_changed.notified();
+            let dead = self.inner.publisher.producer_failed();
             {
                 let mut window = self.inner.window.lock().expect("window mutex poisoned");
                 let gone = window.epoch != self.epoch;
                 if ended && (gone || window.failed.is_some()) {
                     return Refused::Superseded;
                 }
-                if waited {
+                if waited || dead {
                     // Under the lock of the look above, so one purged publish answers and no
                     // second.
                     if !gone {
@@ -1799,7 +1802,12 @@ impl Admitted<'_> {
                     }
                     drop(window);
                     self.inner.phase_changed.notify_waiters();
-                    return Refused::Own;
+                    // A window that is gone may have had another producer than the one asked.
+                    return if dead && !gone {
+                        Refused::Superseded
+                    } else {
+                        Refused::Own
+                    };
                 }
             }
             waited = timeout_at(deadline, moved).await.is_err();
@@ -5519,6 +5527,82 @@ mod tests {
         let mut expected = vec![Some(1); NEIGHBOURS + 1];
         expected[0] = Some(2);
         assert_eq!(attempts, expected);
+    }
+
+    /// Another instance takes the transactional id over: the record whose publish finds that out,
+    /// by a purge as its partition joins the transaction or by the cluster's refusal, has spent no
+    /// attempt, and is read again.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fenced_producer_spends_no_attempt() {
+        for (request, answer, to) in [
+            (
+                RDKafkaApiKey::AddPartitionsToTxn,
+                RDKafkaRespErr::RD_KAFKA_RESP_ERR_PRODUCER_FENCED,
+                "late",
+            ),
+            (
+                RDKafkaApiKey::Produce,
+                RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH,
+                "out",
+            ),
+        ] {
+            let cluster = MockCluster::new(1).expect("mock cluster");
+            for topic in ["in", "out", "late"] {
+                cluster.create_topic(topic, 1, 1).expect("topic");
+            }
+            let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+                .connect()
+                .await
+                .expect("connect");
+            let pipeline = KafkaEosPublish::new("taken-over")
+                .commit_interval(Duration::from_secs(30))
+                .pair(&broker)
+                .await
+                .expect("pair");
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+            let mut subscriber = reading(&broker, "taken-over", "taken-over").await;
+            let delivery = delivery_of(&mut subscriber).await;
+            let options = EosOptions::default().source(delivery.record_position());
+            pipeline
+                .publish(OutgoingMessage::new("out", b"output"), Some(&options))
+                .await
+                .expect("publish into a window");
+            cluster.request_errors(request, &[answer]);
+            pipeline
+                .publish(OutgoingMessage::new(to, b"output"), Some(&options))
+                .await
+                .expect_err("the producer is fenced");
+            delivery.nack(true).await.expect("retry");
+            let again = delivery_of(&mut subscriber).await;
+            assert_eq!(again.redelivery_count(), Some(1), "{to}");
+        }
+    }
+
+    /// The in-process twin of the test above.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_producer_fenced_in_process_spends_no_attempt() {
+        let (broker, pipeline, mut subscriber, delivery) = one_delivery("taken-over").await;
+        let source = delivery.record_position();
+        publish_for(&pipeline, source.clone())
+            .await
+            .expect("publish into a window");
+        KafkaPublish::default()
+            .transactional_id("taken-over")
+            .pair(&broker)
+            .await
+            .expect("take the id over");
+        publish_for(&pipeline, source)
+            .await
+            .expect_err("the producer is fenced");
+        delivery.nack(true).await.expect("retry");
+        let again = read(&mut subscriber, 1).await;
+        assert_eq!(again[0].redelivery_count(), Some(1));
     }
 
     /// What an ended transaction answers is this publish's own only while the window it was

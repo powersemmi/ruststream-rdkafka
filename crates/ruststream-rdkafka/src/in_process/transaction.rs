@@ -68,6 +68,11 @@ impl Cluster {
         }
     }
 
+    /// Whether a later pairing, or the timeout of its transaction, fenced `producer`.
+    pub(crate) fn is_fenced(&self, producer: &ProducerId) -> bool {
+        self.lock().check_epoch(producer).is_err()
+    }
+
     /// Opens a transaction for `producer`.
     ///
     /// # Errors
