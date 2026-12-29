@@ -1054,6 +1054,9 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A result published from a batch commits together with the offsets of the whole batch, and an
 /// aborted window delivers the whole batch again.
 ///
+/// A delivery dropped with `drop()` after its own publish failed is the exception to both: the
+/// replay passes over it, and its offset is committed with no result.
+///
 /// A handler still running when its window aborts is running for a record that is delivered
 /// again. What it publishes from then on under a position taken from its delivery is refused,
 /// and how it settles moves no offset. Where the registration has `max_attempts(..)`, a dead
@@ -2661,6 +2664,8 @@ impl Publisher for EosPipeline {
     /// again: of a position built by hand, of a record that names no source, and of a delivery of a
     /// subscription that no pipeline commits. There the handler has to answer `retry()`, or the
     /// mount has to be put right.
+    /// A handler that answers `drop()` to a failed publish gives the record up: the replay passes
+    /// over it.
     /// [`KafkaError::TransactionOutcomeUnknown`] when the window before has not had its commit
     /// answered within the transaction's time.
     ///

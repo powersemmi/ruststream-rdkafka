@@ -341,6 +341,26 @@ impl KafkaMessage {
         }
     }
 
+    /// The generation of its partition this delivery was read in, and the current one.
+    #[cfg(test)]
+    pub(crate) fn generations(&self) -> (u64, u64) {
+        let Settlement::Transactional { slot, .. } = &self.settlement else {
+            panic!("a transactional delivery");
+        };
+        self.record.shared().tracker.generations(*slot)
+    }
+
+    /// Whether the record was given up (see [`CommitTracker::give_up`]) since this delivery
+    /// was read.
+    pub(crate) fn given_up(&self) -> bool {
+        match &self.settlement {
+            Settlement::Transactional { slot, .. } => {
+                self.record.shared().tracker.given_up(*slot, self.offset)
+            }
+            Settlement::Advisory | Settlement::Tracked { .. } => false,
+        }
+    }
+
     pub(crate) fn settle(self) -> Result<(), AckError> {
         match &self.settlement {
             Settlement::Advisory => Ok(()),
@@ -422,8 +442,13 @@ impl Settle for KafkaMessage {
     /// committed position can move past it. `requeue = true` hands the delivery back to its
     /// subscription, which delivers it again; its offset stays unsettled until then. Under
     /// `Commit::Transactional` a delivery that published into the open window aborts it instead,
-    /// and the window's replay delivers it again. Under `Commit::Auto` `requeue = false` is an
-    /// advisory no-op and `requeue = true` is unsupported (see the type-level settlement mapping).
+    /// and the window's replay delivers it again. A delivery dropped with `requeue = false` after
+    /// its own publish failed is not delivered by that replay: it settles, and the window that
+    /// follows commits its offset. A later abort of the partition's window may deliver it once
+    /// more. With several unkeyed workers that replay may reach a free worker before the first
+    /// handler has answered, so the record may run up to once per worker. Under `Commit::Auto`
+    /// `requeue = false` is an advisory no-op and `requeue = true` is unsupported (see the
+    /// type-level settlement mapping).
     ///
     /// Kafka counts no deliveries of its own, so a registration that caps its attempts with
     /// `max_attempts(..)` gets the framework's count instead: the runtime republishes the
@@ -456,6 +481,12 @@ impl Settle for KafkaMessage {
                 let slot = *slot;
                 eos::retry(self, slot);
                 Ok(())
+            }
+            // Dropped after its own publish failed: the aborting window reads it again, and the
+            // replay passes over it.
+            (false, Settlement::Transactional { slot, .. }) => {
+                self.record.shared().tracker.give_up(*slot, self.offset);
+                self.settle()
             }
             (false, _) => self.settle(),
         })

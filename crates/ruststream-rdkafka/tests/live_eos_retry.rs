@@ -70,11 +70,27 @@ struct Chunk {
     /// How many tries after the ones that fail before publishing ask to be retried a second
     /// later, with nothing published.
     delayed: u32,
+    /// The output of this chunk is too large to publish, so its publish is refused every time.
+    unpublishable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Outgoing)]
 struct Converted {
     id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pad: String,
+}
+
+impl Converted {
+    fn of(chunk: &Chunk) -> Self {
+        let pad = if chunk.unpublishable {
+            // Past `message.max.bytes`, so the publish fails.
+            "x".repeat(2_000_000)
+        } else {
+            String::new()
+        };
+        Self { id: chunk.id, pad }
+    }
 }
 
 #[derive(OutSlot)]
@@ -123,13 +139,17 @@ async fn convert(
         return HandlerOutcome::retry();
     }
     let sent = conversions
-        .message(&Converted { id: chunk.id })
+        .message(&Converted::of(chunk))
         .to(ctx.state().output.as_str())
         .source(position)
         .publish()
         .await;
     if sent.is_err() {
-        return HandlerOutcome::retry();
+        return if chunk.unpublishable {
+            HandlerOutcome::drop()
+        } else {
+            HandlerOutcome::retry()
+        };
     }
     if earlier < chunk.fails_before_publish + chunk.fails_after_publish {
         return HandlerOutcome::retry();
@@ -159,7 +179,7 @@ async fn capped(
         return HandlerOutcome::retry_after(Duration::from_secs(1));
     }
     let sent = conversions
-        .message(&Converted { id: chunk.id })
+        .message(&Converted::of(chunk))
         .to(ctx.state().output.as_str())
         .source(position)
         .publish()
@@ -182,7 +202,7 @@ async fn capped_batch(
     for chunk in chunks {
         first |= ctx.state().next(chunk.id) == 0;
         let sent = conversions
-            .message(&Converted { id: chunk.id })
+            .message(&Converted::of(chunk))
             .to(ctx.state().output.as_str())
             .source(position.clone())
             .publish()
@@ -205,8 +225,8 @@ struct Capped {
 }
 
 /// Runs the capped handler, or the batched one, over `chunks` seeded on one partition, under
-/// `max_attempts(3)`, until each has a committed output; then asserts that no output came twice
-/// and no input was left behind.
+/// `max_attempts(3)`, until each publishable one has a committed output; then asserts that no
+/// output came twice and no input was left behind.
 #[allow(clippy::future_not_send)]
 async fn convert_capped(url: &str, batched: bool, chunks: Vec<Chunk>) -> Capped {
     let (input, output) = (unique("cap-in"), unique("cap-out"));
@@ -269,12 +289,11 @@ async fn convert_capped(url: &str, batched: bool, chunks: Vec<Chunk>) -> Capped 
     };
 
     let mut ids: Vec<u64> = Vec::new();
-    let total = chunks.len();
-    let watch = read_outputs(&mut reader, total, &mut ids);
+    let mut expected = publishable(&chunks);
+    let watch = read_outputs(&mut reader, expected.len(), &mut ids);
     App::run_until(app, watch).await.expect("run");
 
     ids.sort_unstable();
-    let mut expected: Vec<u64> = chunks.iter().map(|chunk| chunk.id).collect();
     expected.sort_unstable();
     assert_eq!(ids, expected, "every output is committed exactly once");
     assert_fully_committed(url, &group, &input, 1);
@@ -286,6 +305,15 @@ async fn convert_capped(url: &str, batched: bool, chunks: Vec<Chunk>) -> Capped 
         seen,
         input_records,
     }
+}
+
+/// The ids of the chunks whose output can be published.
+fn publishable(chunks: &[Chunk]) -> Vec<u64> {
+    chunks
+        .iter()
+        .filter(|chunk| !chunk.unpublishable)
+        .map(|chunk| chunk.id)
+        .collect()
 }
 
 /// Where the single partition of `topic` ends.
@@ -312,7 +340,7 @@ where
             .await
             .expect("the stream does not end")
             .expect("the output is readable");
-        let Converted { id } =
+        let Converted { id, .. } =
             serde_json::from_slice(delivery.payload()).expect("an output decodes");
         delivery.ack().await.expect("ack the output");
         ids.push(id);
@@ -357,12 +385,18 @@ pub(crate) fn assert_fully_committed(url: &str, group: &str, topic: &str, partit
     }
 }
 
-/// Runs the converter over `chunks`, dealt out over `partitions`, until every one of them has a
-/// committed output; then asserts that no output came twice and no input was left behind.
+/// Runs the converter over `chunks`, dealt out over `partitions`, until every publishable one has
+/// a committed output; then asserts that no output came twice and no input was left behind.
+/// Returns how many times each chunk reached the handler.
 // A test drives the app on its own task; the app's cold path carries no Send.
 #[allow(clippy::future_not_send)]
-async fn convert_all(url: &str, workers: NonZeroUsize, partitions: i32, chunks: Vec<Chunk>) {
-    convert_within(url, DEADLINE, workers, partitions, chunks).await;
+async fn convert_all(
+    url: &str,
+    workers: NonZeroUsize,
+    partitions: i32,
+    chunks: Vec<Chunk>,
+) -> HashMap<u64, u32> {
+    convert_within(url, DEADLINE, workers, partitions, chunks).await
 }
 
 /// [`convert_all`] under a transaction of `transaction_time`.
@@ -373,7 +407,7 @@ async fn convert_within(
     workers: NonZeroUsize,
     partitions: i32,
     chunks: Vec<Chunk>,
-) {
+) -> HashMap<u64, u32> {
     let (input, output) = (unique("retry-in"), unique("retry-out"));
     let (group, pipeline) = (unique("retry-group"), unique("retry-pipeline"));
     create_topic(url, &input, partitions).await;
@@ -410,6 +444,7 @@ async fn convert_within(
         tries: Arc::default(),
         seen: Arc::default(),
     };
+    let tries = Arc::clone(&converter.tries);
     let source = KafkaTopic::new(&input)
         .group(&group)
         .start(StartOffset::Earliest)
@@ -426,17 +461,17 @@ async fn convert_within(
         });
 
     let mut ids: Vec<u64> = Vec::new();
-    let total = chunks.len();
-    let watch = read_outputs(&mut reader, total, &mut ids);
+    let mut expected = publishable(&chunks);
+    let watch = read_outputs(&mut reader, expected.len(), &mut ids);
     App::run_until(app, watch).await.expect("run");
 
     ids.sort_unstable();
-    let mut expected: Vec<u64> = chunks.iter().map(|chunk| chunk.id).collect();
     expected.sort_unstable();
     assert_eq!(ids, expected, "every output is committed exactly once");
     assert_fully_committed(url, &group, &input, partitions);
     drop(reader);
     broker.shutdown().await.expect("shutdown");
+    tries.lock().expect("tries mutex poisoned").clone()
 }
 
 /// Nothing follows the retried record on its topic, so only the retry itself can bring it back:
@@ -561,4 +596,49 @@ async fn a_retried_capped_batch_has_one_result_each() {
         .collect();
     let run = convert_capped(&url, true, chunks).await;
     assert_eq!(run.input_records, 8);
+}
+
+/// A record dropped after its publish was refused does not come back with the replay of its
+/// window: one call, no result, and the group's position passes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_record_whose_publish_was_refused_does_not_come_back() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunks = vec![
+        Chunk {
+            id: 1,
+            unpublishable: true,
+            ..Chunk::default()
+        },
+        Chunk {
+            id: 2,
+            ..Chunk::default()
+        },
+    ];
+    let tries = convert_all(&url, nonzero!(1), 1, chunks).await;
+    assert_eq!(tries[&1], 1);
+}
+
+/// At the cap with no dead letter, a record whose publish is refused every time is given up: three
+/// calls, no result, and the group's position passes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_past_the_cap_with_no_dead_letter_is_given_up() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let chunks = vec![
+        Chunk {
+            id: 1,
+            unpublishable: true,
+            ..Chunk::default()
+        },
+        Chunk {
+            id: 2,
+            ..Chunk::default()
+        },
+    ];
+    let run = convert_capped(&url, false, chunks).await;
+    assert_eq!(run.seen[&1], ["", "1", "2"]);
+    assert_eq!(run.input_records, 2);
 }
