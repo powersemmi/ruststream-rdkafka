@@ -57,11 +57,24 @@ const TOPIC_DEADLINE: Duration = Duration::from_secs(30);
 ///
 /// Panics when the cluster refuses the admin call, or does not show the topic in time.
 pub(crate) async fn create_topic(url: &str, topic: &str, partitions: i32) {
+    create_topic_with(url, topic, partitions, &[]).await;
+}
+
+/// [`create_topic`] with topic settings, by name and value.
+pub(crate) async fn create_topic_with(
+    url: &str,
+    topic: &str,
+    partitions: i32,
+    settings: &[(&str, &str)],
+) {
     let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
         .set("bootstrap.servers", url)
         .create()
         .expect("admin client");
-    let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
+    let mut new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
+    for (name, value) in settings {
+        new_topic = new_topic.set(name, value);
+    }
     let results = admin
         .create_topics([&new_topic], &AdminOptions::new())
         .await

@@ -18,6 +18,9 @@ pub(super) enum Fate {
     Cap,
     /// Its publish fails, and it acknowledges all the same.
     Ack,
+    /// The cluster takes no batch with its record, so the publishes in flight beside it are
+    /// refused too; it answers `retry()` up to the cap.
+    Oversized,
 }
 
 /// The fates of the records of one subscription, and what it declares for the ones at the cap.
@@ -41,7 +44,12 @@ impl Standing {
     /// Where a delivery of `inputs` publishes: a destination the cluster refuses, where one of
     /// them always fails.
     pub(super) fn destination(self, inputs: &[Input]) -> &'static str {
-        if inputs.iter().all(|&input| self.fate(input) == Fate::Good) {
+        if inputs
+            .iter()
+            .any(|&input| self.fate(input) == Fate::Oversized)
+        {
+            OVERSIZED
+        } else if inputs.iter().all(|&input| self.fate(input) == Fate::Good) {
             "out"
         } else {
             "no such topic"
@@ -68,7 +76,7 @@ impl Standing {
                 }
                 record.nack(false).await.expect("reject");
             }
-            Fate::Good | Fate::Cap => {
+            Fate::Good | Fate::Cap | Fate::Oversized => {
                 retry(pipelines, record, input, false, outcome, notes).await;
             }
         }
@@ -87,7 +95,16 @@ async fn goes_on(letter: bool, fates: [[Fate; 6]; 2]) -> Result<(), String> {
             sleep(Duration::from_millis(200)).await;
             world.check_offsets()?;
             if partitions().all(|(at, partition)| world.committed(at, partition) == RECORDS) {
-                return Ok(());
+                // What a batch refused in company left to do ends with its records' commit, with
+                // nothing published after it.
+                let inner = &world.pipelines.own.inner;
+                let mut window = inner.window.lock().expect("window mutex poisoned");
+                let owed = window
+                    .careful
+                    .is_on()
+                    .then(|| format!("{:?}", window.careful));
+                drop(window);
+                return owed.map_or(Ok(()), |owed| Err(format!("still careful: {owed}")));
             }
         }
         let stands = partitions()
@@ -111,7 +128,8 @@ fn a_partition_reaches_its_end_whatever_records_are_given_up() {
             Just(Fate::Good),
             Just(Fate::Drop),
             Just(Fate::Cap),
-            Just(Fate::Ack)
+            Just(Fate::Ack),
+            Just(Fate::Oversized)
         ]
     };
     let cases = env::var("KAFKA_EOS_MODEL_CASES")
@@ -136,5 +154,23 @@ fn a_partition_reaches_its_end_whatever_records_are_given_up() {
     });
     if let Err(failure) = outcome {
         panic!("{failure}");
+    }
+}
+
+/// Each partition's last record is one no batch is taken with, so nothing is published after it
+/// is given up: the pipeline is careful no longer once it is committed past, letter or not.
+#[test]
+fn a_quiet_partition_whose_last_record_is_refused_ends_the_careful_publishing() {
+    use Fate::{Good, Oversized};
+    let fates = [[Good, Good, Oversized, Good, Good, Oversized]; 2];
+    for letter in [true, false] {
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime");
+        if let Err(failure) = runtime.block_on(goes_on(letter, fates)) {
+            panic!("{failure}");
+        }
     }
 }

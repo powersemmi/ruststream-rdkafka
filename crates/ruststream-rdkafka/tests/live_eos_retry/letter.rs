@@ -27,7 +27,7 @@ const TRY: Duration = Duration::from_secs(4);
 /// What the crate logs from INFO up, each with the moment it was logged. The framework reports a
 /// failed dead letter as well, quoting the error of the crate, and would be counted beside it.
 #[derive(Clone, Default)]
-struct Log {
+pub(super) struct Log {
     lines: Arc<Mutex<Vec<(Instant, String)>>>,
     logged: Arc<Notify>,
 }
@@ -42,6 +42,17 @@ impl Log {
             .filter(|(_, line)| line.starts_with(level) && line.contains("dead letter"))
             .cloned()
             .collect()
+    }
+
+    /// How many warnings say a producer batch was refused.
+    pub(super) fn refused_batches(&self) -> usize {
+        let lines = self.lines.lock().expect("log mutex poisoned");
+        lines
+            .iter()
+            .filter(|(_, line)| {
+                line.starts_with("WARN") && line.contains("refused a producer batch")
+            })
+            .count()
     }
 
     /// Resolves once a line of `level` about a dead letter is logged.
@@ -123,7 +134,7 @@ impl LogSubscriber for Log {
 }
 
 /// Captures what this thread logs, which is all a current-thread runtime logs.
-fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
     let log = Log::default();
     // A second dispatcher keeps the interest of the callsites from being cached per thread.
     let _second = Dispatch::new(log.clone());
@@ -156,6 +167,8 @@ impl Run {
             output: self.output.clone(),
             tries: Arc::default(),
             seen: Arc::default(),
+            too_large: Arc::default(),
+            purged: Arc::default(),
         }
     }
 
