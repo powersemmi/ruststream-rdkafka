@@ -44,6 +44,7 @@ The copy is a new record at the end of the topic, so the records behind the refu
 
 [`retry`](api:ruststream::runtime::HandlerOutcome::retry) under a declared cap also becomes a copy, published at once.
 Without a cap it hands the record back to the subscription under [`Commit::Tracked`](../components/settlement/tracked.md), as [Commits and delivery guarantees](commits.md) shows.
+Under [exactly-once](exactly-once.md) `retry` brings the record itself back, with a cap or without one.
 
 ## The cap and the dead-letter topic
 

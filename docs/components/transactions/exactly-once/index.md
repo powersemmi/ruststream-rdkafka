@@ -34,9 +34,36 @@ A handler still running when its window aborts can no longer publish: its delive
 A `retry()` brings its delivery back at once.
 If the delivery had published into the open window, the window aborts and is delivered again whole.
 If it had published nothing, it comes back alone, and a window that holds later records of its partition waits for it, for up to nine tenths of [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout).
-`max_attempts(..)`, a dead letter and `retry_after` publish a copy outside the transaction, so a record that also comes back with an aborted window is processed twice; where that must not happen, a plain `retry()` without them makes no such copy.
+`retry_after` publishes a copy outside the transaction, so a result published before it is produced twice; [Retries](../../settlement/retries.md#under-exactly-once) has its limits.
 The calls about the window's transaction may wait 60 seconds by default, and [`transaction_timeout(Duration::from_secs(10))`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) also makes the coordinator abort that transaction after 10 seconds.
 The window's commit runs on the runtime the broker connected on, so a handler on a dedicated thread may open a window.
+
+## Attempts
+
+Mount with [`max_attempts(n)`](api:ruststream::runtime::RouterWith::max_attempts) and [`dead_letter(topic)`](../../settlement/dead-letters.md#under-exactly-once) to bound a record that keeps failing.
+The record's result is still committed exactly once.
+These answers count as an attempt:
+
+- `retry()`, the handler's own, or one that answers a publish which failed;
+- `ack()` after the delivery's own publish failed, which is how a [reply](./eos-replies.md#a-reply-the-cluster-never-takes) is settled;
+- [`retry_after`](../../settlement/retries.md#under-exactly-once), whose copy carries the number.
+
+A publish refused only because another record's failure aborted the window counts for nothing, and neither does one that no transaction took.
+The count is kept by the service, so a restart starts it over.
+
+`drop()` after the delivery's own publish failed gives the record up: it is not delivered again.
+With several workers and no key lanes it may still run up to once per worker.
+
+## An outage
+
+While no transaction opens, the log names the pipeline and the cause at error level, again once a minute and at once when the cause changes.
+It says at info level when one opens again.
+These lines come from the tries to open a window, so a subscription with nothing to handle is silent.
+No record spends an attempt on an outage, and it comes back until a window opens.
+
+A `retry()` on a record's last attempt still sends it to the dead letter, though the record is not at fault.
+With `max_attempts(1)`, or with a dead letter and no cap, that is every `retry()`.
+If the cluster does not take the dead letter either, the record is lost, with an error in the log.
 
 ## Shutdown and a killed process
 

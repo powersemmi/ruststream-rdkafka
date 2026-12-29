@@ -21,6 +21,8 @@ Kafka 不结算单条消息。
 | [`Tracked`](api:ruststream_rdkafka::Commit::Tracked) | 结算该偏移量 | 结算该偏移量 | 记录会回来 | 每条未结算的记录都被重新读取 |
 | [`Transactional`](api:ruststream_rdkafka::Commit::Transactional) | 结算该偏移量，随流水线的事务一起提交 | 与 `ack` 相同 | 记录会回来，它发布过的那个打开的窗口也随之重新处理 | 打开的窗口被重新读取 |
 
+在 `Transactional` 下，投递自身的发布失败之后两者不同：`ack` 让记录回来，`drop` 则放弃它，见 [Attempts](../components/transactions/exactly-once/index.md#attempts)。
+
 示例是一个付款服务：付款不能丢，页面浏览可以丢。
 [事务与精确一次](exactly-once.md)讲解第三种模式。
 

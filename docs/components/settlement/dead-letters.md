@@ -18,6 +18,25 @@ The record keeps its payload, its headers and its record key.
 A cap without a dead-letter topic rejects the spent delivery, which settles its offset, and a warning names the subscription.
 The dead-letter topic is the service's own infrastructure, an ordinary topic: a subscription of the same service, or of another one, reads it.
 
+## Under exactly-once
+
+A dead letter of a [`Commit::Transactional`](../transactions/exactly-once/index.md) subscription leaves outside the transaction.
+It is delivered at least once: a second one is possible after a crash, a seek or a rebalance that moves the partition.
+A handler that published a result and then answers `retry()` at the cap gets both, the result and the dead letter.
+Nothing has to be added to the mount for this.
+
+The cluster gets up to three tries, and one where the refusal is final, a topic that does not exist for example.
+A dead letter the cluster never takes is lost, with an error in the log.
+
+Workers wait for dead letters for at most half of the subscription's `max.poll.interval.ms`, 150 seconds at the default, a whole batch together.
+The handler's own time comes out of the same interval, so raise it where a handler works on one record for longer than half of it.
+When the wait runs out, the client goes on with the try it has, for up to `message.timeout.ms`.
+The runtime is told of an error then, so `.error` may run for a letter that still arrives.
+The log names the dead-letter topic and says that the client goes on with the letter; how it ends is logged too.
+
+With `.out_retry(..)` bound to a transactional publisher that has a transaction open, the dead letter and the `retry_after` copy join that transaction instead.
+The crate warns once; bind `Publish::default()`, or leave the slot unbound.
+
 ## Example
 
 <Tabs groupId="api">

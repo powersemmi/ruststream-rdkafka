@@ -1031,9 +1031,9 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// reached the enrolled offsets), adds the settled source positions and their group metadata to
 /// the transaction, and commits. On any failure - a failed publish, a settle stall (a handler
 /// that has not finished when nine tenths of the transaction's time have passed), a rebalance
-/// revoking an enrolled partition, a commit error - the window aborts and the consumers seek back, so the whole
-/// window redelivers and republishes into a fresh transaction; committed output still never
-/// duplicates.
+/// revoking an enrolled partition, a commit error - the window aborts and the consumers seek back,
+/// so the whole window redelivers and republishes into a fresh transaction; committed output still
+/// never duplicates.
 ///
 /// A commit that was sent and not answered has not failed: the window waits for the answer, and
 /// neither aborts nor seeks back until it knows it. Closing the broker ends the wait.
