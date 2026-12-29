@@ -42,8 +42,10 @@ use tokio::time::timeout;
 use crate::live;
 
 pub(crate) const RECORDS: u64 = 3;
-/// How long the output is watched after the proxy let the commit go and the last record came.
-const QUIET: Duration = Duration::from_secs(8);
+/// How long the output is watched once the fault is over and the input is committed to its end,
+/// for a result that comes twice or a replay that is still owed. A producer's replacement, a seek
+/// back and a window take well under this; a double that came later would be missed.
+const QUIET: Duration = Duration::from_secs(3);
 /// How long the unanswered question is watched.
 const MUTED: Duration = Duration::from_secs(4);
 /// How long a run may take at most.
@@ -480,7 +482,7 @@ pub(crate) async fn create_topic(url: &str, topic: &str) {
 /// When a run is stopped.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Until {
-    /// The fault is over and no output has come for [`QUIET`].
+    /// The fault is over, the input is committed to its end and no output has come for [`QUIET`].
     Quiet,
     /// The proxy holds a commit it will not let go of soon.
     CommitHeld,
@@ -530,11 +532,13 @@ fn read_output(
     proxy: &Proxy,
     until: Until,
     delivered: &Mutex<Vec<u64>>,
+    committed_to_end: impl Fn() -> bool,
     on_first: impl FnOnce(),
 ) -> (Vec<u64>, u64) {
     let mut on_first = Some(on_first);
     let mut ids = Vec::new();
     let mut muted_since = None;
+    let mut at_rest = false;
     let start = Instant::now();
     let mut last = Instant::now();
     while start.elapsed() < LIMIT {
@@ -548,8 +552,12 @@ fn read_output(
         {
             on_held();
         }
+        if until == Until::Quiet && !at_rest && proxy.over() && committed_to_end() {
+            at_rest = true;
+            last = Instant::now();
+        }
         let done = match until {
-            Until::Quiet => proxy.over() && last.elapsed() > QUIET,
+            Until::Quiet => at_rest && last.elapsed() > QUIET,
             Until::CommitHeld => proxy.commits.load(Ordering::SeqCst) > 0,
             Until::OffsetsMuted => muted_since.is_some_and(|at: Instant| at.elapsed() > MUTED),
             Until::HandlerWaits => delivered.lock().expect("deliveries").len() > 1,
@@ -601,6 +609,13 @@ pub(crate) fn committed_input(url: &str, group: &str, input: &str) -> Offset {
         .expect("committed offsets")
         .elements()[0]
         .offset()
+}
+
+/// Whether `group` has committed `input` up to `end`.
+fn committed_to_end(url: &str, group: &str, input: &str, end: u64) -> impl Fn() -> bool + use<> {
+    let (url, group, input) = (url.to_owned(), group.to_owned(), input.to_owned());
+    let end = Offset::Offset(i64::try_from(end).expect("few"));
+    move || committed_input(&url, &group, &input) == end
 }
 
 /// A `read_committed` reader of the whole of `output`, outside any group's progress.
@@ -685,6 +700,7 @@ async fn run(
     let mut offset_requests = 0;
     let mut stopped = Instant::now();
     let (cluster, inputs) = (url.to_owned(), input.clone());
+    let committed_to_end = committed_to_end(url, &group, &input, if one { 1 } else { RECORDS });
     let noted = Arc::clone(&delivered);
     let watch = async {
         let runtime = Handle::current();
@@ -703,10 +719,11 @@ async fn run(
                     .expect("seek back");
             }
         };
-        (ids, offset_requests) =
-            task::spawn_blocking(move || read_output(&reader, &proxy, until, &noted, on_first))
-                .await
-                .expect("reader task");
+        (ids, offset_requests) = task::spawn_blocking(move || {
+            read_output(&reader, &proxy, until, &noted, committed_to_end, on_first)
+        })
+        .await
+        .expect("reader task");
         stopped = Instant::now();
     };
     timeout(LIMIT, App::run_until(app, watch))

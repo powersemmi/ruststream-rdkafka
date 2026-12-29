@@ -32,6 +32,7 @@ use ruststream_rdkafka::{
     Commit, ConnectedKafkaBroker, EosOptions, EosPublishSteps as _, KafkaBroker, KafkaEosPublish,
     KafkaPublish, KafkaTopic, KafkaTransactionalPublisher, StartOffset,
 };
+use tokio::runtime;
 use tokio::sync::Notify;
 use tokio::task;
 use tokio::time::timeout;
@@ -41,15 +42,17 @@ use crate::live_eos_commit::{
     Chunk, Fault, Forwarded, Forwarding, Proxy, RECORDS, Script, committed_input, create_topic,
     forward, output_reader, seed, unique,
 };
-use crate::live_eos_retry::assert_fully_committed;
+use crate::live_eos_retry::{assert_fully_committed, await_fully_committed};
 
 /// The record written beside an open transaction: a `read_committed` reader gets to it only once
 /// that transaction is aborted.
 const MARKER: u64 = 999;
 /// How long the coordinator may take: the transaction's time and one of its passes.
 const ABORTS_WITHIN: Duration = Duration::from_secs(90);
-/// How long the output is watched once every result came, for one that comes twice.
-const QUIET: Duration = Duration::from_secs(8);
+/// How long the output is watched once every result came and the input is committed to its end,
+/// for one that comes twice. A producer's replacement, a seek back and a window take well under
+/// this; a double that came later would be missed.
+const QUIET: Duration = Duration::from_secs(3);
 
 /// The ids read from `reader` until `done` says they are all, or `limit` ends.
 fn read_until(
@@ -204,6 +207,8 @@ async fn pipeline_outlasting_its_transaction(url: &str, fault: Fault, script: Sc
     let reader = output_reader(url, &output);
     let mut ids = Vec::new();
     let (cluster, outputs) = (url.to_owned(), output.clone());
+    let (members, consumed) = (group.clone(), input.clone());
+    let rt = runtime::Handle::current();
     let watch = async {
         ids = task::spawn_blocking(move || {
             let mut ids = Vec::new();
@@ -221,6 +226,7 @@ async fn pipeline_outlasting_its_transaction(url: &str, fault: Fault, script: Sc
             );
             proxy.release();
             read_until(&reader, &mut ids, ABORTS_WITHIN, |ids| ids.len() > 3);
+            rt.block_on(await_fully_committed(&cluster, &members, &consumed, 1));
             read_until(&reader, &mut ids, QUIET, |_| false);
             ids
         })
@@ -337,6 +343,30 @@ fn every_partition_reader(url: &str, topic: &str) -> BaseConsumer {
     reader
 }
 
+/// Writes one record to each partition of `input`, its partition's number as its id.
+fn feed_keyed(url: &str, input: &str) {
+    let seeder: BaseProducer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .create()
+        .expect("seeder");
+    for id in 0..PARTITIONS {
+        let payload = serde_json::to_vec(&Chunk {
+            id: u64::try_from(id).expect("few"),
+        })
+        .expect("encode");
+        seeder
+            .send(
+                BaseRecord::to(input)
+                    .partition(id)
+                    .key(&format!("key-{id}"))
+                    .payload(&payload),
+            )
+            .map_err(|(err, _)| err)
+            .expect("seed");
+    }
+    seeder.flush(Duration::from_secs(10)).expect("seeded");
+}
+
 /// One partition breaks the shared transaction while the others publish: the window ends whole,
 /// the producer is replaced only after every publish of that window returned, and each record's
 /// result is committed once.
@@ -349,26 +379,7 @@ async fn a_pipeline_with_workers_replaces_its_producer_after_the_broken_window()
     let (group, pipeline) = (unique("shared-group"), unique("shared-pipeline"));
     create_topic_with(&url, &input, PARTITIONS).await;
     create_topic_with(&url, &output, PARTITIONS).await;
-    let seeder: BaseProducer = ClientConfig::new()
-        .set("bootstrap.servers", &url)
-        .create()
-        .expect("seeder");
-    for id in 0..PARTITIONS {
-        let payload = serde_json::to_vec(&Chunk {
-            id: u64::try_from(id).expect("few"),
-        })
-        .expect("encode");
-        seeder
-            .send(
-                BaseRecord::to(&input)
-                    .partition(id)
-                    .key(&format!("key-{id}"))
-                    .payload(&payload),
-            )
-            .map_err(|(err, _)| err)
-            .expect("seed");
-    }
-    seeder.flush(Duration::from_secs(10)).expect("seeded");
+    feed_keyed(&url, &input);
 
     let (proxy, address) = Proxy::start(
         &url,
@@ -419,9 +430,14 @@ async fn a_pipeline_with_workers_replaces_its_producer_after_the_broken_window()
         timeout(ABORTS_WITHIN, proxy.replacing.notified())
             .await
             .expect("the producer is replaced");
+        let rt = runtime::Handle::current();
+        let (cluster, members, consumed) = (url.clone(), group.clone(), input.clone());
         ids = task::spawn_blocking(move || {
             let mut ids = Vec::new();
             read_until(&reader, &mut ids, ABORTS_WITHIN, |ids| ids.len() >= 3);
+            rt.block_on(await_fully_committed(
+                &cluster, &members, &consumed, PARTITIONS,
+            ));
             read_until(&reader, &mut ids, QUIET, |_| false);
             ids
         })
@@ -582,6 +598,7 @@ async fn a_pipeline_goes_on_after_a_new_instance_fails_to_start() {
 
         let want = usize::try_from(TOTAL).expect("few");
         ids = read(mem::take(&mut ids), want, ABORTS_WITHIN).await;
+        await_fully_committed(&url, &group, &input, PARTITIONS).await;
         // Anything after this is a double, which the comparison below reports.
         ids = read(mem::take(&mut ids), usize::MAX, QUIET).await;
     };

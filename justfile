@@ -6,6 +6,12 @@ export PATH := env("HOME") + "/.cargo/bin:" + env("HOME") + "/.local/bin:" + env
 # The scenarios `just bench-code` counts, one benchmark file each.
 code_benches := "--bench consume --bench reply --bench batch"
 
+# The parts `test-brokers` can run one at a time, which CI does side by side, each on a stand of
+# its own. A filter names a module of the live suite; `rest` runs whatever no other part names.
+live_parts := "transactions recovery rest"
+live_transactions := "live_eos_batch:: live_eos_commit:: live_eos_killed:: live_eos_outage:: live_eos_replies:: live_eos_shared::"
+live_recovery := "conformance_rdkafka:: integration_rdkafka:: live_replacement:: live_retry_polling:: transaction_commit::"
+
 default: check
 
 check:
@@ -36,20 +42,59 @@ brokers-up:
 brokers-down:
     docker compose -f docker-compose.test.yml down -v
 
-test-brokers: brokers-up
+# Every test of the workspace against the stand, or with a `part` of `live_parts` those of that part.
+test-brokers part="all": brokers-up
     #!/usr/bin/env bash
     set -euo pipefail
     trap 'just brokers-down' EXIT
+    filters=$(just --quiet _live-filters {{ part }})
     # This recipe starts the stand, so a gated test that skips itself here is a fault, not a
     # developer without a cluster.
     export KAFKA_TEST_URL=127.0.0.1:9092
     export SCHEMA_REGISTRY_TEST_URL=http://127.0.0.1:8081
     export RUSTSTREAM_REQUIRE_LIVE=1
-    cargo test --workspace --all-features --tests -- --test-threads=1
+    cargo test --workspace --all-features --tests -- --test-threads=1 $filters
     # All features include `testing`, which adds the in-process transport to the types a delivery
     # and a publish go through. A service ships without it, so the integration suite runs on that
     # build too.
-    cargo test -p ruststream-rdkafka --test suite integration_rdkafka:: -- --test-threads=1
+    case "{{ part }}" in
+        all | recovery)
+            cargo test -p ruststream-rdkafka --test suite integration_rdkafka:: -- --test-threads=1
+            ;;
+    esac
+
+# The libtest arguments of one part of `test-brokers`.
+_live-filters part:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ part }}" in
+        all) ;;
+        transactions) echo "{{ live_transactions }}" ;;
+        recovery) echo "{{ live_recovery }}" ;;
+        rest) printf -- '--skip %s ' {{ live_transactions }} {{ live_recovery }} ;;
+        *)
+            echo "unknown part '{{ part }}': all, {{ live_parts }}" >&2
+            exit 1
+            ;;
+    esac
+
+# Fails when a test of the workspace falls in no part of `test-brokers` or in two, or when CI does
+# not run every part. It builds the tests and lists them; it needs no stand.
+test-brokers-parts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    grep -qF 'part: [{{ replace(live_parts, " ", ", ") }}]' .github/workflows/ci.yml || {
+        echo "the matrix of ci.yml does not name the parts {{ live_parts }}" >&2
+        exit 1
+    }
+    listed() { cargo test --workspace --all-features --tests -- --list "$@" | grep ': test$'; }
+    all=$(listed | sort)
+    split=$(for part in {{ live_parts }}; do listed $(just --quiet _live-filters "$part"); done | sort)
+    diff <(echo "$all") <(echo "$split") || {
+        echo "tests in no part (<) or in two (>)" >&2
+        exit 1
+    }
+    echo "$(echo "$all" | wc -l) tests, each in one part of {{ live_parts }}"
 
 # What this crate costs over the rdkafka client it wraps, and what the runtime costs on top: two
 # scenarios, each run three times over - the client driven directly, this crate's own consumer,
