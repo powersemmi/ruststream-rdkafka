@@ -341,10 +341,10 @@ struct Window {
     /// What the batches refused whole have left to do.
     careful: Careful,
     /// Set when the cluster refuses a publish, or may yet refuse one dropped before its answer,
-    /// until a purge is put down to it. An abort that starts no new epoch leaves a gap in the refused partition's sequence: the next publish to
-    /// it, in whichever window, has the client purge its transaction, and the abort that follows
-    /// starts every partition anew. So it outlives the window, and however many refusals there
-    /// were, it is one.
+    /// until a purge is put down to it. An abort that starts no new epoch leaves a gap in the
+    /// refused partition's sequence: the next publish to it, in whichever window, has the client
+    /// purge its transaction, and the abort that follows starts every partition anew. So it
+    /// outlives the window, and however many refusals there were, it is one.
     gap: Option<Gap>,
     /// Set once the window asked for its commit, until it ends.
     commit_sent: bool,
@@ -1937,7 +1937,6 @@ impl Admitted<'_> {
     }
 
     /// Fails the window for the publish admitted here, which ended with `error`, and says why it
-    /// Fails the window for the publish admitted here, which ended with `error`, and says why it
     /// did. `queued` says the record left for the cluster, so an error that is not the end of the
     /// transaction is the cluster's refusal of it. A producer that died, fenced by another
     /// instance for example, refuses any record, so that is no record's own failure.
@@ -3026,10 +3025,11 @@ impl Publisher for EosPipeline {
     ///
     /// A handler that answers `drop()` to a failed publish gives the record up: the replay passes
     /// over it. After a refusal shared by a batch a `drop()` is not final: the record comes back
-    /// once more, alone, and a `drop()` there is. A `retry()` after a publish whose transaction did not open, or that waited out an
-    /// unanswered commit, is no attempt of the record: an outage spends none of `max_attempts(..)`.
-    /// A record on its last attempt (always with `max_attempts(1)`, or with `dead_letter` and no
-    /// cap) is still sent to the dead letter by such a `retry()`.
+    /// once more, alone, and a `drop()` there is. A `retry()` after a publish whose transaction
+    /// did not open, or that waited out an unanswered commit, is no attempt of the record: an
+    /// outage spends none of `max_attempts(..)`. A record on its last attempt (always with
+    /// `max_attempts(1)`, or with `dead_letter` and no cap) is still sent to the dead letter by
+    /// such a `retry()`.
     ///
     /// # Cancel safety
     ///
