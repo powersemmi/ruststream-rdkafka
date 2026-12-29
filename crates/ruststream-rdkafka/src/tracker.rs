@@ -330,12 +330,17 @@ impl StoreTarget<'_> {
 
 /// Why a publish on behalf of a delivery was refused, which decides whether its `retry()`
 /// counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// In the order of precedence: of several refusals of one delivery the greatest says what its
+// answer means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Refused {
-    /// The publish failed on its own.
-    Own,
     /// The record is being read again, so the delivery is superseded by its replay.
     Superseded,
+    /// No transaction took the publish: it did not open, or an unanswered commit was waited out.
+    /// That is no attempt of the record, and `drop()` still gives the record up.
+    Unopened,
+    /// The publish failed on its own.
+    Own,
 }
 
 /// The refused publishes of the deliveries of `lowest..=highest` pulled in `generation`.
@@ -351,8 +356,9 @@ struct RefusedPublish {
 /// publish of that letter.
 #[derive(Debug, Clone, Copy)]
 struct Rejection {
-    /// A publish of the delivery failed on its own.
-    own: bool,
+    /// The delivery gave its record up: a publish of it failed on its own, or no transaction
+    /// took one.
+    gave_up: bool,
     /// The record was already being read again when the delivery was rejected.
     superseded: bool,
     /// What the commit of the delivery's own settle found, `None` until one took it.
@@ -489,10 +495,10 @@ impl PartitionState {
     }
 
     /// Takes `offset`, pulled in `generation`, out of the notes of refused publishes, shortening
-    /// or splitting a batch's range around it, and says why they refused it, if they did: a
-    /// publish failing on its own outweighs one superseded.
+    /// or splitting a batch's range around it, and says why they refused it, if they did (see
+    /// [`Refused`] for which of several counts).
     fn take_refused(&mut self, generation: u64, offset: i64) -> Option<Refused> {
-        let (mut own, mut superseded) = (false, false);
+        let mut cause = None;
         let mut index = 0;
         while index < self.refused.len() {
             let note = &mut self.refused[index];
@@ -500,10 +506,7 @@ impl PartitionState {
                 index += 1;
                 continue;
             }
-            match note.cause {
-                Refused::Own => own = true,
-                Refused::Superseded => superseded = true,
-            }
+            cause = cause.max(Some(note.cause));
             match (note.lowest == offset, note.highest == offset) {
                 (true, true) => {
                     self.refused.swap_remove(index);
@@ -522,11 +525,7 @@ impl PartitionState {
             }
             index += 1;
         }
-        if own {
-            Some(Refused::Own)
-        } else {
-            superseded.then_some(Refused::Superseded)
-        }
+        cause
     }
 
     /// The lowest offset nothing may be committed at or past.
@@ -670,18 +669,19 @@ impl CommitTracker {
             .lock()
             .expect("commit tracker mutex poisoned");
         let state = &mut partitions.states[slot.index()];
-        let own = !state.refused.is_empty()
-            && state.take_refused(slot.generation, offset) == Some(Refused::Own);
+        // A handler that drops a record no transaction opened for gives it up all the same.
+        let gave_up = !state.refused.is_empty()
+            && state.take_refused(slot.generation, offset) >= Some(Refused::Unopened);
         if declared {
             let superseded = slot.generation < state.generation;
             let rejection = Rejection {
-                own,
+                gave_up,
                 superseded,
                 committed: None,
             };
             state.rejected.insert((offset, slot.generation), rejection);
         }
-        if !own || slot.generation < state.repositioned_at {
+        if !gave_up || slot.generation < state.repositioned_at {
             return;
         }
         // The abort may have gone by already, or be on its way.
@@ -725,7 +725,7 @@ impl CommitTracker {
         if slot.generation < state.repositioned_at {
             return Letter::Repositioned;
         }
-        if !rejection.own && (rejection.superseded || slot.generation < state.generation) {
+        if !rejection.gave_up && (rejection.superseded || slot.generation < state.generation) {
             return Letter::Superseded;
         }
         if state.given_up.get(&offset) == Some(&u64::MAX) {
@@ -757,7 +757,7 @@ impl CommitTracker {
     }
 
     /// Notes a refused publish on behalf of the deliveries of `lowest..=highest` pulled in
-    /// `generation`. An own failure outweighs a superseded refusal.
+    /// `generation`.
     pub(crate) fn note_refused(
         &self,
         index: usize,
@@ -775,8 +775,7 @@ impl CommitTracker {
             note.generation == generation && note.lowest == lowest && note.highest == highest
         });
         match same {
-            Some(note) if cause == Refused::Own => note.cause = cause,
-            Some(_) => {}
+            Some(note) => note.cause = note.cause.max(cause),
             None => notes.push(RefusedPublish {
                 generation,
                 lowest,
@@ -789,7 +788,8 @@ impl CommitTracker {
 
     /// Keeps the retry count of a record answered with `retry()`, which was `count` as this
     /// delivery answered, and returns what the next delivery of the record carries. A delivery
-    /// refused only as superseded counts nothing: the count already kept stands. `None` for a
+    /// none of whose publishes failed on its own, one refused as superseded or one no transaction
+    /// took, counts nothing: the count already kept stands. `None` for a
     /// delivery pulled before the last seek or revoke, whose record starts over, and where no
     /// count is kept.
     pub(crate) fn count_retry(&self, slot: PartitionSlot, offset: i64, count: u64) -> Option<u64> {
@@ -804,7 +804,9 @@ impl CommitTracker {
         // The `retry()` consumes its delivery, so its note goes with it: notes do not pile up
         // over the aborted windows a record goes through.
         if !state.refused.is_empty()
-            && state.take_refused(slot.generation, offset) == Some(Refused::Superseded)
+            && state
+                .take_refused(slot.generation, offset)
+                .is_some_and(|cause| cause != Refused::Own)
         {
             return state.attempts.get(&offset).copied();
         }
