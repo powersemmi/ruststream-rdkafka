@@ -9,8 +9,11 @@
 //! duplicate. Concurrent publishes may join an open transaction (only the control calls are
 //! exclusive), which is what lets a `workers(n, by_key)` pool share one transactional id.
 
+#[cfg(test)]
+mod capture;
 pub(crate) mod letter;
 mod options;
+mod outage;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -58,6 +61,7 @@ use crate::subscription::Commit;
 use crate::tracker::{
     CommitTracker, PartitionSlot, ReadPosition, Refused, Settled, TrackedConsumer, TrackingContext,
 };
+use outage::Outage;
 
 /// The destinations a refusal for a missing source is reported for as an error.
 const MAX_UNSOURCED_NAMES: usize = 32;
@@ -335,6 +339,8 @@ struct Window {
     /// Distinguishes windows across commits, so a publish that outlives its window cannot touch
     /// the successor.
     epoch: u64,
+    /// Why no transaction opens, while none does.
+    outage: Outage,
 }
 
 impl Window {
@@ -1032,6 +1038,10 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A commit that was sent and not answered has not failed: the window waits for the answer, and
 /// neither aborts nor seeks back until it knows it. Closing the broker ends the wait.
 ///
+/// While no transaction opens (a dead producer that cannot be replaced, say), the log names the
+/// pipeline and the cause at ERROR, again once a minute and at once when the cause changes, and
+/// says at INFO when one opens again. No record spends an attempt on it.
+///
 /// A publish for a delivery that is not part of such a window waits for the next one. Behind an
 /// unanswered commit it waits for at most the transaction's time (`transaction.timeout.ms`), then
 /// it is refused with [`KafkaError::TransactionOutcomeUnknown`]; the window goes on waiting.
@@ -1117,6 +1127,7 @@ impl EosPipeline {
                 failed: None,
                 replayed: HashMap::new(),
                 epoch: 0,
+                outage: Outage::default(),
             }),
             phase_changed: Notify::new(),
             interrupted: Notify::new(),
@@ -1587,20 +1598,23 @@ impl EosPipeline {
         .flat_map(|tracker| tracker.take_repositioned())
         .collect();
         let (_, consulted, _) = self.survey(participant);
-        let refused = {
+        let (refused, in_outage) = {
             let mut window = self.inner.window.lock().expect("window mutex poisoned");
             window.supersede(repositioned);
-            window.refusal(consulted.as_deref(), participant, source)
+            (
+                window.refusal(consulted.as_deref(), participant, source),
+                window.outage.is_on(),
+            )
         };
         let refusing = refused.is_some();
         let begun = match refused {
             Some(refused) => Err(refused),
-            None => self.inner.publisher.begin().await,
+            None => self.inner.publisher.begin_while(in_outage).await,
         };
-        // A reposition landing from here on voids the window whatever it holds.
-        let mut window = self.inner.window.lock().expect("window mutex poisoned");
         match begun {
             Ok(()) => {
+                // A reposition landing from here on voids the window whatever it holds.
+                let mut window = self.inner.window.lock().expect("window mutex poisoned");
                 mem::forget(opening);
                 window.phase = Phase::Open;
                 window.failed = None;
@@ -1611,7 +1625,11 @@ impl EosPipeline {
                     window.fail_if_held(tracker);
                 }
                 let epoch = window.epoch;
+                let recovered = window.outage.opened();
                 drop(window);
+                if let Some(lasted) = recovered {
+                    outage::say_opened(&self.inner.id, lasted);
+                }
                 // On the runtime the broker connected on, not the publishing caller's: the
                 // publish that opens a window may come from a handler on a dedicated thread,
                 // whose runtime may stop while the window still has to commit.
@@ -1624,8 +1642,19 @@ impl EosPipeline {
                 Ok(Admitted::new(&self.inner, epoch))
             }
             Err(err) => {
-                // Ahead of `opening`, which takes the lock again.
-                drop(window);
+                let due = if refusing {
+                    None
+                } else {
+                    self.inner
+                        .window
+                        .lock()
+                        .expect("window mutex poisoned")
+                        .outage
+                        .failed(&err)
+                };
+                if let Some(lasted) = due {
+                    outage::say_failed(&self.inner.id, &err, lasted);
+                }
                 if refusing {
                     self.read_again(source, participant);
                 }
@@ -1882,7 +1911,14 @@ async fn commit_idle_positions(pipeline: Weak<PipelineInner>, interval: Duration
         match commit_idle(&inner).await {
             Ok(_) => failing = false,
             Err(err) => {
-                if !mem::replace(&mut failing, true) {
+                // A begin that failed is said by the outage it belongs to.
+                let said = inner
+                    .window
+                    .lock()
+                    .expect("window mutex poisoned")
+                    .outage
+                    .is_on();
+                if !said && !mem::replace(&mut failing, true) {
                     warn!(
                         target: "ruststream_rdkafka",
                         pipeline = %inner.id,
@@ -1931,18 +1967,34 @@ async fn commit_idle(inner: &PipelineInner) -> Result<bool, KafkaError> {
         .iter()
         .flat_map(|source| source.tracker.take_repositioned())
         .collect();
-    inner
-        .window
-        .lock()
-        .expect("window mutex poisoned")
-        .supersede(repositioned);
-    if let Err(err) = inner.publisher.begin().await {
+    let in_outage = {
+        let mut window = inner.window.lock().expect("window mutex poisoned");
+        window.supersede(repositioned);
+        window.outage.is_on()
+    };
+    if let Err(err) = inner.publisher.begin_while(in_outage).await {
         drop(opening);
+        let due = inner
+            .window
+            .lock()
+            .expect("window mutex poisoned")
+            .outage
+            .failed(&err);
+        if let Some(lasted) = due {
+            outage::say_failed(&inner.id, &err, lasted);
+        }
         inner.publisher.pause_if_dead().await;
         return Err(err);
     }
     mem::forget(opening);
-    inner.window.lock().expect("window mutex poisoned").phase = Phase::Committing;
+    let recovered = {
+        let mut window = inner.window.lock().expect("window mutex poisoned");
+        window.phase = Phase::Committing;
+        window.outage.opened()
+    };
+    if let Some(lasted) = recovered {
+        outage::say_opened(&inner.id, lasted);
+    }
     let outcome = try_commit(inner, &sources).await;
     if outcome.is_err() {
         abort_window(inner).await;
@@ -2781,6 +2833,7 @@ mod model;
 
 #[cfg(test)]
 mod tests {
+    use super::capture::capture;
     use std::pin::pin;
     #[cfg(feature = "testing")]
     use std::{error::Error, future::poll_fn, iter::successors, thread};
@@ -4746,11 +4799,24 @@ mod tests {
         KafkaSubscriber,
         KafkaMessage,
     ) {
+        one_delivery_of(KafkaEosPublish::new(id), id).await
+    }
+
+    #[cfg(feature = "testing")]
+    async fn one_delivery_of(
+        policy: KafkaEosPublish,
+        id: &str,
+    ) -> (
+        ConnectedKafkaBroker,
+        EosPipeline,
+        KafkaSubscriber,
+        KafkaMessage,
+    ) {
         let broker = KafkaBroker::new(["localhost:9092"])
             .connect_in_process()
             .await
             .expect("connect in process");
-        let pipeline = KafkaEosPublish::new(id)
+        let pipeline = policy
             .commit_interval(Duration::from_millis(100))
             .pair(&broker)
             .await
@@ -4935,6 +5001,97 @@ mod tests {
                 tried.elapsed()
             );
         }
+    }
+
+    /// A pipeline whose transaction, taken to stage an outage, outlives the minutes of the test.
+    #[cfg(feature = "testing")]
+    fn long_transactions(id: &str) -> KafkaEosPublish {
+        KafkaEosPublish::new(id).transaction_timeout(Duration::from_secs(600))
+    }
+
+    /// One try of the record that finds no transaction, up to the next delivery of it.
+    #[cfg(feature = "testing")]
+    async fn try_in_vain(
+        pipeline: &EosPipeline,
+        subscriber: &mut KafkaSubscriber,
+        delivery: KafkaMessage,
+    ) -> KafkaMessage {
+        publish_for(pipeline, delivery.record_position())
+            .await
+            .expect_err("no transaction for the window");
+        delivery.ack().await.expect("settle");
+        read(subscriber, 1).await.pop().expect("one")
+    }
+
+    /// A transaction that does not open is said at once, again once a minute with how long it has
+    /// lasted, at once when the cause changes, and its end once.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_is_said_once_a_minute_and_its_end_once() {
+        let (broker, pipeline, mut subscriber, mut delivery) =
+            one_delivery_of(long_transactions("said"), "said").await;
+        let (log, _guard) = capture();
+        pipeline.inner.publisher.begin().await.expect("taken");
+
+        delivery = try_in_vain(&pipeline, &mut subscriber, delivery).await;
+        let errors = log.of("ERROR");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        for part in ["pipeline=said", "already open"] {
+            assert!(errors[0].contains(part), "{part} in {}", errors[0]);
+        }
+        for _ in 0..5 {
+            delivery = try_in_vain(&pipeline, &mut subscriber, delivery).await;
+        }
+        assert_eq!(log.count("ERROR"), 1, "{:?}", log.of("ERROR"));
+
+        sleep(Duration::from_secs(60)).await;
+        delivery = try_in_vain(&pipeline, &mut subscriber, delivery).await;
+        let errors = log.of("ERROR");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[1].contains("lasted_secs=6"), "{}", errors[1]);
+
+        // Another pairing fences the producer: the cause is now the cluster's refusal.
+        pipeline.inner.publisher.abort().await.expect("free again");
+        let cluster = broker.state().in_process().expect("in process");
+        let _fence = cluster.init_transactions("said", Duration::from_secs(10));
+        delivery = try_in_vain(&pipeline, &mut subscriber, delivery).await;
+        let errors = log.of("ERROR");
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(!errors[2].contains("already open"), "{}", errors[2]);
+        assert_eq!(log.count("INFO"), 0, "{:?}", log.of("INFO"));
+
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect("publish");
+        delivery.ack().await.expect("ack");
+        sleep(Duration::from_secs(1)).await;
+        let opened = log.of("INFO");
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].contains("opens again"), "{}", opened[0]);
+        assert_eq!((log.count("ERROR"), log.count("WARN")), (3, 0));
+    }
+
+    /// The idle commit's begin reports into the same outage, and says nothing of its own.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_commit_reports_into_the_same_outage() {
+        let (broker, pipeline, _subscriber, delivery) =
+            one_delivery_of(long_transactions("idle-said"), "idle-said").await;
+        let (log, _guard) = capture();
+        pipeline.inner.publisher.begin().await.expect("taken");
+        delivery.ack().await.expect("settle");
+
+        sleep(Duration::from_secs(30)).await;
+        assert_eq!(log.count("ERROR"), 1, "{:?}", log.of("ERROR"));
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(log.count("ERROR"), 2, "{:?}", log.of("ERROR"));
+        assert_eq!(log.count("WARN"), 0, "{:?}", log.of("WARN"));
+
+        pipeline.inner.publisher.abort().await.expect("free again");
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(log.count("INFO"), 1, "{:?}", log.of("INFO"));
+        let cluster = broker.state().in_process().expect("in process");
+        assert_eq!(cluster.committed("lost", "in", 0), Some(1));
     }
 
     /// A handler that answers `retry()` gets the record once for each try, whether the partition
