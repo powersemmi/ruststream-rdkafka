@@ -30,13 +30,14 @@ use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::{self, JoinHandle};
 
+use crate::eos::letter::Followed;
 use crate::eos::{EosSource, PipelineLink};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, MemberSpec, ProducerSettings};
 use crate::properties::Properties;
 use crate::publisher::{self, KafkaPublish, KafkaPublisher};
-use crate::pulse::Pulse;
+use crate::pulse::{Pulse, max_poll_interval};
 #[cfg(feature = "schema-registry")]
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
 use crate::startup::{self, Opened, Reset, StartDeadlines, Startup, TopicWatch};
@@ -77,6 +78,8 @@ pub(crate) struct ConnState {
     /// Set once a pipeline refused a record that names no source. Which subscription that record
     /// came from is unknown, so no pipeline of this connection commits without a publish again.
     refused_unsourced: AtomicBool,
+    /// The dead letters their workers stopped waiting for while the client still had them.
+    followed: Followed,
     /// The last commits of subscriptions that were dropped, awaited by `shutdown`.
     farewells: Mutex<Vec<JoinHandle<()>>>,
     /// The runtime `connect` ran on. Every task the broker starts runs here, such as an
@@ -182,6 +185,10 @@ impl ConnState {
 
     pub(crate) fn refused_unsourced(&self) -> bool {
         self.refused_unsourced.load(Ordering::SeqCst)
+    }
+
+    pub(crate) const fn followed(&self) -> &Followed {
+        &self.followed
     }
 
     pub(crate) fn add_farewell(&self, farewell: JoinHandle<()>) {
@@ -687,6 +694,7 @@ impl Broker for KafkaBroker {
             closed: AtomicBool::new(false),
             closing: Notify::new(),
             refused_unsourced: AtomicBool::new(false),
+            followed: Followed::new(Handle::current()),
             farewells: Mutex::new(Vec::new()),
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
@@ -755,6 +763,7 @@ impl KafkaBroker {
             closed: AtomicBool::new(false),
             closing: Notify::new(),
             refused_unsourced: AtomicBool::new(false),
+            followed: Followed::new(Handle::current()),
             farewells: Mutex::new(Vec::new()),
             // Taken when the transition is called, which is on the runtime that awaits it.
             runtime: Handle::current(),
@@ -1073,7 +1082,7 @@ impl ConnectedKafkaBroker {
         self.take_pipeline_id(&plan, deadline).await?;
 
         let reset = Reset::of(&config);
-        let tracker = Arc::new(CommitTracker::default());
+        let tracker = Arc::new(CommitTracker::bounded(max_poll_interval(&config)));
         let (startup, opened) = match &plan.reader {
             Reader::Subscribed(names) => {
                 let (startup, opened) = Startup::kept(names, reset, watch, deadlines);
@@ -1294,7 +1303,7 @@ impl ConnectedKafkaBroker {
         group: Option<String>,
         config: &ClientConfig,
     ) -> Result<KafkaSubscriber, KafkaError> {
-        let tracker = Arc::new(CommitTracker::default());
+        let tracker = Arc::new(CommitTracker::bounded(max_poll_interval(config)));
         let delivered_topic = match &plan.reader {
             Reader::Assigned { topic, .. } => DeliveredTopic::One(Str::from(topic.as_str())),
             Reader::Subscribed(names) => match names.as_slice() {
@@ -1355,6 +1364,9 @@ impl ConnectedBroker for ConnectedKafkaBroker {
     /// Before it closes the connection, it waits at most two seconds for the exactly-once
     /// subscriptions that were dropped to commit what they settled last.
     ///
+    /// A dead letter of an exactly-once subscription that its worker stopped waiting for, and
+    /// that the cluster has not answered by the end of the flush, is logged as lost.
+    ///
     /// Consuming `self` makes any further use of this handle a compile error. Handles that
     /// alias the connection report [`KafkaError::Closed`] from here on.
     ///
@@ -1394,13 +1406,16 @@ impl ConnectedBroker for ConnectedKafkaBroker {
         };
         let timeout = self.state.flush_timeout;
         // flush blocks (it polls the producer), so it runs on the blocking pool.
-        let unflushed = task::spawn_blocking(move || {
+        let flushed = task::spawn_blocking(move || {
             producer.flush(timeout)?;
             Ok::<_, rdkafka::error::KafkaError>(producer.in_flight_count())
         })
-        .await
-        .map_err(|err| KafkaError::Publish(Box::new(err)))?
-        .map_err(KafkaError::publish)?;
+        .await;
+        // Whatever the flush said: nothing waits for these letters after this.
+        self.state.followed.stop();
+        let unflushed = flushed
+            .map_err(|err| KafkaError::Publish(Box::new(err)))?
+            .map_err(KafkaError::publish)?;
         Ok(ClosedKafkaBroker { unflushed })
     }
 }

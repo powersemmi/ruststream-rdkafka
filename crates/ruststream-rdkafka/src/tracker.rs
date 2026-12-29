@@ -17,6 +17,7 @@ use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rdkafka::consumer::{
     BaseConsumer, Consumer as _, ConsumerContext, RebalanceProtocol, StreamConsumer,
@@ -27,11 +28,13 @@ use rdkafka::{ClientContext, Offset, TopicPartitionList};
 use ruststream::Str;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::attention::Attention;
 use crate::eos::{PipelineInner, PipelineLink};
 use crate::error::KafkaError;
+use crate::pulse::DEFAULT_MAX_POLL_INTERVAL;
 use crate::seek::{self, KafkaPosition};
 use crate::startup::Startup;
 
@@ -177,6 +180,8 @@ struct Assigned {
     /// subscription minted, and answering from here is a name comparison instead of a hash of
     /// it.
     last: Option<(Str, i32, usize)>,
+    /// When the first wait for a dead letter began, since the stream last handed a delivery out.
+    letter_wait: Option<Instant>,
 }
 
 /// The records one batch has of one partition, by the lowest and highest offset.
@@ -552,6 +557,8 @@ pub(crate) struct CommitTracker {
     id: TrackerId,
     /// The topic the subscription's rejected records are sent to, where it declares one.
     dead_letter: OnceLock<Box<str>>,
+    /// How long publishes may wait for dead letters while the stream hands nothing out.
+    letter_bound: Option<Duration>,
     partitions: Mutex<Assigned>,
     /// The exactly-once pipeline that commits this subscription's positions, under
     /// `Commit::Transactional`.
@@ -585,6 +592,16 @@ pub(crate) struct CommitTracker {
 }
 
 impl CommitTracker {
+    /// The tracker of a subscription whose consumer is put out of its group after
+    /// `max_poll_interval` unpolled: publishes wait for its dead letters half as long, so the
+    /// member keeps its place.
+    pub(crate) fn bounded(max_poll_interval: Duration) -> Self {
+        Self {
+            letter_bound: Some(max_poll_interval / 2),
+            ..Self::default()
+        }
+    }
+
     /// Records a delivery as outstanding and returns the generation it belongs to; settling it
     /// later must carry that generation back (see [`settle_with`](Self::settle_with)).
     ///
@@ -617,6 +634,8 @@ impl CommitTracker {
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
+        // A hand-out is a poll of the stream: the next wait for a dead letter has the whole bound.
+        partitions.letter_wait = None;
         let index = partitions.slot(topic, partition);
         let state = &mut partitions.states[index];
         let kept = if state.attempts.is_empty() {
@@ -734,6 +753,17 @@ impl CommitTracker {
         state.given_up.insert(offset, u64::MAX);
         drop(partitions);
         Letter::Send
+    }
+
+    /// The moment a wait for a dead letter begun now has to end. The bound runs from the first
+    /// such wait since the last hand-out, so the letters of one batch share it.
+    pub(crate) fn letter_deadline(&self) -> Instant {
+        let bound = self.letter_bound.unwrap_or(DEFAULT_MAX_POLL_INTERVAL / 2);
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        *partitions.letter_wait.get_or_insert_with(Instant::now) + bound
     }
 
     /// The generation `slot` was taken in, and the one its partition is in now.
