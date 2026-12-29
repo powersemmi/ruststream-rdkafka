@@ -2,7 +2,7 @@
 //! leaves.
 
 use ruststream::HeaderMap;
-use tracing::error;
+use tracing::{error, info};
 
 use super::{EOS_SOURCE_HEADER, decode_source};
 use crate::broker::ConnState;
@@ -13,7 +13,8 @@ use crate::tracker::Letter;
 pub(crate) enum Passage {
     /// The record goes out. A dead letter names what it is the letter of.
     Send(Option<Box<DeadLetter>>),
-    /// The record's letter has gone out already.
+    /// Nothing is sent and the publish succeeds: the record's letter has gone out already, or
+    /// its replay answers for it.
     Answered,
     /// Nothing is sent.
     Refused(KafkaError),
@@ -42,32 +43,39 @@ pub(crate) fn passage(state: &ConnState, name: &str, headers: &HeaderMap) -> Pas
         return Passage::Send(None);
     }
     let (topic, partition, offset) = (source.topic(), source.partition(), source.offset());
-    let why = match tracker.claim_letter(read.slot(), offset) {
-        Letter::NotOurs => return Passage::Send(None),
-        Letter::Send => {
-            return Passage::Send(Some(Box::new(DeadLetter {
-                topic: topic.to_owned(),
+    // Looked at before any wait of this publish: two commits could pass in one, and the
+    // tracker would have forgotten the rejection.
+    match tracker.claim_letter(read.slot(), offset) {
+        Letter::NotOurs => Passage::Send(None),
+        Letter::Send => Passage::Send(Some(Box::new(DeadLetter {
+            topic: topic.to_owned(),
+            partition,
+            offset,
+        }))),
+        Letter::Duplicate => Passage::Answered,
+        // An error here would have the runtime report a lost message and run the handler's
+        // `.error`, which may store a record that then gets its result too.
+        Letter::Superseded => {
+            info!(
+                target: "ruststream_rdkafka",
+                topic,
                 partition,
                 offset,
-            })));
+                dead_letter = %name,
+                "the record is read again after an aborted EOS window, so its dead letter was \
+                 not sent",
+            );
+            Passage::Answered
         }
-        Letter::Duplicate => return Passage::Answered,
-        Letter::Superseded => {
-            "the record is being read again after an aborted EOS window and comes back, so it is \
-             not lost"
-        }
-        Letter::Repositioned => {
-            "a seek or a revoke moved its partition, so the record is left to the new read \
-             position"
-        }
-    };
-    Passage::Refused(KafkaError::Publish(
-        format!(
-            "the dead letter of {topic}[{partition}] offset {offset} was not sent to {name:?}: \
-             {why}"
-        )
-        .into(),
-    ))
+        Letter::Repositioned => Passage::Refused(KafkaError::Publish(
+            format!(
+                "the dead letter of {topic}[{partition}] offset {offset} was not sent to \
+                 {name:?}: a seek or a revoke moved its partition, and the record is left to the \
+                 new read position, which after a seek ahead may pass it"
+            )
+            .into(),
+        )),
+    }
 }
 
 /// Decides what follows a dead letter the cluster refused: it is logged and let go.
