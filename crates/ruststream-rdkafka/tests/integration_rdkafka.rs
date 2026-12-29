@@ -2819,11 +2819,8 @@ async fn start_at_opens_the_subscription_ahead_of_what_the_group_committed() {
         });
     pass("first").run_until_seen(app, &first).await;
     assert_eq!(first.taken(), vec![0, 1, 2]);
-    assert_eq!(
-        committed_offset(&url, &group, &topic, 0),
-        Some(i64::from(COUNT)),
-        "the group must hold a position past the whole log",
-    );
+    // The group must hold a position past the whole log, which the closing consumer commits.
+    await_committed_offset(&url, &group, &topic, 0, i64::from(COUNT));
 
     // Second pass: the named starting position wins over that committed offset.
     let replayed = ReplayProbe::new(COUNT as usize);
