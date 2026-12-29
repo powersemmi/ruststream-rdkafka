@@ -162,5 +162,5 @@ Kubernetes 默认在 `SIGTERM` 之后 30 秒杀掉 Pod，在这条流水线下�
 
 - 位置绝不会越过一条仍在重试的记录，所以包含同一分区后续记录的窗口会等待它。等待在事务时限即将用完前结束（默认为 54 秒），然后窗口重放。时限由 [`transaction_timeout`](api:ruststream_rdkafka::KafkaEosPublish::transaction_timeout) 设置。
 - [`retry_after`](../components/settlement/retries.md#under-exactly-once) 会在事务之外发布一条副本，因此在它之前已发布的结果会出现两次。如果不能接受这一点，就返回 `retry()`，它让记录本身回来。
-- `max_attempts(..)` 配合[死信](../components/settlement/dead-letters.md#under-exactly-once)为反复失败的记录设定上限。它的结果仍然只提交一次，死信则至少投递一次。哪些情况算一次尝试，见 [Attempts](../components/transactions/exactly-once/index.md#attempts)。
+- `max_attempts(..)` 配合[死信](../components/settlement/dead-letters.md#under-exactly-once)为反复失败的记录设定上限。它的结果仍然只提交一次，死信则在事务之外发出：进程若在这一刻被杀死，死信可能丢失，也可能发出两次。哪些情况算一次尝试，见 [Attempts](../components/transactions/exactly-once/index.md#attempts)。
 - [`KafkaPartitions`](../components/subscriptions/kafka-partitions.md) 不能与 `Commit::Transactional` 组合，这样的订阅无法启动：流水线通过消费者组提交，而读取固定分区的读者不参与任何组。
