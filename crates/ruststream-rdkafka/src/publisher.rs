@@ -1205,6 +1205,8 @@ struct TxInner {
     /// Held across a blocking commit, abort or replacement, so that a second caller waits for the
     /// first instead of colliding with it.
     calls: Mutex<Calls>,
+    #[cfg(all(test, feature = "testing"))]
+    batches: batches::Batches,
 }
 
 /// Where a publisher's transaction stands.
@@ -1757,6 +1759,32 @@ pub struct KafkaTransactionalPublisher {
     inner: Arc<TxInner>,
 }
 
+#[cfg(all(test, feature = "testing"))]
+impl KafkaTransactionalPublisher {
+    /// The producer batches of this publisher, for the model.
+    pub(crate) fn batches(&self) -> &batches::Batches {
+        &self.inner.batches
+    }
+
+    /// What the record gets for the time it spends in a batch: the batch's refusal, or the
+    /// client's purge where its transaction ended meanwhile.
+    async fn batched(&self, destination: &str, payload: &[u8]) -> Option<KafkaError> {
+        let open = || match self.inner.current().state {
+            TxState::Open(since) => Some(since),
+            _ => None,
+        };
+        let queued_in = open();
+        let answer = self.inner.batches.join(destination, payload, queued_in);
+        if let Some(refusal) = answer.await {
+            return Some(refusal);
+        }
+        (queued_in.is_some() && open() != queued_in).then(batches::purged)
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+pub(crate) mod batches;
+
 impl fmt::Debug for KafkaTransactionalPublisher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KafkaTransactionalPublisher")
@@ -1783,6 +1811,8 @@ impl KafkaTransactionalPublisher {
                     state: TxState::Idle,
                     producer,
                 }),
+                #[cfg(all(test, feature = "testing"))]
+                batches: batches::Batches::default(),
                 calls: Mutex::new(Calls::default()),
             }),
         }
@@ -1867,11 +1897,12 @@ impl KafkaTransactionalPublisher {
 
     /// Publishes `msg` into the open transaction, waiting for room in the producer's queue for
     /// at most `queue_timeout`. Hands `msg` back, unsent, when none was begun or the last one
-    /// settled.
+    /// settled. Sets `unqueued` where the answer came at once, without the record being queued.
     async fn send_transactional<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&KafkaOptions>,
+        unqueued: &mut bool,
     ) -> Result<KafkaOutcome<'msg>, OutgoingMessage<'msg>> {
         let sent = {
             let parts = convert::headers_for_publish(msg.headers());
@@ -1889,7 +1920,10 @@ impl KafkaTransactionalPublisher {
                 );
                 match attempt {
                     Attempt::Idle => break None,
-                    Attempt::Answered(answer) => break Some(answer),
+                    Attempt::Answered(answer) => {
+                        *unqueued = true;
+                        break Some(answer);
+                    }
                     Attempt::Queued(delivery) => {
                         break Some(delivery.await.map_or_else(
                             // The producer went away without a report.
@@ -2157,11 +2191,16 @@ impl KafkaTransactionalPublisher {
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&KafkaOptions>,
+        unqueued: &mut bool,
     ) -> KafkaOutcome<'msg> {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        match self.send_transactional(msg, options).await {
+        #[cfg(all(test, feature = "testing"))]
+        if let Some(error) = self.batched(msg.name(), msg.payload()).await {
+            return refused(error, msg);
+        }
+        match self.send_transactional(msg, options, unqueued).await {
             Ok(outcome) => outcome,
             Err(msg) => refused(self.no_transaction(), msg),
         }
@@ -2250,7 +2289,7 @@ impl Publisher for KafkaTransactionalPublisher {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
         }
-        match self.send_transactional(msg, options).await {
+        match self.send_transactional(msg, options, &mut false).await {
             Ok(outcome) => outcome,
             Err(msg) => self.send_outside(msg, options).await,
         }

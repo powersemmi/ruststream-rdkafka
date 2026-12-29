@@ -69,9 +69,6 @@ const MAX_UNSOURCED_NAMES: usize = 32;
 
 /// The Kafka Streams default for exactly-once commit intervals.
 const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_millis(100);
-/// How long a publish purged with its transaction waits to hear which publish broke it. The client
-/// reports the two together, so this is a turn or two of the runtime, with room for a busy one.
-const CULPRIT_WAIT: Duration = Duration::from_millis(100);
 /// How long a window waits before it asks for the group's committed offsets again.
 const OFFSETS_RETRY: Duration = Duration::from_millis(100);
 
@@ -322,6 +319,10 @@ enum Failure {
     Aborting,
 }
 
+/// A gap a refusal may have left in the sequence of a partition.
+#[derive(Debug)]
+struct Gap;
+
 /// The open window's state.
 #[derive(Debug)]
 struct Window {
@@ -331,6 +332,20 @@ struct Window {
     /// Publishes admitted and not finished: a transaction must not end under one, or its record
     /// would land in the next.
     publishing: usize,
+    /// Every publish ever admitted: one that reads the same number when it is answered was joined
+    /// by no other.
+    admissions: u64,
+    /// Set once a publish was dropped before its answer: its record may still be queued, so none
+    /// of this window is alone.
+    abandoned: bool,
+    /// What the batches refused whole have left to do.
+    careful: Careful,
+    /// Set when the cluster refuses a publish, or may yet refuse one dropped before its answer,
+    /// until a purge is put down to it. An abort that starts no new epoch leaves a gap in the refused partition's sequence: the next publish to
+    /// it, in whichever window, has the client purge its transaction, and the abort that follows
+    /// starts every partition anew. So it outlives the window, and however many refusals there
+    /// were, it is one.
+    gap: Option<Gap>,
     /// Set once the window asked for its commit, until it ends.
     commit_sent: bool,
     /// Set once a subscription is closing: the window does not wait out its interval.
@@ -347,7 +362,77 @@ struct Window {
     outage: Outage,
 }
 
+/// Publishing one record at a time, so that a record refused again answers for itself.
+#[derive(Debug, Default)]
+struct Careful {
+    /// The records whose publishes were refused in company and are not committed past yet. The
+    /// pipeline is careful while there is any. They outlive their window: the next one may commit
+    /// other partitions only.
+    owed: HashMap<Participant, Owed>,
+    /// Set while a publish waits for the one in flight, whose end then wakes it.
+    queued: bool,
+    /// Set once the pipeline has said that a batch of it was refused whole.
+    warned: bool,
+}
+
+/// What a partition still owes of the records refused in company.
+#[derive(Debug)]
+struct Owed {
+    tracker: Weak<CommitTracker>,
+    generation: u64,
+    highest: i64,
+}
+
+impl Careful {
+    /// Whether a record refused in company is still to be committed past. One whose partition has
+    /// moved away, or whose subscription is gone, is owed no longer.
+    fn is_on(&mut self) -> bool {
+        if self.owed.is_empty() {
+            return false;
+        }
+        self.owed.retain(|participant, owed| {
+            owed.tracker
+                .upgrade()
+                .is_some_and(|tracker| tracker.owes(participant.1, owed.generation, owed.highest))
+        });
+        !self.owed.is_empty()
+    }
+
+    /// Keeps the pipeline careful until the records of `source` are committed past.
+    fn owe(&mut self, tracker: &Arc<CommitTracker>, source: &RecordPosition) {
+        let mut owe = |index: usize, generation: u64, highest: i64| {
+            let owed = self
+                .owed
+                .entry((tracker.id(), index))
+                .or_insert_with(|| Owed {
+                    tracker: Arc::downgrade(tracker),
+                    generation,
+                    highest,
+                });
+            owed.generation = owed.generation.max(generation);
+            owed.highest = owed.highest.max(highest);
+        };
+        if let Some(parts) = source.batch() {
+            for part in parts {
+                owe(part.index(), part.generation(), part.highest);
+            }
+        } else if let Some(read) = source.read() {
+            owe(read.partition().1, read.generation(), source.offset());
+        }
+    }
+}
+
 impl Window {
+    /// What [`Admitted`] keeps of the publish just enrolled: the count of admissions where it is
+    /// alone, a number never reached where it is not.
+    const fn ticket(&self) -> u64 {
+        if self.publishing == 1 && !self.abandoned {
+            self.admissions
+        } else {
+            0
+        }
+    }
+
     /// Adds a publish of `participant`'s on behalf of `source`, answering whether the window now
     /// reaches further than it did. A position that names a batch stands for every partition of
     /// it, looked up in `consulted`, the tracker of that subscription.
@@ -361,6 +446,7 @@ impl Window {
         source: &RecordPosition,
     ) -> bool {
         self.publishing += 1;
+        self.admissions += 1;
         let Some((tracker, parts)) = consulted.zip(source.batch()) else {
             let offset = source.offset();
             return self.extend(participant, offset, offset, || source.key());
@@ -1128,6 +1214,10 @@ impl EosPipeline {
                 phase: Phase::Idle,
                 enrolled: HashMap::new(),
                 publishing: 0,
+                admissions: 0,
+                abandoned: false,
+                careful: Careful::default(),
+                gap: None,
                 commit_sent: false,
                 hurried: false,
                 failed: None,
@@ -1208,15 +1298,21 @@ impl EosPipeline {
                     self.read_again(source, participant);
                     return Err(refused);
                 }
+                // While careful, a publish does not join one in flight: it waits for its answer.
+                let behind = window.publishing > 0 && window.careful.is_on();
                 let action = match window.phase {
                     Phase::Idle => {
                         window.phase = Phase::Opening;
                         Admission::Opener
                     }
                     _ if voided || window.failed.is_some() => Admission::Wait,
+                    Phase::Open | Phase::Committing if behind => {
+                        window.careful.queued = true;
+                        Admission::Wait
+                    }
                     Phase::Open => {
                         window.enroll(consulted.as_deref(), participant, source);
-                        Admission::Admitted(window.epoch)
+                        Admission::Admitted(window.epoch, window.ticket())
                     }
                     Phase::Opening => Admission::Wait,
                     Phase::Committing => {
@@ -1227,7 +1323,7 @@ impl EosPipeline {
                         // it waits for the next window, as anything else does.
                         if window.joins(consulted.as_deref(), participant, source) {
                             widened = window.enroll(consulted.as_deref(), participant, source);
-                            Admission::Admitted(window.epoch)
+                            Admission::Admitted(window.epoch, window.ticket())
                         } else {
                             Admission::Wait
                         }
@@ -1242,7 +1338,9 @@ impl EosPipeline {
                 self.inner.interrupted.notify_one();
             }
             match action {
-                Admission::Admitted(epoch) => return Ok(Admitted::new(&self.inner, epoch)),
+                Admission::Admitted(epoch, ticket) => {
+                    return Ok(Admitted::new(&self.inner, epoch, ticket));
+                }
                 Admission::Wait => {
                     self.wait_turn(phase_changed, unanswered, &mut give_up)
                         .await
@@ -1254,6 +1352,26 @@ impl EosPipeline {
                 Admission::Opener => return self.open_window(source, participant).await,
             }
         }
+    }
+
+    /// The partition `source` was read from; a position built by hand names none.
+    fn tracker_read(&self, source: &RecordPosition) -> Option<Arc<CommitTracker>> {
+        source
+            .read()
+            .and_then(|read| self.tracker_of(read.partition()))
+    }
+
+    /// [`Admitted::refused_in_company`] for a delivery's own position; one built by hand keeps no
+    /// attempts to spare.
+    fn refused_in_company(
+        &self,
+        admitted: &mut Admitted<'_>,
+        error: &KafkaError,
+        source: &RecordPosition,
+        topic: &str,
+    ) -> bool {
+        self.tracker_read(source)
+            .is_some_and(|tracker| admitted.refused_in_company(error, &tracker, source, topic))
     }
 
     /// Refuses a record that names no source delivery. The first one for a destination is logged:
@@ -1630,7 +1748,7 @@ impl EosPipeline {
                 if let Some(tracker) = consulted.as_deref() {
                     window.fail_if_held(tracker);
                 }
-                let epoch = window.epoch;
+                let (epoch, ticket) = (window.epoch, window.ticket());
                 let recovered = window.outage.opened();
                 drop(window);
                 if let Some(lasted) = recovered {
@@ -1645,7 +1763,7 @@ impl EosPipeline {
                     .runtime()
                     .spawn(run_window(Arc::clone(&self.inner)));
                 self.inner.phase_changed.notify_waiters();
-                Ok(Admitted::new(&self.inner, epoch))
+                Ok(Admitted::new(&self.inner, epoch, ticket))
             }
             Err(err) => {
                 let due = if refusing {
@@ -1745,7 +1863,8 @@ impl Drop for Opening<'_> {
 }
 
 enum Admission {
-    Admitted(u64),
+    /// Into the window of this epoch, with this [`Window::ticket`].
+    Admitted(u64, u64),
     Wait,
     Opener,
 }
@@ -1754,65 +1873,145 @@ enum Admission {
 struct Admitted<'a> {
     inner: &'a PipelineInner,
     epoch: u64,
+    /// [`Window::ticket`] at the admission.
+    ticket: u64,
+    /// Whether the client answered the publish; one dropped before that left its record behind.
+    answered: bool,
     /// Whether the publish failed, which poisons the transaction it was admitted into.
     failed: bool,
 }
 
 impl<'a> Admitted<'a> {
-    const fn new(inner: &'a PipelineInner, epoch: u64) -> Self {
+    const fn new(inner: &'a PipelineInner, epoch: u64, ticket: u64) -> Self {
         Self {
             inner,
             epoch,
+            ticket,
+            answered: false,
             failed: false,
         }
     }
 }
 
 impl Admitted<'_> {
+    /// Takes `error`, which the cluster answered the publish of `source` with, as nobody's where
+    /// the whole producer batch can have got it and another publish was in flight beside this one:
+    /// fails the window, turns the pipeline careful and answers `true`.
+    fn refused_in_company(
+        &mut self,
+        error: &KafkaError,
+        tracker: &Arc<CommitTracker>,
+        source: &RecordPosition,
+        topic: &str,
+    ) -> bool {
+        if !refuses_a_batch(error) {
+            return false;
+        }
+        let mut window = self.inner.window.lock().expect("window mutex poisoned");
+        if self.ticket == window.admissions {
+            return false;
+        }
+        self.failed = true;
+        // Under one lock with the refusal, so a neighbour purged for it finds the window failed
+        // and neither answers for the transaction nor takes the gap the refusal leaves.
+        if window.epoch == self.epoch {
+            window.failed.get_or_insert(Failure::Publish);
+        }
+        window.gap = Some(Gap);
+        window.careful.owe(tracker, source);
+        let warn = !mem::replace(&mut window.careful.warned, true);
+        drop(window);
+        self.inner.phase_changed.notify_waiters();
+        if warn {
+            warn!(
+                target: "ruststream_rdkafka",
+                pipeline = %self.inner.id,
+                topic,
+                error = %error,
+                "the cluster refused a producer batch, so its records are published one at a time \
+                 until they commit; if each is taken alone, set the producer's message.max.bytes \
+                 at least 100 bytes below the topic's max.message.bytes",
+            );
+        }
+        true
+    }
+
     /// Fails the window for the publish admitted here, which ended with `error`, and says why it
-    /// did: superseded where the window's transaction was ended under it, and the window had
-    /// failed already or is gone, so the failure is not this publish's own. A producer that died,
-    /// fenced by another instance for example, refuses any record, so that is no record's own
-    /// failure either.
+    /// Fails the window for the publish admitted here, which ended with `error`, and says why it
+    /// did. `queued` says the record left for the cluster, so an error that is not the end of the
+    /// transaction is the cluster's refusal of it. A producer that died, fenced by another
+    /// instance for example, refuses any record, so that is no record's own failure.
     ///
-    /// The client purges the neighbours of a record in the breath it refuses it in, so theirs may
-    /// be heard of first: such a publish waits [`CULPRIT_WAIT`] for one that failed on its own.
-    /// Where none does, the first to run out of the wait answers for the transaction, so that a
-    /// record whose every publish ends so still reaches its cap.
-    async fn fail(&mut self, error: &KafkaError) -> Refused {
-        // Also where the publish is dropped in the wait: its transaction is over.
+    /// Where the window's transaction was ended under the publish, the failure is its own only if
+    /// nothing else can have ended it: the window had not failed, no refusal left a
+    /// [gap](Window::gap), and no other publish was in flight beside it. So a record whose every
+    /// publish ends so still reaches its cap. One in company turns the pipeline careful, and is
+    /// alone the next time.
+    fn fail(
+        &mut self,
+        error: &KafkaError,
+        queued: bool,
+        tracker: Option<&Arc<CommitTracker>>,
+        source: &RecordPosition,
+    ) -> Refused {
         self.failed = true;
         let ended = ends_with_the_transaction(error);
-        let deadline = Instant::now() + CULPRIT_WAIT;
-        let mut waited = !ended;
-        loop {
-            let moved = self.inner.phase_changed.notified();
-            let dead = self.inner.publisher.producer_failed();
-            {
-                let mut window = self.inner.window.lock().expect("window mutex poisoned");
-                let gone = window.epoch != self.epoch;
-                if ended && (gone || window.failed.is_some()) {
-                    return Refused::Superseded;
-                }
-                if waited || dead {
-                    // Under the lock of the look above, so one purged publish answers and no
-                    // second.
-                    if !gone {
-                        window.failed.get_or_insert(Failure::Publish);
-                    }
-                    drop(window);
-                    self.inner.phase_changed.notify_waiters();
-                    // A window that is gone may have had another producer than the one asked.
-                    return if dead && !gone {
-                        Refused::Superseded
-                    } else {
-                        Refused::Own
-                    };
-                }
-            }
-            waited = timeout_at(deadline, moved).await.is_err();
+        // Ahead of the window's lock: the producer in use is behind a lock of its own.
+        let dead = self.inner.publisher.producer_failed();
+        let mut window = self.inner.window.lock().expect("window mutex poisoned");
+        let gone = window.epoch != self.epoch;
+        if ended && (gone || window.failed.is_some()) {
+            return Refused::Superseded;
         }
+        // A window that is gone may have had another producer than the one asked.
+        // Superseded says nothing against the record: it is read again whatever the handler
+        // answers, `drop()` included.
+        let cause = if !ended && (gone || !dead) {
+            if queued {
+                window.gap = Some(Gap);
+            }
+            Refused::Own
+        } else if (dead && !gone) || window.gap.take().is_some() {
+            Refused::Superseded
+        } else if self.ticket != window.admissions {
+            if let Some(tracker) = tracker {
+                window.careful.owe(tracker, source);
+            }
+            Refused::Superseded
+        } else {
+            Refused::Own
+        };
+        // Under the lock of the look above, so one purged publish answers and no second.
+        if !gone {
+            window.failed.get_or_insert(Failure::Publish);
+        }
+        drop(window);
+        self.inner.phase_changed.notify_waiters();
+        cause
     }
+}
+
+/// Whether the cluster can answer a whole producer batch with `error`, so that a publish may get
+/// it for a record beside its own.
+fn refuses_a_batch(error: &KafkaError) -> bool {
+    use RDKafkaErrorCode as Code;
+    let KafkaError::Publish(source) = error else {
+        return false;
+    };
+    matches!(
+        source
+            .downcast_ref::<ClientError>()
+            .and_then(ClientError::rdkafka_error_code),
+        Some(
+            Code::InvalidMessage
+                | Code::MessageSizeTooLarge
+                | Code::MessageBatchTooLarge
+                | Code::InvalidTimestamp
+                | Code::PolicyViolation
+                | Code::InvalidRecord
+                | Code::InvalidDifferentRecord
+        )
+    )
 }
 
 /// Whether `error` is what a publish gets when its transaction is ended under it: the record was
@@ -1837,17 +2036,27 @@ impl Drop for Admitted<'_> {
         let Ok(mut window) = self.inner.window.lock() else {
             return;
         };
+        // The record left behind may still be refused, and nobody hears of the gap that leaves:
+        // ahead of the epoch guard, as the gap outlives its window.
+        if !self.answered {
+            window.gap = Some(Gap);
+        }
         // The epoch guard keeps a slow publish from an already-torn-down window off its
         // successor.
         if window.epoch != self.epoch {
             return;
         }
         window.publishing -= 1;
+        window.abandoned |= !self.answered;
         if self.failed {
             window.failed.get_or_insert(Failure::Publish);
         }
         let wake = self.failed || (window.publishing == 0 && window.failed.is_some());
+        let freed = window.publishing == 0 && mem::take(&mut window.careful.queued);
         drop(window);
+        if freed {
+            self.inner.phase_changed.notify_waiters();
+        }
         if wake {
             self.inner.interrupted.notify_one();
         }
@@ -2050,6 +2259,7 @@ fn end_window(inner: &PipelineInner) {
         window.commit_sent = false;
         window.hurried = false;
         window.failed = None;
+        window.abandoned = false;
         window.epoch += 1;
     }
     inner.reread_lost();
@@ -2804,15 +3014,28 @@ impl Publisher for EosPipeline {
     /// [`KafkaError::TransactionOutcomeUnknown`] when the window before has not had its commit
     /// answered within the transaction's time.
     ///
+    /// A broker refuses a producer batch whole, so a record it will not take (too large for the
+    /// topic, say) fails the publishes batched with it. Where another publish was in flight, such a
+    /// refusal is no attempt of any record. The pipeline then publishes one record at a time until
+    /// those records are committed, and a refusal of a lone publish is that record's own. It is
+    /// logged once. So the guilty record is refused once more than `max_attempts(..)` says, and its
+    /// handler may run more often still. The window after a refusal may be aborted too, and its
+    /// records delivered again. A producer whose `message.max.bytes` is at least 100 bytes below
+    /// the topic's `max.message.bytes` refuses a large record itself, and the records beside it
+    /// are not touched.
+    ///
     /// A handler that answers `drop()` to a failed publish gives the record up: the replay passes
-    /// over it. A `retry()` after a publish whose transaction did not open, or that waited out an
+    /// over it. After a refusal shared by a batch a `drop()` is not final: the record comes back
+    /// once more, alone, and a `drop()` there is. A `retry()` after a publish whose transaction did not open, or that waited out an
     /// unanswered commit, is no attempt of the record: an outage spends none of `max_attempts(..)`.
     /// A record on its last attempt (always with `max_attempts(1)`, or with `dead_letter` and no
     /// cap) is still sent to the dead letter by such a `retry()`.
     ///
     /// # Cancel safety
     ///
-    /// Not cancel safe: dropping the future may leave the record in the window's transaction.
+    /// Not cancel safe: dropping the future may leave the record in the window's transaction. A
+    /// handler that drops its publish in every window keeps a bad record of the same windows from
+    /// reaching its cap.
     ///
     /// # Panics
     ///
@@ -2846,17 +3069,26 @@ impl Publisher for EosPipeline {
             Ok(admitted) => admitted,
             Err(error) => return refused(error, msg),
         };
+        let topic = msg.name();
+        // Set where the client refused the record at once: it was never queued, so no batch.
+        let mut unqueued = false;
         let sent = self
             .inner
             .publisher
-            .publish_in_transaction(msg, Some(options.record()))
+            .publish_in_transaction(msg, Some(options.record()), &mut unqueued)
             .await;
+        admitted.answered = true;
         if let Err(refused) = &sent {
-            // Ahead of `admitted`, whose drop wakes the window to abort. Boxed, so a publish that
-            // succeeds holds nothing of the wait.
-            match Box::pin(admitted.fail(refused.error())).await {
-                Refused::Own => self.note_own_failure(source, refused.error()),
-                cause => self.note_failed(source, cause),
+            // Ahead of `admitted`, whose drop wakes the window to abort.
+            if !unqueued && self.refused_in_company(&mut admitted, refused.error(), source, topic) {
+                // Nothing is found against this record: the replay answers for it.
+                self.note_failed(source, Refused::Superseded);
+            } else {
+                let tracker = self.tracker_read(source);
+                match admitted.fail(refused.error(), !unqueued, tracker.as_ref(), source) {
+                    Refused::Own => self.note_own_failure(source, refused.error()),
+                    cause => self.note_failed(source, cause),
+                }
             }
         }
         sent
@@ -2868,7 +3100,6 @@ mod model;
 
 #[cfg(test)]
 mod tests {
-    use super::capture::capture;
     #[cfg(feature = "testing")]
     use std::num::NonZeroU32;
     use std::pin::pin;
@@ -2876,8 +3107,8 @@ mod tests {
     use std::{error::Error, future::poll_fn, iter::successors, thread};
 
     use futures::StreamExt as _;
-    #[cfg(feature = "testing")]
     use futures::executor::block_on;
+    use futures::future::join;
     #[cfg(feature = "testing")]
     use futures::poll;
     use rdkafka::mocking::MockCluster;
@@ -2899,9 +3130,12 @@ mod tests {
     use tokio::time::sleep;
     use tokio::time::timeout;
 
+    use super::capture::capture;
     use super::*;
     #[cfg(feature = "testing")]
     use crate::context::KafkaBatchContext;
+    #[cfg(feature = "testing")]
+    use crate::publisher::batches::OVERSIZED;
     use crate::{Commit, KafkaBroker, KafkaPublish, KafkaSubscriber, KafkaTopic, StartOffset};
     #[cfg(feature = "testing")]
     use crate::{KafkaMessage, KafkaOptions, KafkaPosition, KafkaTopics};
@@ -5448,11 +5682,13 @@ mod tests {
         );
     }
 
-    /// The cluster refuses one record, and the client purges the publishes of its neighbours in
-    /// the same breath: whichever is heard of first, only the refused record's is an attempt.
+    /// Has the cluster refuse one publish with `code` while its neighbours wait behind it, all of
+    /// them retried, and asserts the refused record comes back as attempt `first` and the others
+    /// as their first.
     #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_publish_purged_with_a_refused_one_counts_no_retry() {
+    // The mock cluster is not `Send`, and the test drives this on its own thread.
+    #[allow(clippy::future_not_send)]
+    async fn purged_with(code: RDKafkaRespErr, first: u64) {
         const NEIGHBOURS: usize = 16;
         let cluster = MockCluster::new(1).expect("mock cluster");
         for topic in ["in", "out", "late"] {
@@ -5492,10 +5728,7 @@ mod tests {
         cluster
             .broker_round_trip_time(1, Duration::from_millis(300))
             .expect("delay");
-        cluster.request_errors(
-            RDKafkaApiKey::Produce,
-            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE],
-        );
+        cluster.request_errors(RDKafkaApiKey::Produce, &[code]);
         let mut publishing = Vec::new();
         for (index, delivery) in deliveries.into_iter().enumerate() {
             let pipeline = pipeline.clone();
@@ -5525,7 +5758,7 @@ mod tests {
             attempts.push(delivery_of(&mut subscriber).await.redelivery_count());
         }
         let mut expected = vec![Some(1); NEIGHBOURS + 1];
-        expected[0] = Some(2);
+        expected[0] = Some(first);
         assert_eq!(attempts, expected);
     }
 
@@ -5605,6 +5838,399 @@ mod tests {
         assert_eq!(again[0].redelivery_count(), Some(1));
     }
 
+    /// The cluster refuses one record, and the client purges the publishes of its neighbours in
+    /// the same breath: whichever is heard of first, only the refused record's is an attempt.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_publish_purged_with_a_refused_one_counts_no_retry() {
+        // A refusal no batch gets is the refused record's own.
+        purged_with(
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+            2,
+        )
+        .await;
+    }
+
+    /// The refusal is one a whole batch can get, and the neighbours were in flight beside the
+    /// refused publish: nobody's attempt, the refused record's included.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_counts_where_a_batch_refusal_is_answered_in_company() {
+        purged_with(RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE, 1).await;
+    }
+
+    /// A publish dropped before its answer (a handler's `timeout`, say) leaves its record in the
+    /// client's queue, where the next one of the window joins its batch: that one is not alone.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_publish_beside_an_abandoned_one_is_not_alone() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        for topic in ["in", "out"] {
+            cluster.create_topic(topic, 1, 1).expect("topic");
+        }
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            // Keeps both records in one batch.
+            .producer_config("linger.ms", "300")
+            .connect()
+            .await
+            .expect("connect");
+        let pipeline = KafkaEosPublish::new("abandoned")
+            .commit_interval(Duration::from_secs(30))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        for _ in 0..2 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let mut subscriber = reading(&broker, "abandoned", "abandoned").await;
+        let left = delivery_of(&mut subscriber).await;
+        let beside = delivery_of(&mut subscriber).await;
+        let to = |delivery: &KafkaMessage| EosOptions::default().source(delivery.record_position());
+        // Opens the window, and has the client know the topic.
+        pipeline
+            .publish(OutgoingMessage::new("out", b"output"), Some(&to(&left)))
+            .await
+            .expect("publish into a window");
+        cluster.request_errors(
+            RDKafkaApiKey::Produce,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE],
+        );
+        let abandoned = timeout(
+            Duration::ZERO,
+            pipeline.publish(OutgoingMessage::new("out", b"left"), Some(&to(&left))),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the publish was answered at once");
+        pipeline
+            .publish(OutgoingMessage::new("out", b"beside"), Some(&to(&beside)))
+            .await
+            .expect_err("the batch is refused");
+        beside.nack(true).await.expect("retry");
+        left.nack(true).await.expect("retry");
+
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            attempts.push(delivery_of(&mut subscriber).await.redelivery_count());
+        }
+        // The first gave its publish up and asked for the retry itself.
+        assert_eq!(attempts, [Some(2), Some(1)]);
+    }
+
+    /// A handler that abandons the publish of its own record and asks for the retry spends an
+    /// attempt each time, although the record is refused only after it has answered.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retry_after_an_abandoned_publish_is_counted_every_time() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        for topic in ["in", "out"] {
+            cluster.create_topic(topic, 1, 1).expect("topic");
+        }
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let pipeline = KafkaEosPublish::new("abandons")
+            .commit_interval(Duration::from_millis(200))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut subscriber = reading(&broker, "abandons", "abandons").await;
+        for attempt in 1..=5 {
+            let delivery = delivery_of(&mut subscriber).await;
+            assert_eq!(delivery.redelivery_count(), Some(attempt));
+            let options = EosOptions::default().source(delivery.record_position());
+            cluster.request_errors(
+                RDKafkaApiKey::Produce,
+                &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE],
+            );
+            let abandoned = timeout(
+                Duration::ZERO,
+                pipeline.publish(OutgoingMessage::new("out", b"output"), Some(&options)),
+            )
+            .await;
+            assert!(abandoned.is_err(), "the publish was answered at once");
+            delivery.nack(true).await.expect("retry");
+        }
+    }
+
+    const WINDOW_LINGER: Duration = Duration::from_millis(100);
+    const WINDOW_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// A pipeline whose publishes lie in the cluster's batches, and a subscription of it that
+    /// has `records` of `in` to read.
+    #[cfg(feature = "testing")]
+    async fn batched(
+        id: &str,
+        records: usize,
+    ) -> (ConnectedKafkaBroker, EosPipeline, KafkaSubscriber) {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        for _ in 0..records {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let pipeline = KafkaEosPublish::new(id)
+            .commit_interval(WINDOW_LINGER)
+            .transaction_timeout(WINDOW_DEADLINE)
+            .pair(&broker)
+            .await
+            .expect("pair");
+        pipeline.inner.publisher.batches().turn_on();
+        let subscriber = reading(&broker, id, id).await;
+        (broker, pipeline, subscriber)
+    }
+
+    /// Publishes to `destination` for the record `source` names, saying whether it went.
+    #[cfg(feature = "testing")]
+    async fn sent_for(pipeline: &EosPipeline, destination: &str, source: RecordPosition) -> bool {
+        let options = EosOptions::default().source(source);
+        pipeline
+            .publish(
+                OutgoingMessage::new(destination, destination.as_bytes()),
+                Some(&options),
+            )
+            .await
+            .is_ok()
+    }
+
+    #[cfg(feature = "testing")]
+    fn careful(pipeline: &EosPipeline) -> bool {
+        let mut window = pipeline.inner.window.lock().expect("window mutex poisoned");
+        window.careful.is_on()
+    }
+
+    /// Has two records refused in one batch and reads both again: the pipeline is careful now.
+    #[cfg(feature = "testing")]
+    async fn refused_together(
+        pipeline: &EosPipeline,
+        subscriber: &mut KafkaSubscriber,
+    ) -> [KafkaMessage; 2] {
+        let (first, second) = (delivery_of(subscriber).await, delivery_of(subscriber).await);
+        let sent = join(
+            sent_for(pipeline, OVERSIZED, first.record_position()),
+            sent_for(pipeline, "out", second.record_position()),
+        )
+        .await;
+        assert_eq!(sent, (false, false), "one batch, refused whole");
+        first.nack(true).await.expect("retry");
+        second.nack(true).await.expect("retry");
+        let read = [delivery_of(subscriber).await, delivery_of(subscriber).await];
+        for record in &read {
+            assert_eq!(record.redelivery_count(), Some(1), "nobody's attempt");
+        }
+        assert!(careful(pipeline));
+        read
+    }
+
+    /// Nothing is found against a record refused in company, nor against the one purged for the
+    /// gap that leaves: its `drop()` is not final. The one refused again, alone, is given up.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_is_final_only_for_a_record_refused_on_its_own() {
+        let (_broker, pipeline, mut subscriber) = batched("dropped-together", 2).await;
+        let (first, second) = (
+            delivery_of(&mut subscriber).await,
+            delivery_of(&mut subscriber).await,
+        );
+        let sent = join(
+            sent_for(&pipeline, OVERSIZED, first.record_position()),
+            sent_for(&pipeline, "out", second.record_position()),
+        )
+        .await;
+        assert_eq!(sent, (false, false), "one batch, refused whole");
+        first.nack(false).await.expect("drop");
+        second.nack(false).await.expect("drop");
+
+        let first = delivery_of(&mut subscriber).await;
+        let second = delivery_of(&mut subscriber).await;
+        assert_eq!((first.offset(), second.offset()), (0, 1), "both are back");
+        assert!(
+            !sent_for(&pipeline, "out", first.record_position()).await,
+            "purged for the gap"
+        );
+        first.nack(false).await.expect("drop");
+        // It published nothing here, so the replay alone brings it back.
+        drop(second);
+
+        let first = delivery_of(&mut subscriber).await;
+        let second = delivery_of(&mut subscriber).await;
+        assert_eq!((first.offset(), second.offset()), (0, 1), "both are back");
+        assert!(!sent_for(&pipeline, OVERSIZED, first.record_position()).await);
+        first.nack(false).await.expect("drop");
+        // It published nothing here, so the replay alone brings it back.
+        drop(second);
+
+        assert_eq!(delivery_of(&mut subscriber).await.offset(), 1);
+    }
+
+    /// A handler that polls one publish and then awaits another of a careful pipeline holds the
+    /// second behind the first only until the window gives up on it: the second is answered, as
+    /// superseded, and the record is read again.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_behind_one_no_longer_polled_is_freed_with_the_window() {
+        let (_broker, pipeline, mut subscriber) = batched("unpolled", 2).await;
+        let [first, second] = refused_together(&pipeline, &mut subscriber).await;
+        let mut left = pin!(sent_for(&pipeline, "out", first.record_position()));
+        assert!(timeout(Duration::ZERO, &mut left).await.is_err());
+
+        let asked = Instant::now();
+        let sent = timeout(
+            Duration::from_secs(60),
+            sent_for(&pipeline, "out", second.record_position()),
+        )
+        .await;
+
+        assert_eq!(sent, Ok(false), "answered, not held for ever");
+        assert!(asked.elapsed() >= WINDOW_DEADLINE, "freed by the deadline");
+    }
+
+    /// The publish dropped while it waits its turn was never queued, so the one it waited for is
+    /// still alone and its refusal is its record's own.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_dropped_while_it_waits_leaves_the_one_before_it_alone() {
+        let (_broker, pipeline, mut subscriber) = batched("queued", 2).await;
+        let [first, second] = refused_together(&pipeline, &mut subscriber).await;
+        let mut ahead = pin!(sent_for(&pipeline, OVERSIZED, first.record_position()));
+        assert!(timeout(Duration::ZERO, &mut ahead).await.is_err());
+        let waiting = sent_for(&pipeline, "out", second.record_position());
+        assert!(timeout(Duration::ZERO, waiting).await.is_err());
+
+        assert!(!ahead.await, "refused");
+        first.nack(true).await.expect("retry");
+        second.nack(true).await.expect("retry");
+
+        let again = delivery_of(&mut subscriber).await;
+        assert_eq!(again.redelivery_count(), Some(2));
+    }
+
+    /// Two publishes of one record joined lie in one batch the first time. Careful, the pipeline
+    /// sends them one after the other, and the refused one answers for itself: after one round
+    /// purged for the gap the first refusal left, which is nobody's. It says so once.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn publishes_of_one_record_joined_end_by_being_sent_one_at_a_time() {
+        let (log, _guard) = capture();
+        let (_broker, pipeline, mut subscriber) = batched("joined", 1).await;
+        for attempt in [1, 1, 1, 2] {
+            let delivery = delivery_of(&mut subscriber).await;
+            assert_eq!(delivery.redelivery_count(), Some(attempt));
+            let sent = join(
+                sent_for(&pipeline, OVERSIZED, delivery.record_position()),
+                sent_for(&pipeline, "out", delivery.record_position()),
+            )
+            .await;
+            assert!(!sent.0, "{attempt}");
+            delivery.nack(true).await.expect("retry");
+        }
+        assert_eq!(log.count("WARN"), 1, "{:?}", log.of("WARN"));
+    }
+
+    /// Two handlers of one batch subscription hold a batch each: refused together, neither
+    /// batch's records lose an attempt.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn two_batches_refused_in_one_producer_batch_lose_no_attempt() {
+        let (_broker, pipeline, mut subscriber) = batched("batches", 2).await;
+        {
+            let mut batches = pin!(subscriber.batches(ruststream::nonzero!(1)));
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let mut records = Vec::new();
+                poll_fn(|cx| batches.as_mut().poll_fill(cx, &mut records))
+                    .await
+                    .expect("open")
+                    .expect("readable");
+                held.push(records);
+            }
+            let position =
+                |records: &[KafkaMessage]| KafkaBatchContext::build(&records[0]).position();
+            let sent = join(
+                sent_for(&pipeline, OVERSIZED, position(&held[0])),
+                sent_for(&pipeline, "out", position(&held[1])),
+            )
+            .await;
+            assert_eq!(sent, (false, false));
+            for record in held.into_iter().flatten() {
+                record.nack(true).await.expect("retry");
+            }
+        }
+        for _ in 0..2 {
+            let again = delivery_of(&mut subscriber).await;
+            assert_eq!(again.redelivery_count(), Some(1));
+        }
+    }
+
+    /// A seek, or a revoke, takes the records a careful pipeline waits for away from it, and the
+    /// publishes go together again.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_or_a_revoke_ends_the_careful_publishing() {
+        for revoke in [false, true] {
+            let id = if revoke { "revoked" } else { "sought" };
+            let (_broker, pipeline, mut subscriber) = batched(id, 2).await;
+            let [first, _second] = refused_together(&pipeline, &mut subscriber).await;
+            if revoke {
+                let position = first.record_position();
+                let read = position.read().expect("a delivery's position");
+                let tracker = pipeline.tracker_of(read.partition()).expect("tracked");
+                tracker.reposition(&Str::from_static("in"), 0);
+            } else {
+                subscriber
+                    .seeker()
+                    .seek(KafkaPosition::topic_offset("in", 0, 0))
+                    .await
+                    .expect("seek");
+            }
+            assert!(!careful(&pipeline), "revoke: {revoke}");
+        }
+    }
+
+    /// Careful is a state of one pipeline: another one writing the same topic goes on as before.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_careful_pipeline_holds_back_no_other() {
+        let (broker, first, mut subscriber) = batched("careful", 2).await;
+        refused_together(&first, &mut subscriber).await;
+        let other = KafkaEosPublish::new("other")
+            .commit_interval(WINDOW_LINGER)
+            .pair(&broker)
+            .await
+            .expect("pair");
+        other.inner.publisher.batches().turn_on();
+        let mut subscriber = reading(&broker, "other", "other").await;
+        let one = delivery_of(&mut subscriber).await;
+        let two = delivery_of(&mut subscriber).await;
+        // Opens the window.
+        assert!(sent_for(&other, "out", one.record_position()).await);
+
+        let asked = Instant::now();
+        let sent = join(
+            sent_for(&other, "out", one.record_position()),
+            sent_for(&other, "out", two.record_position()),
+        )
+        .await;
+
+        assert_eq!(sent, (true, true));
+        assert_eq!(asked.elapsed(), Duration::from_millis(10), "in one batch");
+        assert!(!careful(&other));
+    }
+
     /// What an ended transaction answers is this publish's own only while the window it was
     /// admitted into is sound; any other error is its own whatever the window holds.
     #[cfg(feature = "testing")]
@@ -5624,24 +6250,74 @@ mod tests {
             RDKafkaErrorCode::MessageSizeTooLarge,
         ));
         let window = || pipeline.inner.window.lock().expect("not poisoned");
+        let source = delivery.record_position();
+        let mut fail = |error: &KafkaError| admitted.fail(error, true, None, &source);
         // Its window was torn down and another one took its place.
         window().epoch += 1;
-        assert_eq!(admitted.fail(&purged()).await, Refused::Superseded);
+        assert_eq!(fail(&purged()), Refused::Superseded);
         assert_eq!(window().failed, None, "the successor is sound");
         window().epoch -= 1;
-        assert_eq!(
-            admitted.fail(&purged()).await,
-            Refused::Own,
-            "nothing else failed"
-        );
+        assert_eq!(fail(&purged()), Refused::Own, "nothing else failed");
         assert_eq!(window().failed, Some(Failure::Publish));
-        assert_eq!(admitted.fail(&purged()).await, Refused::Superseded);
-        assert_eq!(admitted.fail(&gone()).await, Refused::Superseded);
+        assert_eq!(fail(&purged()), Refused::Superseded);
+        assert_eq!(fail(&gone()), Refused::Superseded);
+        assert_eq!(fail(&too_large), Refused::Own, "its own error");
+    }
+
+    /// A refusal can leave a gap that no publish runs into: the next purge is then put down to it
+    /// once, however many refusals there were, and the one after is the record's own.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn refusals_with_no_purge_after_them_forgive_one_later_purge() {
+        let (_broker, pipeline, _subscriber, delivery) = one_delivery("forgiven").await;
+        let source = delivery.record_position();
+        let refused = |code| KafkaError::publish(ClientError::MessageProduction(code));
+        let mut heard = Vec::new();
+        for code in [
+            RDKafkaErrorCode::MessageSizeTooLarge,
+            RDKafkaErrorCode::TopicAuthorizationFailed,
+            RDKafkaErrorCode::PurgeQueue,
+            RDKafkaErrorCode::PurgeQueue,
+        ] {
+            let mut admitted = pipeline.admit(&source).await.expect("admitted");
+            heard.push(admitted.fail(&refused(code), true, None, &source));
+            admitted.answered = true;
+            drop(admitted);
+            // As the window's own task does after its abort.
+            pipeline.inner.publisher.abort().await.ok();
+            end_window(&pipeline.inner);
+        }
         assert_eq!(
-            admitted.fail(&too_large).await,
-            Refused::Own,
-            "its own error"
+            heard,
+            [
+                Refused::Own,
+                Refused::Own,
+                Refused::Superseded,
+                Refused::Own
+            ]
         );
+    }
+
+    /// The record of a publish dropped before its answer may still be refused, leaving a gap
+    /// nobody hears of: the purge it brings in a later window is nobody's, once.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_publish_forgives_one_later_purge() {
+        let (_broker, pipeline, _subscriber, delivery) = one_delivery("left-behind").await;
+        let source = delivery.record_position();
+        let purged =
+            || KafkaError::publish(ClientError::MessageProduction(RDKafkaErrorCode::PurgeQueue));
+        drop(pipeline.admit(&source).await.expect("admitted"));
+        let mut heard = Vec::new();
+        for _ in 0..2 {
+            // As the window's own task does.
+            pipeline.inner.publisher.abort().await.ok();
+            end_window(&pipeline.inner);
+            let mut admitted = pipeline.admit(&source).await.expect("admitted");
+            heard.push(admitted.fail(&purged(), true, None, &source));
+            admitted.answered = true;
+        }
+        assert_eq!(heard, [Refused::Superseded, Refused::Own]);
     }
 
     /// A transaction that did not open is no attempt of the record: however long the outage,
