@@ -1,5 +1,6 @@
 //! The delivery type yielded by [`KafkaSubscriber`](crate::KafkaSubscriber).
 
+use futures::future::Either;
 use std::fmt;
 use std::future::{Future, ready};
 use std::io::Write as _;
@@ -11,10 +12,10 @@ use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, Settle, Str};
 
 use crate::convert;
-use crate::eos;
+use crate::eos::{self, letter};
 use crate::record::{HeldRecord, Shared};
 use crate::seek::{KafkaPosition, KafkaSeeker, RecordPosition};
-use crate::tracker::{Batch, CommitTracker, PartitionSlot, ReadPosition};
+use crate::tracker::{Batch, CommitTracker, PartitionSlot, ReadPosition, Spent};
 
 /// Header carrying a message's partition key, mapped onto Kafka's native record key.
 ///
@@ -360,9 +361,19 @@ impl KafkaMessage {
         }
     }
 
+    /// Settles a delivery the handler does not acknowledge.
     pub(crate) fn settle(self) -> Result<(), AckError> {
+        if let Some(spent) = self.settle_record()? {
+            spent.report(self.tracker().dead_letter());
+        }
+        Ok(())
+    }
+
+    /// Settles the record, returning it where that gave it up (see
+    /// [`CommitTracker::settle_published`]).
+    fn settle_record(&self) -> Result<Option<Box<Spent>>, AckError> {
         match &self.settlement {
-            Settlement::Advisory => Ok(()),
+            Settlement::Advisory => Ok(None),
             Settlement::Tracked { slot } => self
                 .record
                 .shared()
@@ -370,14 +381,13 @@ impl KafkaMessage {
                 .settle_with(*slot, self.offset, |position, target| {
                     self.record.store(self.offset, position, target)
                 })
+                .map(|()| None)
                 .map_err(|err| AckError::Broker(Box::new(err))),
-            Settlement::Transactional { slot, .. } => {
-                self.record
-                    .shared()
-                    .tracker
-                    .settle_published(*slot, self.offset, || self.retry_count() + 1);
-                Ok(())
-            }
+            Settlement::Transactional { slot, .. } => Ok(self
+                .record
+                .shared()
+                .tracker
+                .settle_published(*slot, self.offset, || self.retry_count() + 1)),
         }
     }
 }
@@ -427,12 +437,28 @@ impl Settle for KafkaMessage {
     /// [`Commit::Transactional`](crate::Commit::Transactional) refuse such a subscription at
     /// startup instead.
     ///
+    /// Under `Commit::Transactional`, an acknowledgement after the delivery's own publish failed
+    /// counts as an attempt (see [`EosPipeline`](crate::EosPipeline)). At the cap of
+    /// `max_attempts(..)` the future sends the record to the dead letter of the registration and
+    /// resolves once the cluster has answered, within the bound a dead letter gets.
+    ///
     /// # Cancel safety
     ///
     /// Cancel safe: the watermark update is synchronous, so the future either completed or did
-    /// nothing.
+    /// nothing. The one exception is the future that sends a dead letter: dropping it gives the
+    /// letter up, with an error in the log.
     fn ack(self) -> impl Future<Output = Result<(), AckError>> {
-        ready(self.settle())
+        match self.settle_record() {
+            // Boxed, so an ordinary acknowledgement holds nothing of a letter's tries.
+            Ok(Some(spent)) if self.tracker().dead_letter().is_some() => {
+                Either::Right(Box::pin(letter::send_acked(self, spent)))
+            }
+            settled => Either::Left(ready(settled.map(|spent| {
+                if let Some(spent) = spent {
+                    spent.report(None);
+                }
+            }))),
+        }
     }
 
     /// Settles negatively. `requeue = false` drops the delivery: the offset settles so the

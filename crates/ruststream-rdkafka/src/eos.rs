@@ -1071,11 +1071,13 @@ impl PublishPolicy<ConnectedKafkaBroker> for KafkaEosPublish {
 /// A delivery acknowledged after its own publish failed comes back with the window, and that was
 /// an attempt of its record, as a `retry()` is. A reply is acknowledged so, and so is a handler
 /// that answers `ack()` to a refused publish of a slot. At the last attempt `max_attempts(..)`
-/// allows, the record is dropped with an error in the log and no dead letter, whatever the
-/// handler meant by the `ack()`: a result published "best effort" is lost with its input. A
-/// batch's publish is every record's of the batch, so they all count it. A publish refused only
-/// because another record's failure aborted the window counts for nothing. To have such a record
-/// reach its dead letter, answer `retry()` to the refused publish.
+/// allows, the record goes to the declared dead letter, its payload and headers with the retry
+/// count one higher. The broker sends that copy itself, past the transforms and publish layers of
+/// `.out_retry(..)`, and `.error` does not hear of it. With no dead letter declared the record is
+/// dropped with an error in the log. A batch's publish is every record's of the batch, so they all
+/// count it and go together. A publish refused only because another record's failure aborted the
+/// window counts for nothing. To have such a record's dead letter pass `.out_retry(..)`, answer
+/// `retry()` to the refused publish.
 ///
 /// A handler still running when its window aborts is running for a record that is delivered
 /// again. What it publishes from then on under a position taken from its delivery is refused,
@@ -2612,7 +2614,9 @@ fn decode_source(value: &str) -> Option<RecordPosition> {
 ///
 /// A reply the cluster does not take, one too large for example, is acknowledged too, and the
 /// record is read again. That counts as an attempt: at the cap of `max_attempts(..)` the record
-/// is dropped with an error in the log, and no dead letter is sent (see [`EosPipeline`]).
+/// goes to the declared dead letter, past the transforms and publish layers of `.out_retry(..)`,
+/// and `.error` does not hear of it. With none declared it is dropped with an error in the log. A
+/// batch of replies takes all its records there (see [`EosPipeline`]).
 ///
 /// Write both: the transform on the mount, and
 /// [`Commit::Transactional`](crate::Commit::Transactional) with the pipeline's id on the
@@ -2834,6 +2838,8 @@ mod model;
 #[cfg(test)]
 mod tests {
     use super::capture::capture;
+    #[cfg(feature = "testing")]
+    use std::num::NonZeroU32;
     use std::pin::pin;
     #[cfg(feature = "testing")]
     use std::{error::Error, future::poll_fn, iter::successors, thread};
@@ -3169,6 +3175,117 @@ mod tests {
             !tracker.first_bypass(read.slot(), source.offset()),
             "the warning is given"
         );
+    }
+
+    /// The delivery is acknowledged at its last attempt once no letter can leave: the broker is
+    /// closed, or the pipeline is gone with its subscription.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledged_record_with_no_way_to_its_dead_letter_is_lost_with_one_error() {
+        for closed in [true, false] {
+            let (log, _guard) = capture();
+            let broker = KafkaBroker::new(["localhost:9092"])
+                .connect_in_process()
+                .await
+                .expect("connect in process");
+            let id = format!("lost-{closed}");
+            let (subscriber, delivery) = first_delivery(&broker, &id).await;
+            let pipeline = KafkaEosPublish::new(&id).pair(&broker).await.expect("pair");
+            let tracker = Arc::clone(delivery.tracker());
+            tracker.declare_dead_letter("dead");
+            tracker.declare_cap(NonZeroU32::new(1));
+            let too_large = vec![0; 2_000_000];
+            let refused = pipeline
+                .publish(
+                    OutgoingMessage::new("out", &too_large),
+                    Some(&EosOptions::default().source(delivery.record_position())),
+                )
+                .await;
+            assert!(refused.is_err(), "the cluster takes no record this large");
+            if closed {
+                broker.shutdown().await.expect("shutdown");
+            } else {
+                drop((subscriber, pipeline));
+                tracker.keeper.lock().expect("keeper mutex poisoned").take();
+                // The failed window's task holds the pipeline until its abort is done.
+                sleep(Duration::from_secs(1)).await;
+                assert!(tracker.pipeline.get().and_then(|link| link.get()).is_none());
+            }
+
+            delivery.ack().await.expect("settled all the same");
+
+            let mut lost = log.of("ERROR");
+            lost.retain(|line| line.contains("dead letter"));
+            assert_eq!(lost.len(), 1, "closed: {closed}, {:?}", log.of("ERROR"));
+            assert!(lost[0].contains("NOT sent"), "closed: {closed}, {lost:?}");
+        }
+    }
+
+    /// A seek or a revoke between the acknowledgement and the claim of its dead letter: no letter
+    /// leaves, and the record is named once.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledged_record_repositioned_before_its_dead_letter_is_named_once() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let (_subscriber, delivery) = first_delivery(&broker, "moved").await;
+        let pipeline = KafkaEosPublish::new("moved")
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let tracker = Arc::clone(delivery.tracker());
+        tracker.declare_dead_letter("dead");
+        tracker.declare_cap(NonZeroU32::new(1));
+        let too_large = vec![0; 2_000_000];
+        let refused = pipeline
+            .publish(
+                OutgoingMessage::new("out", &too_large),
+                Some(&EosOptions::default().source(delivery.record_position())),
+            )
+            .await;
+        assert!(refused.is_err(), "the cluster takes no record this large");
+
+        let acknowledged = delivery.ack();
+        tracker.reposition(&Str::from("in"), 0);
+        acknowledged.await.expect("settled all the same");
+
+        let cluster = pipeline.inner.publisher.state().in_process();
+        assert!(cluster.expect("in process").published("dead").is_empty());
+        let mut unsent = log.of("WARN");
+        unsent.retain(|line| line.contains("was not sent"));
+        assert_eq!(unsent.len(), 1, "{:?}", log.of("WARN"));
+        for part in [
+            "a seek or a revoke moved its partition",
+            "topic=in ",
+            "partition=0 ",
+            "offset=0 ",
+            "dead_letter=dead",
+        ] {
+            assert!(unsent[0].contains(part), "{part} in {unsent:?}");
+        }
+    }
+
+    /// The first delivery of a subscription of "in" registered under the pipeline `id`.
+    #[cfg(feature = "testing")]
+    async fn first_delivery(
+        broker: &ConnectedKafkaBroker,
+        id: &str,
+    ) -> (KafkaSubscriber, KafkaMessage) {
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut subscriber = reading(broker, id, id).await;
+        let delivery = pin!(subscriber.stream())
+            .next()
+            .await
+            .expect("a delivery")
+            .expect("it is readable");
+        (subscriber, delivery)
     }
 
     /// A pipeline of another connection has no way to the subscription, so it cannot hold the

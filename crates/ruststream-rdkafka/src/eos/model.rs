@@ -445,15 +445,32 @@ async fn retry(
 }
 
 /// Acknowledges a delivery. After a publish of its own failed that is an attempt of the record,
-/// and at the cap the record is given up with no dead letter.
-async fn acknowledge(record: KafkaMessage, input: Input, outcome: Outcome, notes: &Shared) {
+/// and at the cap the record is given up: with a dead letter declared it has exactly one letter,
+/// this acknowledgement's own unless another delivery of it has given it up or lettered it.
+async fn acknowledge(
+    pipelines: &Pipelines,
+    record: KafkaMessage,
+    input: Input,
+    outcome: Outcome,
+    notes: &Shared,
+) {
+    // The inputs whose record this acknowledgement gives up: its reading, and what it owes.
+    let mut spent = None;
     if outcome.acked_counts {
         let attempt = record.redelivery_count().expect("a transactional delivery");
         let now = reading(&record);
         if attempt >= CAP {
-            if record.generations().0 >= now.1 {
-                note_given_up(&record, input, notes);
-                lock(notes).excused.insert(input);
+            let (generation, current) = record.generations();
+            if generation >= now.1 {
+                let mut notes = lock(notes);
+                let first = notes.given_up.get(&input) != Some(&now)
+                    && notes.lettered.get(&input).is_none_or(|sent| sent.0 != now);
+                let declared = record.tracker().is_dead_letter(DEAD);
+                spent = Some((now, current, declared, first));
+                notes.given_up.insert(input, now);
+                if !declared {
+                    notes.excused.insert(input);
+                }
             }
         } else if let Some((counted_in, expected)) = lock(notes).attempts.get_mut(&input)
             && *counted_in == now
@@ -461,7 +478,40 @@ async fn acknowledge(record: KafkaMessage, input: Input, outcome: Outcome, notes
             *expected = (attempt + 1).max(*expected);
         }
     }
+    let letters = || {
+        let publisher = &pipelines.own.inner.publisher;
+        let cluster = publisher.state().in_process().expect("in process");
+        cluster
+            .published(DEAD)
+            .iter()
+            .filter(|sent| parse(&String::from_utf8_lossy(sent.payload())) == input)
+            .count()
+    };
+    let before = letters();
     record.ack().await.expect("ack");
+    let Some((reading, generation, declared, first)) = spent else {
+        return;
+    };
+    let arrived = letters() - before;
+    let owed = usize::from(declared && first);
+    let mut notes = lock(notes);
+    if arrived != owed {
+        let seen = format!(
+            "{} has {arrived} letters for its acknowledgement, {owed} owed",
+            name(input)
+        );
+        notes.broken.get_or_insert(seen);
+    }
+    if arrived > 0 {
+        notes.lettered.insert(input, (reading, generation));
+        if outcome.published {
+            notes.both.insert(input);
+        }
+        notes
+            .log
+            .push(format!("{} dead letter: sent at its ack", name(input)));
+    }
+    drop(notes);
 }
 
 /// Notes a record that `drop()` gives up: its own publish failed, and no seek or revoke has
@@ -640,7 +690,7 @@ async fn handle(
                 }
                 record.nack(false).await.expect("reject");
             }
-            _ => acknowledge(record, input, outcome, notes).await,
+            _ => acknowledge(pipelines, record, input, outcome, notes).await,
         }
     }
 }

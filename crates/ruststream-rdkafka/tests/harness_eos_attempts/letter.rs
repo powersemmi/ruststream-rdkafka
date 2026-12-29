@@ -181,7 +181,7 @@ pub(super) async fn reply_as_told(
 }
 
 /// The abort that record 2's refused reply causes does not run the dead-lettered record again.
-/// Record 2 spends its only attempt on that reply and is dropped with no letter of its own.
+/// Record 2 spends its only attempt on that reply, and its letter leaves for the acknowledgement.
 #[tokio::test(start_paused = true)]
 async fn a_reply_handler_has_one_reply_or_one_letter() {
     let calls = Calls::default();
@@ -198,7 +198,7 @@ async fn a_reply_handler_has_one_reply_or_one_letter() {
         chunk(2, &[POISON, attempt(Publish::Yes, Answer::Ack)])
     );
     assert_eq!(calls.of(1), [""]);
-    assert_eq!(letters!(tb), [1]);
+    assert_eq!(letters!(tb), [1, 2]);
     assert_eq!(calls.of(2), [""]);
     assert_eq!(results!(tb), Vec::<u64>::new());
     tb.shutdown().await.expect("shutdown");
@@ -456,7 +456,7 @@ pub(super) fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
 
 /// A record the cluster takes and whose dead letter, with its added headers, it refuses as too
 /// large.
-fn oversized(id: u64, tries: &[Try]) -> Chunk {
+pub(super) fn oversized(id: u64, tries: &[Try]) -> Chunk {
     let mut chunk = chunk(id, tries);
     let bare = serde_json::to_vec(&chunk)
         .expect("a chunk serializes")
