@@ -4,6 +4,9 @@
 
 use std::fmt::{Debug, Write as _};
 
+use rdkafka::message::{Headers as _, Message as _};
+use ruststream::HeaderMap;
+use ruststream_rdkafka::PARTITION_KEY_HEADER;
 use tokio::sync::Notify;
 use tokio::task;
 use tokio::time::Instant;
@@ -619,4 +622,62 @@ async fn a_shutdown_reports_a_letter_the_client_still_has() {
         "{error}"
     );
     broker.shutdown().await.expect("shutdown");
+}
+
+/// The headers that give a seeded record a key.
+pub(super) fn keyed() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(PARTITION_KEY_HEADER, "tenant-1");
+    headers
+}
+
+/// A record as Kafka holds it: its key, its payload and its headers.
+type Held = (
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Vec<(String, Option<Vec<u8>>)>,
+);
+
+/// The record at `offset` of the single partition of `topic`.
+fn record_at(url: &str, topic: &str, offset: i64) -> Held {
+    let probe: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .set("group.id", unique("letter-probe"))
+        .set("enable.auto.commit", "false")
+        .create()
+        .expect("probe consumer");
+    let mut from = TopicPartitionList::new();
+    from.add_partition_offset(topic, 0, Offset::Offset(offset))
+        .expect("offset");
+    probe.assign(&from).expect("assign");
+    let record = probe
+        .poll(PROMPT)
+        .expect("the record is there")
+        .expect("the record is readable");
+    let headers = record.headers().map_or_else(Vec::new, |headers| {
+        headers
+            .iter()
+            .map(|header| (header.key.to_owned(), header.value.map(<[u8]>::to_vec)))
+            .collect()
+    });
+    (
+        record.key().map(<[u8]>::to_vec),
+        record.payload().map(<[u8]>::to_vec),
+        headers,
+    )
+}
+
+/// The one letter in `dead` has the key, the payload and the headers of the input record at
+/// `offset`, and the retry count besides.
+pub(super) fn assert_letter_carries_its_record(url: &str, input: &str, offset: i64, dead: &str) {
+    let (key, payload, headers) = record_at(url, input, offset);
+    let (letter_key, letter_payload, mut letter_headers) = record_at(url, dead, 0);
+    assert!(key.is_some(), "the seeded record has a key");
+    assert_eq!(letter_key, key, "the letter's key");
+    assert_eq!(letter_payload, payload, "the letter's payload");
+    let count = letter_headers
+        .iter()
+        .position(|(name, _)| name == RETRY_COUNT_HEADER);
+    letter_headers.remove(count.expect("the letter says how often its record ran"));
+    assert_eq!(letter_headers, headers, "the letter's headers");
 }
