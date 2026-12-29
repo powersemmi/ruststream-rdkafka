@@ -1,5 +1,6 @@
 //! The subscriber: a stream of Kafka deliveries from one topic subscription.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -38,7 +39,7 @@ use crate::record::{Cart, HeldRecord, LiveShared, Shared};
 use crate::schema_registry::{SchemaPrefetch, SchemaRegistry};
 use crate::seek::KafkaSeeker;
 use crate::subscription::{Commit, LaneKey};
-use crate::tracker::{Batch, CommitTracker, Rewind, TrackedConsumer};
+use crate::tracker::{Batch, CommitTracker, PartitionSlot, Rewind, TrackedConsumer};
 
 /// Whether librdkafka is already retrying this error by itself, making a stream error item
 /// noise rather than signal. The set is deliberately small and explicit; when in doubt, the
@@ -354,8 +355,9 @@ impl KafkaSubscriber {
             Ok(Some(record)) => {
                 self.note_recovered();
                 // Mapped at once, so it belongs to the read position it was read under.
-                let delivery = self.map_delivery(record);
-                self.tracker.attention.read_ahead(delivery);
+                if let Some(delivery) = self.map_delivery(record) {
+                    self.tracker.attention.read_ahead(delivery);
+                }
                 None
             }
             Ok(None) => None,
@@ -445,10 +447,31 @@ impl KafkaSubscriber {
         }
     }
 
+    /// Settles a record given up under exactly-once commits, which reaches no handler.
+    // Kept out of `map_delivery`, which every commit mode runs for every record.
+    #[cold]
+    #[inline(never)]
+    fn pass_over(&self, slot: PartitionSlot, topic: &str, partition: i32, offset: i64) {
+        let settled: Result<(), Infallible> =
+            self.tracker
+                .settle_with(slot, offset, |_position, _target| Ok(()));
+        settled.expect("no-op store cannot fail");
+        debug!(
+            target: "ruststream_rdkafka",
+            topic = %topic,
+            partition,
+            offset,
+            "passed over a record dropped after its publish failed",
+        );
+    }
+
     /// Turns a fetched record into a delivery. The record travels into the delivery whole: what
     /// is read here is what a delivery cannot answer from the record later, or what a later read
     /// could no longer see.
-    fn map_delivery(&mut self, record: HeldRecord) -> KafkaMessage {
+    ///
+    /// `None` for a record given up under exactly-once commits: it is settled here and reaches
+    /// no handler.
+    fn map_delivery(&mut self, record: HeldRecord) -> Option<KafkaMessage> {
         // Minted once per topic and shared from here on: the delivery carries it, and the
         // tracker opens this partition's slot under it.
         let own_topic = self.delivered_topic.own(&record);
@@ -468,7 +491,12 @@ impl KafkaSubscriber {
                 slot: self.tracker.delivered(topic, partition, offset),
             },
             Commit::Transactional(_) => {
-                let (slot, retried) = self.tracker.delivered_retried(topic, partition, offset);
+                let (slot, retried, given_up) =
+                    self.tracker.delivered_retried(topic, partition, offset);
+                if given_up {
+                    self.pass_over(slot, topic, partition, offset);
+                    return None;
+                }
                 let mut map = convert::headers_from_message(&record);
                 if let Some(kept) = retried {
                     keep_retry_count(&mut map, kept);
@@ -487,9 +515,9 @@ impl KafkaSubscriber {
             LaneKey::RecordKey => Lane::RecordKey,
             LaneKey::Partition => Lane::Partition(OnceLock::new()),
         };
-        KafkaMessage::new(
+        Some(KafkaMessage::new(
             record, headers, own_topic, partition, offset, settlement, lane,
-        )
+        ))
     }
 }
 
@@ -684,15 +712,29 @@ fn attended(
         return Some(Ahead::Failed(KafkaError::consume(err)));
     }
     while let Some(delivery) = tracker.attention.take_requeued() {
-        if delivery.is_current() {
+        if let Some(delivery) = still_wanted(delivery) {
             return Some(Ahead::Returned(delivery));
         }
     }
     tracker
         .attention
         .take_ahead()
-        .filter(KafkaMessage::is_current)
+        .and_then(still_wanted)
         .map(Ahead::Read)
+}
+
+/// A delivery that waited ahead of the fetch queue, if it is still to be handled. One whose
+/// partition moved is dropped, and one whose record was given up while it waited is settled.
+fn still_wanted(delivery: KafkaMessage) -> Option<KafkaMessage> {
+    if !delivery.is_current() {
+        return None;
+    }
+    if delivery.given_up() {
+        // Infallible under exactly-once commits, the only mode that gives a record up.
+        let _ = delivery.settle();
+        return None;
+    }
+    Some(delivery)
 }
 
 /// Fills a batch that opened with a handed-back delivery with the others that wait, up to its
@@ -702,15 +744,12 @@ fn gather_handed_back(tracker: &CommitTracker, batch: &mut Vec<KafkaMessage>, si
     while batch.len() < size
         && let Some(delivery) = tracker.attention.take_requeued()
     {
-        if delivery.is_current() {
-            batch.push(delivery);
-        }
+        batch.extend(still_wanted(delivery));
     }
     if batch.len() < size
         && let Some(delivery) = tracker.attention.take_ahead()
-        && delivery.is_current()
     {
-        batch.push(delivery);
+        batch.extend(still_wanted(delivery));
     }
 }
 
@@ -752,11 +791,13 @@ async fn finish_delivery(
 }
 
 impl KafkaStream<'_> {
-    /// Hands the delivery on, through the registry middleware when one is attached.
+    /// Hands the delivery on, through the registry middleware when one is attached. `Pending`
+    /// where there is nothing to hand yet: the middleware is at work, or the record was given up.
     fn deliver(&mut self, record: HeldRecord) -> Poll<Option<Result<KafkaMessage, KafkaError>>> {
         self.sub.note_recovered();
-        let item = self.sub.map_delivery(record);
-        self.hand_on(item)
+        self.sub
+            .map_delivery(record)
+            .map_or(Poll::Pending, |item| self.hand_on(item))
     }
 
     /// [`deliver`](Self::deliver) for a delivery already mapped.
@@ -937,7 +978,11 @@ impl BatchSubscriber for KafkaSubscriber {
                         received = HeldRecord::next(&cart) => received,
                     };
                     match received {
-                        Ok(record) => break (sub.map_delivery(record), false),
+                        Ok(record) => {
+                            if let Some(delivery) = sub.map_delivery(record) {
+                                break (delivery, false);
+                            }
+                        }
                         Err(err) if is_transient(&err) => sub.note_transient(&err),
                         Err(err) => {
                             let failed = Some(Err(KafkaError::consume(err)));
@@ -958,10 +1003,7 @@ impl BatchSubscriber for KafkaSubscriber {
                         break;
                     };
                     match result {
-                        Ok(record) => {
-                            let item = sub.map_delivery(record);
-                            batch.push(item);
-                        }
+                        Ok(record) => batch.extend(sub.map_delivery(record)),
                         Err(err) if is_transient(&err) => sub.note_transient(&err),
                         // Yield what was collected; a persistent error re-surfaces on the next
                         // batch's first recv.
@@ -1028,12 +1070,12 @@ mod in_process {
         }
     }
 
-    /// Turns a fetched record into a delivery.
+    /// Turns a fetched record into a delivery, `None` for a record given up.
     fn deliver(
         sub: &mut KafkaSubscriber,
         shared: &Arc<Shared>,
         record: InProcessRecord,
-    ) -> KafkaMessage {
+    ) -> Option<KafkaMessage> {
         sub.map_delivery(HeldRecord::InProcess {
             shared: Arc::clone(shared),
             record: Box::new(record),
@@ -1057,15 +1099,19 @@ mod in_process {
         shared: Arc<Shared>,
     ) -> impl Stream<Item = Result<KafkaMessage, KafkaError>> + Send + '_ {
         futures::stream::unfold((sub, member, shared), async move |(sub, member, shared)| {
-            let item = match turn(&member, &shared.tracker).await {
-                Turn::Attended(item) => item,
-                Turn::Fetched(Ok(record)) => {
-                    let item = deliver(sub, &shared, record);
-                    #[cfg(feature = "schema-registry")]
-                    let item = finish(sub, item).await;
-                    Ok(item)
+            let item = loop {
+                match turn(&member, &shared.tracker).await {
+                    Turn::Attended(item) => break item,
+                    Turn::Fetched(Ok(record)) => {
+                        let Some(item) = deliver(sub, &shared, record) else {
+                            continue;
+                        };
+                        #[cfg(feature = "schema-registry")]
+                        let item = finish(sub, item).await;
+                        break Ok(item);
+                    }
+                    Turn::Fetched(Err(err)) => break Err(err),
                 }
-                Turn::Fetched(Err(err)) => Err(err),
             };
             Some((item, (sub, member, shared)))
         })
@@ -1086,11 +1132,17 @@ mod in_process {
                 if let Some(err) = failed {
                     return (Some(Err(err)), (sub, member, shared, size, None), batch);
                 }
-                let (first, handed_back) = match turn(&member, &shared.tracker).await {
-                    Turn::Attended(Ok(delivery)) => (delivery, true),
-                    Turn::Fetched(Ok(record)) => (deliver(sub, &shared, record), false),
-                    Turn::Attended(Err(err)) | Turn::Fetched(Err(err)) => {
-                        return (Some(Err(err)), (sub, member, shared, size, None), batch);
+                let (first, handed_back) = loop {
+                    match turn(&member, &shared.tracker).await {
+                        Turn::Attended(Ok(delivery)) => break (delivery, true),
+                        Turn::Fetched(Ok(record)) => {
+                            if let Some(delivery) = deliver(sub, &shared, record) {
+                                break (delivery, false);
+                            }
+                        }
+                        Turn::Attended(Err(err)) | Turn::Fetched(Err(err)) => {
+                            return (Some(Err(err)), (sub, member, shared, size, None), batch);
+                        }
                     }
                 };
                 batch.push(first);
@@ -1100,7 +1152,7 @@ mod in_process {
                 let mut failed = None;
                 while batch.len() < size {
                     match member.fetch() {
-                        Some(Ok(record)) => batch.push(deliver(sub, &shared, record)),
+                        Some(Ok(record)) => batch.extend(deliver(sub, &shared, record)),
                         // A failure inside an open batch yields the batch first, as the live
                         // subscriber does, and surfaces on the next poll.
                         Some(Err(err)) => {
@@ -1130,9 +1182,13 @@ mod tests {
     #[cfg(feature = "testing")]
     use ruststream::testing::InProcess as _;
     #[cfg(feature = "testing")]
-    use ruststream::{OutgoingMessage, Publisher as _, Settle as _, SubscriptionSource as _};
+    use ruststream::{
+        OutgoingMessage, PublishPolicy as _, Publisher as _, Settle as _, SubscriptionSource as _,
+    };
 
     use super::*;
+    #[cfg(feature = "testing")]
+    use crate::tracker::Refused;
     #[cfg(feature = "testing")]
     use crate::{KafkaBroker, KafkaPublish, KafkaTopic};
     #[cfg(feature = "testing")]
@@ -1236,6 +1292,64 @@ mod tests {
             .expect("the partition rewinds");
         assert!(attended(&tracker, |_| Ok(()), || None).is_none());
         assert!(!tracker.attention.raised());
+    }
+
+    /// A record can be given up while a delivery of it waits ahead of the fetch queue: that
+    /// delivery is settled and reaches no handler.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_waiting_delivery_of_a_record_given_up_is_not_handed_out() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let publisher = KafkaPublish::default()
+            .pair(&broker)
+            .await
+            .expect("pair a publisher");
+        for payload in [b"0", b"1", b"2"] {
+            publisher
+                .publish(OutgoingMessage::new("waiting", payload), None)
+                .await
+                .expect("publish");
+        }
+        let mut subscriber = KafkaTopic::new("waiting")
+            .group("waiting")
+            .start(crate::StartOffset::Earliest)
+            .commit(Commit::Transactional("waiting".to_owned()))
+            .subscribe(&broker)
+            .await
+            .expect("subscribe");
+        let mut taken = Vec::new();
+        {
+            let mut stream = pin!(subscriber.stream());
+            for _ in 0..3 {
+                let next = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+                taken.push(next.expect("a delivery").expect("readable"));
+            }
+        }
+        let tracker = Arc::clone(&subscriber.tracker);
+        tracker
+            .attention
+            .read_ahead(taken.pop().expect("the third"));
+        for delivery in taken {
+            tracker.attention.requeue(delivery);
+        }
+        let topic = Str::from_static("waiting");
+        let slot = tracker.delivered(&topic, 0, 3);
+        for offset in [0, 2] {
+            tracker.note_refused(0, 0, offset, offset, Refused::Own);
+            tracker.give_up(slot, offset);
+        }
+        let nothing_polled = || attended(&tracker, |_| Ok(()), || None);
+        let Some(Ahead::Returned(second)) = nothing_polled() else {
+            panic!("the record that was not given up comes back");
+        };
+        assert_eq!(second.offset(), 1);
+        assert!(nothing_polled().is_none());
+        assert_eq!(tracker.first_outstanding(&topic, 0), Some(1));
+        second.ack().await.expect("ack");
+        assert_eq!(tracker.first_outstanding(&topic, 0), Some(3));
     }
 
     /// A batch's block is written over once its first delivery and every position of it are

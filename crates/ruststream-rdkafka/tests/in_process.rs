@@ -15,10 +15,12 @@ use futures::{FutureExt as _, Stream, StreamExt};
 use ruststream::runtime::PublishExt as _;
 use ruststream::testing::{InProcess as _, TestableBroker as _};
 use ruststream::{
-    AckError, ConnectedBroker as _, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
-    Partitioned, PublishPolicy as _, Publisher, RawMessage, Seekable as _, Seeker as _, Serialized,
-    Settle, Subscribe as _, Subscriber, SubscriptionSource as _, TransactionalPublisher,
+    AckError, BuildContext as _, ConnectedBroker as _, HeaderMap, IncomingMessage, Outgoing,
+    OutgoingMessage, Partitioned, PublishPolicy as _, Publisher, RawMessage, Seekable as _,
+    Seeker as _, Serialized, Settle, Subscribe as _, Subscriber, SubscriptionSource as _,
+    TransactionalPublisher,
 };
+use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::{
     Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, KafkaBroker, KafkaEosPublish,
     KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions, KafkaPosition, KafkaPublish,
@@ -485,6 +487,44 @@ async fn a_retry_after_the_subscription_closed_goes_to_the_next_member() {
         payloads(&["a"]),
         "the next member reads the retried record from the committed offset",
     );
+}
+
+// The window of a failed publish aborts and reads the record again. One dropped meanwhile is
+// passed over there, and its offset is committed with no further delivery to carry it.
+#[tokio::test(start_paused = true)]
+async fn a_record_dropped_after_its_publish_failed_is_committed_past() {
+    let broker = connected().await;
+    publish(&broker, "given-up", b"a").await;
+    let pipeline = KafkaEosPublish::new("given-up")
+        .pair(&broker)
+        .await
+        .expect("pair the pipeline");
+    let mut subscriber = eos_source(&broker, "given-up", "given-up").await;
+    let mut stream = Box::pin(subscriber.stream());
+    let msg = ready(&mut stream).expect("the record");
+    let too_large = vec![0; 2_000_000];
+    pipeline
+        .message(&Body(too_large))
+        .to("given-up-out")
+        // The delivery's own position, which names the read it came from.
+        .source(KafkaContext::build(&msg).position())
+        .publish()
+        .await
+        .expect_err("the cluster takes no record this large");
+    msg.nack(false).await.expect("drop");
+    assert!(
+        timeout(Duration::from_secs(5), stream.next())
+            .await
+            .is_err(),
+        "the replay passes over the record"
+    );
+    drop(stream);
+    drop(subscriber);
+
+    publish(&broker, "given-up", b"b").await;
+    let mut restarted = eos_source(&broker, "given-up", "given-up").await;
+    let mut stream = Box::pin(restarted.stream());
+    assert_eq!(drain(&mut stream).await, payloads(&["b"]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

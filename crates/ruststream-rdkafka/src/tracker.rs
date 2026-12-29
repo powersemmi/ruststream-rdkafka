@@ -381,6 +381,10 @@ struct PartitionState {
     /// The refused publishes of the deliveries at or past the committed offset. A `retry()`
     /// takes its delivery out of them; the rest go with that offset, a seek or a revoke.
     refused: Vec<RefusedPublish>,
+    /// The offsets dropped after their own publish failed, each with the last generation it is
+    /// passed over in: it outlives the abort of the window that failed and no later one, whose
+    /// replay runs the record again. Goes with the committed offset, a seek or a revoke.
+    given_up: BTreeMap<i64, u64>,
     /// The generation the last seek or revoke opened: a delivery pulled before it counts nothing.
     repositioned_at: u64,
 }
@@ -403,6 +407,7 @@ impl PartitionState {
             lost: None,
             attempts: BTreeMap::new(),
             refused: Vec::new(),
+            given_up: BTreeMap::new(),
             repositioned_at: 0,
         }
     }
@@ -421,10 +426,20 @@ impl PartitionState {
         self.lost = None;
     }
 
+    /// Whether the record at `offset` was given up and the window reading it has not been
+    /// aborted since.
+    fn gave_up(&self, offset: i64) -> bool {
+        !self.given_up.is_empty()
+            && self
+                .given_up
+                .get(&offset)
+                .is_some_and(|last| self.generation <= *last)
+    }
+
     /// Takes `offset`, pulled in `generation`, out of the notes of refused publishes, shortening
-    /// or splitting a batch's range around it, and says whether they refused it as superseded
-    /// with no publish of it failing on its own.
-    fn take_refused(&mut self, generation: u64, offset: i64) -> bool {
+    /// or splitting a batch's range around it, and says why they refused it, if they did: a
+    /// publish failing on its own outweighs one superseded.
+    fn take_refused(&mut self, generation: u64, offset: i64) -> Option<Refused> {
         let (mut own, mut superseded) = (false, false);
         let mut index = 0;
         while index < self.refused.len() {
@@ -455,7 +470,11 @@ impl PartitionState {
             }
             index += 1;
         }
-        superseded && !own
+        if own {
+            Some(Refused::Own)
+        } else {
+            superseded.then_some(Refused::Superseded)
+        }
     }
 
     /// The lowest offset nothing may be committed at or past.
@@ -523,18 +542,24 @@ impl CommitTracker {
     // delivery was recorded under, so a concurrent reposition cannot slip in between.
     #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn delivered(&self, topic: &Str, partition: i32, offset: i64) -> PartitionSlot {
-        self.delivered_retried(topic, partition, offset).0
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let index = partitions.slot(topic, partition);
+        self.pull(&mut partitions.states[index], index, offset)
     }
 
     /// [`delivered`](Self::delivered), with the retry count kept for the record, if it was
-    /// retried.
+    /// retried, and whether the record was [given up](Self::give_up): the caller settles it then
+    /// and hands it to nobody.
     #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn delivered_retried(
         &self,
         topic: &Str,
         partition: i32,
         offset: i64,
-    ) -> (PartitionSlot, Option<u64>) {
+    ) -> (PartitionSlot, Option<u64>, bool) {
         let mut partitions = self
             .partitions
             .lock()
@@ -546,11 +571,21 @@ impl CommitTracker {
         } else {
             state.attempts.get(&offset).copied()
         };
+        let given_up = state.gave_up(offset);
+        (self.pull(state, index, offset), kept, given_up)
+    }
+
+    /// Records the delivery of `offset` in the partition held at `index`.
+    // Shared by the two above and inlined into both, so `delivered` pays nothing for what only
+    // exactly-once deliveries read.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn pull(&self, state: &mut PartitionState, index: usize, offset: i64) -> PartitionSlot {
         if state.rewind.is_some() {
             // Pulled ahead of the seek that takes the partition back: the replay delivers this
             // record again, so this delivery settles into nothing.
             self.attention.call_rewind();
-            return (PartitionSlot::new(index, state.generation - 1), kept);
+            return PartitionSlot::new(index, state.generation - 1);
         }
         match state.highest {
             Some(highest) if offset <= highest => state.replay_from(offset),
@@ -564,7 +599,49 @@ impl CommitTracker {
                 state.outstanding.insert(offset);
             }
         }
-        (PartitionSlot::new(index, state.generation), kept)
+        PartitionSlot::new(index, state.generation)
+    }
+
+    /// Gives up the record of a delivery dropped after its own publish failed: the window
+    /// aborts and reads the record again, and the replay passes over it (see
+    /// [`delivered_retried`](Self::delivered_retried)). Nothing is marked for a delivery whose
+    /// publishes did not fail, nor for one pulled before a seek or a revoke.
+    pub(crate) fn give_up(&self, slot: PartitionSlot, offset: i64) {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &mut partitions.states[slot.index()];
+        if state.refused.is_empty()
+            || slot.generation < state.repositioned_at
+            || state.take_refused(slot.generation, offset) != Some(Refused::Own)
+        {
+            return;
+        }
+        // The abort may have gone by already, or be on its way.
+        let last = (slot.generation + 1).max(state.generation);
+        state.given_up.insert(offset, last);
+        drop(partitions);
+    }
+
+    /// The generation `slot` was taken in, and the one its partition is in now.
+    #[cfg(test)]
+    pub(crate) fn generations(&self, slot: PartitionSlot) -> (u64, u64) {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        (slot.generation, partitions.states[slot.index()].generation)
+    }
+
+    /// Whether a delivery that waited to be handed out is of a record given up since it was
+    /// read.
+    pub(crate) fn given_up(&self, slot: PartitionSlot, offset: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions.states[slot.index()].gave_up(offset)
     }
 
     /// Notes a refused publish on behalf of the deliveries of `lowest..=highest` pulled in
@@ -614,7 +691,9 @@ impl CommitTracker {
         }
         // The `retry()` consumes its delivery, so its note goes with it: notes do not pile up
         // over the aborted windows a record goes through.
-        if !state.refused.is_empty() && state.take_refused(slot.generation, offset) {
+        if !state.refused.is_empty()
+            && state.take_refused(slot.generation, offset) == Some(Refused::Superseded)
+        {
             return state.attempts.get(&offset).copied();
         }
         let kept = state.attempts.entry(offset).or_default();
@@ -741,6 +820,7 @@ impl CommitTracker {
         state.supersede();
         state.attempts.clear();
         state.refused.clear();
+        state.given_up.clear();
         state.repositioned_at = state.generation;
         state.held = None;
         state.resume = None;
@@ -1074,6 +1154,9 @@ impl CommitTracker {
             }
             if !state.refused.is_empty() {
                 state.refused.retain(|note| note.highest >= settled.next);
+            }
+            if !state.given_up.is_empty() {
+                state.given_up = state.given_up.split_off(&settled.next);
             }
         }
         drop(partitions);
@@ -2189,5 +2272,88 @@ mod tests {
         revoked.add_partition("t", 0);
         tracker.revoke(&revoked);
         assert_eq!(noted(&tracker), 0);
+    }
+
+    /// Drops a delivery of `offset`, pulled under `slot`, after a publish of it failed on its
+    /// own.
+    fn dropped_after_own(tracker: &CommitTracker, slot: PartitionSlot, offset: i64) {
+        tracker.note_refused(0, slot.generation, offset, offset, Refused::Own);
+        tracker.give_up(slot, offset);
+    }
+
+    /// The open window aborts, the partition is moved back, and `offset` is delivered again.
+    fn replayed(tracker: &CommitTracker, offset: i64) -> bool {
+        tracker
+            .rewind(&topic(), 0)
+            .expect("a partition to take back");
+        for rewind in tracker.rewinds() {
+            tracker.rewound(&rewind);
+        }
+        tracker.delivered_retried(&topic(), 0, offset).2
+    }
+
+    #[test]
+    fn a_record_given_up_is_passed_over_until_the_next_abort() {
+        // How many aborts have gone by when the delivery is dropped.
+        for late in 0..=2 {
+            let tracker = CommitTracker::default();
+            let slot = tracker.delivered(&topic(), 0, 0);
+            for _ in 0..late {
+                assert!(!replayed(&tracker, 0), "{late} aborts before the drop");
+            }
+            dropped_after_own(&tracker, slot, 0);
+            if late == 0 {
+                assert!(replayed(&tracker, 0), "the abort of its own window");
+            } else {
+                assert!(tracker.delivered_retried(&topic(), 0, 0).2, "{late} aborts");
+            }
+            assert!(!replayed(&tracker, 0), "the next abort, after {late}");
+        }
+    }
+
+    #[test]
+    fn a_drop_with_no_failure_of_its_own_gives_nothing_up() {
+        let tracker = CommitTracker::default();
+        let slot = tracker.delivered(&topic(), 0, 0);
+        tracker.give_up(slot, 0);
+        tracker.note_refused(0, 0, 0, 0, Refused::Superseded);
+        tracker.give_up(slot, 0);
+        assert!(!replayed(&tracker, 0));
+    }
+
+    #[test]
+    fn a_commit_past_a_record_given_up_forgets_it() {
+        let tracker = CommitTracker::default();
+        let slot = tracker.delivered(&topic(), 0, 0);
+        dropped_after_own(&tracker, slot, 0);
+        assert!(tracker.given_up(slot, 0));
+        settle_in(&tracker, 0, slot);
+        for settled in tracker.settled() {
+            tracker.committed(&settled);
+        }
+        assert!(!tracker.given_up(slot, 0));
+    }
+
+    #[test]
+    fn a_seek_or_a_revoke_takes_a_given_up_record_back() {
+        let mut revoked = TopicPartitionList::new();
+        revoked.add_partition("t", 0);
+        for seek in [true, false] {
+            let tracker = CommitTracker::default();
+            let reposition = || {
+                if seek {
+                    tracker.reposition(&topic(), 0);
+                } else {
+                    tracker.revoke(&revoked);
+                }
+            };
+            let slot = tracker.delivered(&topic(), 0, 0);
+            dropped_after_own(&tracker, slot, 0);
+            reposition();
+            assert!(!tracker.given_up(slot, 0), "seek: {seek}");
+            // A delivery pulled before it says nothing about the position read since.
+            dropped_after_own(&tracker, slot, 0);
+            assert!(!tracker.delivered_retried(&topic(), 0, 0).2, "seek: {seek}");
+        }
     }
 }

@@ -200,10 +200,15 @@ struct Notes {
     /// Inputs whose handler published and then answered `retry()` at the cap: they have their
     /// result and their dead letter.
     both: BTreeSet<Input>,
-    /// A record dropped at the cap, or by `drop()`, after its own publish failed: its window
-    /// aborts and it runs again, so it may be dead-lettered more than once, and have a result
-    /// beside its dead letter.
+    /// A record dropped at the cap after its own publish failed, with a dead letter: its window
+    /// aborts and it may run again, so it may be dead-lettered more than once, and have a result
+    /// beside its dead letter. The next commit takes the dead letter into the window, and this
+    /// excuse with it.
     runs_again_after_failed_publish: BTreeSet<Input>,
+    /// Records given up by `drop()` after their own publish failed: the reading it was in, and
+    /// the last generation of the partition whose replay has to pass them over. That is the
+    /// abort of the window they published into; a later one may run them again.
+    given_up: BTreeMap<Input, ((u64, u64), u64)>,
     /// Whether anything aborted a window or could: a record whose publishes went well is then
     /// handled once more at the same attempt, so its dead letter may come twice.
     disturbed: bool,
@@ -310,6 +315,13 @@ fn note_attempts(records: &[KafkaMessage], inputs: &[Input], notes: &Shared) {
     for (record, &input) in records.iter().zip(inputs) {
         let attempt = record.redelivery_count().expect("a transactional delivery");
         let reading = reading(record);
+        if let Some((given_up_in, last)) = notes.given_up.remove(&input)
+            && given_up_in == reading
+            && record.generations().0 <= last
+        {
+            let seen = format!("{} runs again after it was given up", name(input));
+            notes.broken.get_or_insert(seen);
+        }
         let before = match notes.attempts.insert(input, (reading, attempt)) {
             Some((counted_in, before)) if counted_in == reading => before,
             _ => 1,
@@ -366,6 +378,17 @@ async fn retry(
     drop(notes);
 }
 
+/// Notes a record that `drop()` gives up: its own publish failed, and no seek or revoke has
+/// gone by since it was read.
+fn note_given_up(record: &KafkaMessage, input: Input, notes: &Shared) {
+    let reading = reading(record);
+    let (delivered, current) = record.generations();
+    if delivered >= reading.1 {
+        let last = (delivered + 1).max(current);
+        lock(notes).given_up.insert(input, (reading, last));
+    }
+}
+
 /// Notes what the publishes of a delivery asked of the partitions and of the results.
 fn note_published(
     inputs: &[Input],
@@ -399,11 +422,6 @@ fn note_published(
     }
     if matches!(action, Action::Drop | Action::FailDrop) {
         notes.excused.extend(inputs.iter().copied());
-    }
-    if matches!(action, Action::FailDrop) {
-        notes
-            .runs_again_after_failed_publish
-            .extend(inputs.iter().copied());
     }
     notes.disturbed |= !matches!(action, Action::Publish | Action::Skip | Action::Drop)
         && !matches!(action, Action::Slow(millis) if u128::from(millis) < TRANSACTION.as_millis());
@@ -480,6 +498,10 @@ async fn handle(
     };
     let counts = !refusals.clone().any(|refused| superseded(&refused))
         || refusals.clone().any(|refused| !superseded(&refused));
+    // Its own failure, which is what `drop()` gives the record up for.
+    let failed = refusals
+        .clone()
+        .any(|refused| !superseded(&refused) && !refused.contains("is held at offset"));
     for (record, input) in records.into_iter().zip(inputs) {
         match action {
             Action::Retry { refused } | Action::FailRetry { refused } => {
@@ -488,7 +510,12 @@ async fn handle(
             Action::Late(_) if !published => {
                 retry(pipelines, record, input, false, published, counts, notes).await;
             }
-            Action::Drop | Action::FailDrop => record.nack(false).await.expect("reject"),
+            Action::Drop | Action::FailDrop => {
+                if failed {
+                    note_given_up(&record, input, notes);
+                }
+                record.nack(false).await.expect("reject");
+            }
             _ => record.ack().await.expect("ack"),
         }
     }
