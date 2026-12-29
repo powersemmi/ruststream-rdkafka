@@ -181,6 +181,7 @@ pub(super) async fn reply_as_told(
 }
 
 /// The abort that record 2's refused reply causes does not run the dead-lettered record again.
+/// Record 2 spends its only attempt on that reply and is dropped with no letter of its own.
 #[tokio::test(start_paused = true)]
 async fn a_reply_handler_has_one_reply_or_one_letter() {
     let calls = Calls::default();
@@ -198,7 +199,8 @@ async fn a_reply_handler_has_one_reply_or_one_letter() {
     );
     assert_eq!(calls.of(1), [""]);
     assert_eq!(letters!(tb), [1]);
-    assert_eq!(results!(tb), [2]);
+    assert_eq!(calls.of(2), [""]);
+    assert_eq!(results!(tb), Vec::<u64>::new());
     tb.shutdown().await.expect("shutdown");
 }
 
@@ -398,7 +400,7 @@ async fn a_letter_kept_back_for_a_replay_reports_no_loss() {
 
 /// The warnings and errors of the crate, one line each: level, message and fields.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
+pub(super) struct Log(pub(super) Arc<Mutex<Vec<String>>>);
 
 impl Log {
     fn of(&self, level: &str) -> Vec<String> {
@@ -444,7 +446,7 @@ impl Subscriber for Log {
     fn exit(&self, _: &Id) {}
 }
 
-fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
     let log = Log::default();
     // A second dispatcher keeps the interest of the callsites from being cached per thread.
     let _second = Dispatch::new(log.clone());

@@ -17,6 +17,8 @@ pub use pattern::KafkaTopicPattern;
 pub use topic::KafkaTopic;
 pub use topics::KafkaTopics;
 
+use std::num::NonZeroU32;
+
 use rdkafka::error::KafkaError as RdKafkaError;
 use ruststream::RetryDeclaration;
 
@@ -186,12 +188,15 @@ pub(crate) struct GroupSettings {
     pub(crate) config: Properties,
     /// The topic the registration sends rejected records to.
     pub(crate) dead_letter: Option<String>,
+    /// The attempts the registration gives a record.
+    pub(crate) max_attempts: Option<NonZeroU32>,
 }
 
 impl GroupSettings {
     /// Keeps what a registration declared that the subscription itself acts on.
     pub(crate) fn declare_retry(&mut self, declaration: &RetryDeclaration) {
         self.dead_letter = declaration.dead_letter().map(str::to_owned);
+        self.max_attempts = declaration.max_attempts();
     }
 }
 

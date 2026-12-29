@@ -1122,7 +1122,7 @@ impl ConnectedKafkaBroker {
                 literal.map_or(DeliveredTopic::PerRecord(None), DeliveredTopic::One)
             }
         };
-        tracker.declare_dead_letter(plan.settings.dead_letter.as_deref());
+        tracker.declare_retry(&plan.settings);
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state.register_eos(
                 pipeline,
@@ -1328,7 +1328,7 @@ impl ConnectedKafkaBroker {
             Arc::clone(&tracker),
         )?;
         let member = cluster.join(spec);
-        tracker.declare_dead_letter(plan.settings.dead_letter.as_deref());
+        tracker.declare_retry(&plan.settings);
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state.register_eos(
                 pipeline,
