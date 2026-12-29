@@ -1,10 +1,11 @@
 //! The delivery type yielded by [`KafkaSubscriber`](crate::KafkaSubscriber).
 
-use futures::future::Either;
 use std::fmt;
 use std::future::{Future, ready};
 use std::io::Write as _;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 #[cfg(feature = "schema-registry")]
 use bytes::Bytes;
@@ -369,6 +370,20 @@ impl KafkaMessage {
         Ok(())
     }
 
+    /// The record an acknowledgement gave up: sent to the dead letter, or reported lost. Apart
+    /// and cold, so the ordinary acknowledgement neither moves the message nor grows.
+    #[cold]
+    #[inline(never)]
+    fn give_up_acked(self, spent: Box<Spent>) -> Acked {
+        if self.tracker().dead_letter().is_some() {
+            // Boxed, so an ordinary acknowledgement holds nothing of a letter's tries.
+            Acked::Letter(Box::pin(letter::send_acked(self, spent)))
+        } else {
+            spent.report(None);
+            Acked::Done(Some(Ok(())))
+        }
+    }
+
     /// Settles the record, returning it where that gave it up (see
     /// [`CommitTracker::settle_published`]).
     fn settle_record(&self) -> Result<Option<Box<Spent>>, AckError> {
@@ -388,6 +403,28 @@ impl KafkaMessage {
                 .shared()
                 .tracker
                 .settle_published(*slot, self.offset, || self.retry_count() + 1)),
+        }
+    }
+}
+
+/// What an acknowledgement is left to do: nothing but answer, or send a dead letter first. A
+/// future of its own, so the ordinary answer's poll inlines into the dispatch loop.
+enum Acked {
+    /// `None` once polled.
+    Done(Option<Result<(), AckError>>),
+    /// Erased, so the drop of a letter's tries is not spelled out in the drop of an ordinary
+    /// answer. Only a record given up at the cap builds one.
+    Letter(Pin<Box<dyn Future<Output = Result<(), AckError>> + Send>>),
+}
+
+impl Future for Acked {
+    type Output = Result<(), AckError>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut *self {
+            Self::Done(answer) => Poll::Ready(answer.take().expect("polled after completion")),
+            Self::Letter(letter) => letter.as_mut().poll(cx),
         }
     }
 }
@@ -447,17 +484,11 @@ impl Settle for KafkaMessage {
     /// Cancel safe: the watermark update is synchronous, so the future either completed or did
     /// nothing. The one exception is the future that sends a dead letter: dropping it gives the
     /// letter up, with an error in the log.
+    #[inline]
     fn ack(self) -> impl Future<Output = Result<(), AckError>> {
         match self.settle_record() {
-            // Boxed, so an ordinary acknowledgement holds nothing of a letter's tries.
-            Ok(Some(spent)) if self.tracker().dead_letter().is_some() => {
-                Either::Right(Box::pin(letter::send_acked(self, spent)))
-            }
-            settled => Either::Left(ready(settled.map(|spent| {
-                if let Some(spent) = spent {
-                    spent.report(None);
-                }
-            }))),
+            Ok(Some(spent)) => self.give_up_acked(spent),
+            settled => Acked::Done(Some(settled.map(|_| ()))),
         }
     }
 
