@@ -1936,6 +1936,16 @@ impl KafkaTransactionalPublisher {
         )
     }
 
+    /// Whether the cluster or the client declared the producer in use dead, fenced by another
+    /// instance for example: it takes no record any more, whichever it is.
+    pub(crate) fn producer_failed(&self) -> bool {
+        match &self.inner.current().producer {
+            TxProducer::Kafka(producer) => producer.client().fatal_error().is_some(),
+            #[cfg(feature = "testing")]
+            TxProducer::InProcess { cluster, id } => cluster.is_fenced(id),
+        }
+    }
+
     /// The producer of the open transaction.
     fn in_transaction(&self) -> Result<TxProducer, KafkaError> {
         let transaction = self.inner.transaction();
