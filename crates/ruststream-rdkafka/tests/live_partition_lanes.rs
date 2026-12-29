@@ -27,6 +27,10 @@ use crate::live_eos_replies::global_log;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long the output is read on once every awaited id is there, for one that must never come.
+/// An id committed later than this after the others would be missed.
+const QUIET: Duration = Duration::from_secs(2);
+
 /// Record keys librdkafka's partitioner puts on partitions 0 and 1 of two.
 const KEYS: [&str; 2] = ["invoice-4", "invoice-1"];
 
@@ -133,9 +137,10 @@ async fn publish(tb: &TestApp<()>, input: &str, id: u64, partition: usize) -> Re
         .map_err(|error| error.to_string())
 }
 
-/// Which of `wanted` the output topic holds as committed, in order, read until all of them are
-/// there or the deadline passes. The tests of this file share the topic.
-fn committed(url: &str, wanted: &[u64]) -> Vec<u64> {
+/// Which of `wanted` and `never` the output topic holds as committed, in order: read until all of
+/// `wanted` are there or the deadline passes, then, when `never` names any, for [`QUIET`] more.
+/// The tests of this file share the topic.
+fn committed(url: &str, wanted: &[u64], never: &[u64]) -> Vec<u64> {
     let output = format!("lanes-out-{}", process::id());
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", url)
@@ -146,12 +151,20 @@ fn committed(url: &str, wanted: &[u64]) -> Vec<u64> {
         .expect("consumer");
     consumer.subscribe(&[&output]).expect("subscribe");
     let mut ids = Vec::new();
-    let until = Instant::now() + DEADLINE;
-    while Instant::now() < until && !wanted.iter().all(|id| ids.contains(id)) {
+    let mut until = Instant::now() + DEADLINE;
+    let mut complete = false;
+    while Instant::now() < until {
+        if !complete && wanted.iter().all(|id| ids.contains(id)) {
+            if never.is_empty() {
+                break;
+            }
+            complete = true;
+            until = Instant::now() + QUIET;
+        }
         if let Some(Ok(record)) = consumer.poll(Duration::from_millis(100)) {
             let text = String::from_utf8_lossy(record.payload().unwrap_or_default());
             let id = text.parse().expect("an id");
-            if wanted.contains(&id) && !ids.contains(&id) {
+            if (wanted.contains(&id) || never.contains(&id)) && !ids.contains(&id) {
                 ids.push(id);
             }
         }
@@ -186,7 +199,7 @@ async fn a_lane_commits_again_after_its_partition_went_away_and_came_back() {
     eprintln!("--- partition 0 is back");
     publish(&stays, &input, 3, 0).await.expect("publish");
 
-    assert_eq!(committed(&url, &[1, 2, 3]), [1, 2, 3]);
+    assert_eq!(committed(&url, &[1, 2, 3], &[]), [1, 2, 3]);
     stays.shutdown().await.expect("shutdown");
 }
 
@@ -208,11 +221,11 @@ async fn a_broken_lane_does_not_stop_the_other_partition() {
     publish(&tb, &input, HELD_OPEN, 0).await.expect("publish");
     publish(&tb, &input, 15, 1).await.expect("publish");
     // Never committed: a retried record of partition 0 may keep the harness from settling, so
-    // only the output is asserted, over the whole deadline.
+    // only the output is asserted.
     let _ = publish(&tb, &input, 17, 0).await;
     let _ = publish(&tb, &input, 16, 1).await;
 
-    assert_eq!(committed(&url, &[11, 12, 15, 16, 17]), [11, 12, 15, 16]);
+    assert_eq!(committed(&url, &[11, 12, 15, 16], &[17]), [11, 12, 15, 16]);
     tb.shutdown().await.expect("shutdown");
 }
 
@@ -274,7 +287,7 @@ async fn two_subscriptions_sharing_a_policy_go_on_through_a_restart() {
                 .await
                 .expect("publish");
         }
-        assert_eq!(committed(&url, &orders), orders, "start {start}");
+        assert_eq!(committed(&url, &orders, &[]), orders, "start {start}");
         assert_eq!(replaced(&id_base), start + 1, "replacements, start {start}");
         tb.shutdown().await.expect("shutdown");
     }
