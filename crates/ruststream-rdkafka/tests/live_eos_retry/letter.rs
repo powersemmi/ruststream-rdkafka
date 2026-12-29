@@ -24,7 +24,8 @@ const POLL: Duration = Duration::from_secs(6);
 /// of the interval.
 const TRY: Duration = Duration::from_secs(4);
 
-/// What the framework logs from INFO up, each with the moment it was logged.
+/// What the crate logs from INFO up, each with the moment it was logged. The framework reports a
+/// failed dead letter as well, quoting the error of the crate, and would be counted beside it.
 #[derive(Clone, Default)]
 struct Log {
     lines: Arc<Mutex<Vec<(Instant, String)>>>,
@@ -85,7 +86,8 @@ impl Log {
 
 impl LogSubscriber for Log {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target().starts_with("ruststream") && *metadata.level() <= tracing::Level::INFO
+        metadata.target().starts_with("ruststream_rdkafka")
+            && *metadata.level() <= tracing::Level::INFO
     }
 
     fn new_span(&self, _: &Attributes<'_>) -> Id {
