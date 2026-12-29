@@ -365,18 +365,42 @@ struct RefusedPublish {
 
 /// A record given up at the cap because the delivery that spent its last attempt was
 /// acknowledged: its dead letter is sent, or the loss logged, once the partitions are unlocked.
+///
+/// Dropping it is the report of the loss, so a letter nobody takes over is not lost in silence,
+/// however its sending ends. [`said`](Self::said) disarms it.
 pub(crate) struct Spent {
     topic: Str,
     partition: i32,
     offset: i64,
     attempts: u64,
     error: Option<Arc<str>>,
+    /// Where the record was to go.
+    dead_letter: Option<Box<str>>,
+    /// Why its letter did not leave, where that is known.
+    unsent: Option<String>,
+    /// Someone else answers for saying how the record ended.
+    said: bool,
 }
 
 impl Spent {
+    /// The record's letter has left, or what becomes of it is logged by whoever took it over.
+    pub(crate) fn said(mut self) {
+        self.said = true;
+    }
+
+    /// Reports the record lost: `why` its letter was not sent.
+    pub(crate) fn unsent(mut self, why: &dyn Display) {
+        self.unsent = Some(why.to_string());
+    }
+}
+
+impl Drop for Spent {
     /// The one error of a record lost: no letter of it leaves.
-    pub(crate) fn report(&self, dead_letter: Option<&str>) {
-        let message = dead_letter.map_or_else(
+    fn drop(&mut self) {
+        if self.said {
+            return;
+        }
+        let message = self.dead_letter.as_deref().map_or_else(
             || {
                 "a record is dropped: its publish failed at its last attempt and it was \
                 acknowledged"
@@ -396,6 +420,7 @@ impl Spent {
             offset = self.offset,
             attempts = self.attempts,
             cause = self.error.as_deref().unwrap_or("not recorded"),
+            error = self.unsent.as_deref(),
             "{message}",
         );
     }
@@ -1577,6 +1602,9 @@ impl CommitTracker {
             offset,
             attempts,
             error,
+            dead_letter: self.dead_letter().map(Box::from),
+            unsent: None,
+            said: false,
         }))
     }
 

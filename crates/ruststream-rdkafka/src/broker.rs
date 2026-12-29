@@ -1529,6 +1529,19 @@ fn origin(name: &str, group: Option<&str>) -> Arc<str> {
 }
 
 #[cfg(test)]
+impl ConnectedKafkaBroker {
+    /// The connection's state with a plain producer librdkafka refuses to open.
+    pub(crate) fn refusing_a_producer(self) -> Arc<ConnState> {
+        let mut state = Arc::into_inner(self.state).expect("nothing else holds the connection");
+        state
+            .producer_config
+            .set("enable.idempotence", "true")
+            .set("acks", "1");
+        Arc::new(state)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use ruststream::{OutgoingMessage, Publisher as _};
 
