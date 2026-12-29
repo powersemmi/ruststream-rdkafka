@@ -435,7 +435,8 @@ struct Rejection {
     /// The delivery was acknowledged: the runtime publishes no letter of it, so it hears of none
     /// that is not sent.
     acked: bool,
-    /// The record was already being read again when the delivery was rejected.
+    /// The record was already being read again when the delivery was rejected, or its window had
+    /// failed and was about to have it read again.
     superseded: bool,
     /// What the commit of the delivery's own settle found, `None` until one took it.
     committed: Option<Committed>,
@@ -774,15 +775,21 @@ impl CommitTracker {
             .lock()
             .expect("commit tracker mutex poisoned");
         let state = &mut partitions.states[slot.index()];
-        // A handler that drops a record no transaction opened for gives it up all the same.
-        let gave_up = !state.refused.is_empty()
-            && state
+        let cause = if state.refused.is_empty() {
+            None
+        } else {
+            state
                 .take_refused(slot.generation, offset)
-                .is_some_and(|(cause, _)| cause >= Refused::Unopened);
+                .map(|(cause, _)| cause)
+        };
+        // A handler that drops a record no transaction opened for gives it up all the same.
+        let gave_up = cause >= Some(Refused::Unopened);
         let rejection = Rejection {
             gave_up,
             acked: false,
-            superseded: slot.generation < state.generation,
+            // A publish refused for its failed window: the abort that reads the record again may
+            // not have come to it yet.
+            superseded: slot.generation < state.generation || cause == Some(Refused::Superseded),
             committed: None,
         };
         state.rejected.insert((offset, slot.generation), rejection);
@@ -2994,6 +3001,16 @@ mod tests {
         let again = self::slot(&tracker, "t", 0);
         commit(&tracker, 0, again);
         assert_eq!(tracker.claim_letter(slot, 0), Letter::Superseded);
+    }
+
+    /// The rejection comes before the abort of the window its publish was refused for.
+    #[test]
+    fn a_delivery_refused_for_its_window_has_no_letter_ahead_of_the_abort() {
+        let (tracker, slot) = declared();
+        tracker.note_refused(0, 0, 0, 0, Refused::Superseded);
+        tracker.give_up(slot, 0);
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Superseded);
+        assert!(!replayed(&tracker, 0), "the replay answers for the record");
     }
 
     /// The attempt a delivery of `offset` acknowledged now leaves its record at.
