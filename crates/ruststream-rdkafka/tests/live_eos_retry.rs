@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -172,6 +172,9 @@ async fn capped(
     let header = ctx.headers().get_str(RETRY_COUNT_HEADER).unwrap_or("");
     ctx.state().note(chunk.id, header);
     let earlier = ctx.state().next(chunk.id);
+    if chunk.work_ms > 0 {
+        sleep(Duration::from_millis(chunk.work_ms)).await;
+    }
     if earlier < chunk.fails_before_publish {
         return HandlerOutcome::retry();
     }
@@ -641,4 +644,135 @@ async fn a_record_past_the_cap_with_no_dead_letter_is_given_up() {
     let run = convert_capped(&url, false, chunks).await;
     assert_eq!(run.seen[&1], ["", "1", "2"]);
     assert_eq!(run.input_records, 2);
+}
+
+/// Runs the capped handler over `chunks` on one partition with `workers` and a dead letter, under
+/// `max_attempts(cap)` where one is given, until one output and one dead letter are committed; then
+/// asserts which record each is, and that no input was left behind.
+#[allow(clippy::future_not_send)]
+async fn convert_dead_lettered(
+    url: &str,
+    workers: NonZeroUsize,
+    cap: Option<NonZeroU32>,
+    chunks: [Chunk; 2],
+    (result, letter): (u64, u64),
+) {
+    let (input, output, dead) = (unique("dl-in"), unique("dl-out"), unique("dl-dead"));
+    let (group, pipeline) = (unique("dl-group"), unique("dl-pipeline"));
+    for topic in [&input, &output, &dead] {
+        create_topic(url, topic, 1).await;
+    }
+
+    let broker = KafkaBroker::new([url.to_owned()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for chunk in &chunks {
+        seeder
+            .message(chunk)
+            .to(&input)
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let committed = async |topic: &str| {
+        broker
+            .subscribe_with(
+                KafkaTopic::new(topic)
+                    .group(unique("dl-reader"))
+                    .start(StartOffset::Earliest)
+                    .commit(Commit::Tracked),
+            )
+            .await
+            .expect("subscribe")
+    };
+    let (mut results, mut letters) = (committed(&output).await, committed(&dead).await);
+
+    let converter = Converter {
+        output: output.clone(),
+        tries: Arc::default(),
+        seen: Arc::default(),
+    };
+    let source = KafkaTopic::new(&input)
+        .group(&group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(pipeline.clone()));
+    let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
+    let dead_letter = dead.clone();
+    let app = RustStream::new(AppInfo::new("dead-lettered", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(converter))
+        .with_broker(KafkaBroker::new([url.to_owned()]), |b| {
+            let mounted = b
+                .include(capped.map_source(|_| source).workers(workers))
+                .out(Conversions, publish)
+                .dead_letter(dead_letter);
+            match cap {
+                Some(cap) => mounted.max_attempts(cap).build(),
+                None => mounted.build(),
+            }
+        });
+
+    let (mut ids, mut dead_ids) = (Vec::new(), Vec::new());
+    let watch = async {
+        read_outputs(&mut results, 1, &mut ids).await;
+        read_outputs(&mut letters, 1, &mut dead_ids).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    assert_eq!(ids, [result], "the committed outputs");
+    assert_eq!(dead_ids, [letter], "the dead letters");
+    assert_fully_committed(url, &group, &input, 1);
+    assert_eq!(end_of(url, &input), 2, "no copy on the input");
+    drop((results, letters));
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// Record 2's publish is refused while record 1 is at work, so record 1's is then refused for the
+/// aborted window: record 1 has its result and no dead letter, under a cap of one as without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_neighbours_abort_sends_no_dead_letter() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    for cap in [Some(nonzero!(1u32)), None] {
+        let chunks = [
+            Chunk {
+                id: 1,
+                work_ms: 1_000,
+                ..Chunk::default()
+            },
+            Chunk {
+                id: 2,
+                work_ms: 200,
+                unpublishable: true,
+                ..Chunk::default()
+            },
+        ];
+        convert_dead_lettered(&url, nonzero!(4), cap, chunks, (1, 2)).await;
+    }
+}
+
+/// A record whose own publish is refused every time leaves once, as a dead letter, and the group's
+/// position passes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_failure_at_the_cap_sends_one_dead_letter() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    for workers in [nonzero!(1), nonzero!(4)] {
+        let chunks = [
+            Chunk {
+                id: 1,
+                unpublishable: true,
+                ..Chunk::default()
+            },
+            Chunk {
+                id: 2,
+                ..Chunk::default()
+            },
+        ];
+        convert_dead_lettered(&url, workers, Some(nonzero!(3u32)), chunks, (2, 1)).await;
+    }
 }
