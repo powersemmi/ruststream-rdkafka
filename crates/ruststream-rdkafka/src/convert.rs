@@ -50,6 +50,9 @@ pub(crate) fn rides_the_wire(name: &str) -> bool {
 pub(crate) struct PublishParts {
     pub(crate) headers: Option<OwnedHeaders>,
     pub(crate) key: Option<Bytes>,
+    /// Whether the headers carry a delivery's source
+    /// ([`EOS_SOURCE_HEADER`](crate::eos::EOS_SOURCE_HEADER)).
+    pub(crate) source: bool,
 }
 
 /// Splits outgoing headers into native Kafka headers and the record key.
@@ -65,8 +68,10 @@ pub(crate) fn headers_for_publish(headers: &HeaderMap) -> PublishParts {
     // The native list is opened on the first wire header: librdkafka allocates it, so a record
     // with no wire header (every reply, unless a transform stamps one) allocates none.
     let mut native: Option<OwnedHeaders> = None;
+    let mut source = false;
     for (name, value) in headers.iter() {
         if !rides_the_wire(name) {
+            source |= name.eq_ignore_ascii_case(EOS_SOURCE_HEADER);
             continue;
         }
         let list = native
@@ -80,6 +85,7 @@ pub(crate) fn headers_for_publish(headers: &HeaderMap) -> PublishParts {
     PublishParts {
         headers: native,
         key,
+        source,
     }
 }
 

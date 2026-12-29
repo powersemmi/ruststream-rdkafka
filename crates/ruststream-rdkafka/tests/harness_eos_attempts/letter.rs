@@ -1,0 +1,338 @@
+//! Whether the dead letter of a record leaves, with nothing written at the mount for the copies:
+//! each input ends in one result or one letter.
+
+use ruststream_rdkafka::prelude::Publish as PlainPublish;
+
+use super::*;
+
+/// The ids of the dead letters, sorted.
+macro_rules! letters {
+    ($tb:ident) => {{
+        let mut ids = dead_ids!($tb);
+        ids.sort_unstable();
+        ids
+    }};
+}
+
+/// Record 2 fails while record 1 is at work, and record 1's publish is then refused.
+macro_rules! a_neighbours_abort {
+    ($calls:ident, $($step:ident($arg:expr)),*) => {{
+        let tb = service!($calls, |b| b
+            .include(convert.workers(nonzero!(4)))
+            .out(Conversions, eos())
+            $(.$step($arg))*
+            .build());
+        seed!(tb, chunk(1, &[AT_WORK]), chunk(2, &[POISON]));
+        tb
+    }};
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_neighbours_abort_sends_no_letter_at_a_cap_of_one() {
+    let calls = Calls::default();
+    let tb = a_neighbours_abort!(calls, max_attempts(nonzero!(1u32)), dead_letter(DEAD));
+    assert_eq!(letters!(tb), [2], "{:?}", calls.of(1));
+    assert_eq!(results!(tb), [1], "{:?}", calls.of(1));
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_neighbours_abort_sends_no_letter_without_a_cap() {
+    let calls = Calls::default();
+    let tb = a_neighbours_abort!(calls, dead_letter(DEAD));
+    assert_eq!(letters!(tb), [2], "{:?}", calls.of(1));
+    assert_eq!(results!(tb), [1], "{:?}", calls.of(1));
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_own_failure_at_the_cap_sends_one_letter() {
+    for workers in [nonzero!(1), nonzero!(4)] {
+        let calls = Calls::default();
+        let tb = service!(calls, |b| b
+            .include(convert.workers(workers))
+            .out(Conversions, eos())
+            .max_attempts(nonzero!(3u32))
+            .dead_letter(DEAD)
+            .build());
+        seed!(
+            tb,
+            chunk(1, &[attempt(Publish::Refused, Answer::Ack)]),
+            chunk(2, &[attempt(Publish::Yes, Answer::Ack)])
+        );
+        assert_eq!(letters!(tb), [1], "{workers} workers, {:?}", calls.of(1));
+        assert_eq!(results!(tb), [2], "{workers} workers, {:?}", calls.of(1));
+        assert_eq!(input_records!(tb), 2);
+        tb.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Record 1 goes to the dead letter before record 2 aborts the window that would commit it.
+#[tokio::test(start_paused = true)]
+async fn a_record_sent_to_the_dead_letter_is_not_run_again() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(
+        tb,
+        chunk(1, &[attempt(Publish::No, Answer::Retry)]),
+        chunk(2, &[POISON])
+    );
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(letters!(tb), [1, 2]);
+    assert_eq!(results!(tb), Vec::<u64>::new());
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// Publishes a result of each record of a batch, or one too large where its first try says so,
+/// and retries the whole batch after a refusal.
+#[subscriber(KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())))]
+async fn merge_poisoned(
+    inputs: &[Chunk],
+    ctx: &mut Context<'_, KafkaBatchContext, Batches>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    ctx.state().note(inputs);
+    let position = ctx.context(Position);
+    for chunk in inputs {
+        let refused = chunk.tries.first().map(|this| this.publish) == Some(Publish::Refused);
+        let pad = if refused {
+            "x".repeat(2_000_000)
+        } else {
+            String::new()
+        };
+        let sent = conversions
+            .message(&Converted { id: chunk.id, pad })
+            .to(OUTPUT)
+            .source(position.clone())
+            .publish()
+            .await;
+        if sent.is_err() {
+            return HandlerOutcome::retry();
+        }
+    }
+    HandlerOutcome::ack()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_at_its_cap_sends_one_letter_per_record() {
+    let batches = Batches::default();
+    let tb = service!(batches, |b| b
+        .include(merge_poisoned.batch(nonzero!(4)))
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    let poison = [attempt(Publish::Refused, Answer::Ack)];
+    seed!(tb, chunk(1, &poison), chunk(2, &poison), chunk(3, &poison));
+    assert_eq!(letters!(tb), [1, 2, 3], "{:?}", batches.calls());
+    assert_eq!(results!(tb), Vec::<u64>::new(), "{:?}", batches.calls());
+    assert_eq!(input_records!(tb), 3);
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_neighbours_abort_sends_no_letter_for_a_batch() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert_batch_of_one.batch(nonzero!(1)).workers(nonzero!(4)))
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(tb, chunk(1, &[AT_WORK]), chunk(2, &[POISON]));
+    assert_eq!(letters!(tb), [2], "{:?}", calls.of(1));
+    assert_eq!(results!(tb), [1], "{:?}", calls.of(1));
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// Replies as the record's first try says.
+#[subscriber(
+    KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())),
+    reply(OUTPUT)
+)]
+async fn reply_as_told(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Calls>,
+) -> Result<Converted, HandlerOutcome> {
+    let header = ctx.headers().get_str(RETRY_COUNT_HEADER);
+    let n = ctx.state().note(chunk.id, header);
+    let this = chunk.tries.get(n).or_else(|| chunk.tries.last()).copied();
+    let this = this.unwrap_or_default();
+    sleep(Duration::from_millis(this.work_ms)).await;
+    if this.answer == Answer::Retry {
+        return Err(HandlerOutcome::retry());
+    }
+    let pad = if this.publish == Publish::Refused {
+        "x".repeat(2_000_000)
+    } else {
+        String::new()
+    };
+    Ok(Converted { id: chunk.id, pad })
+}
+
+/// The abort that record 2's refused reply causes does not run the dead-lettered record again.
+#[tokio::test(start_paused = true)]
+async fn a_reply_handler_has_one_reply_or_one_letter() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(reply_as_told)
+        .out_reply(eos())
+        .transform(EosReplies)
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(
+        tb,
+        chunk(1, &[attempt(Publish::No, Answer::Retry)]),
+        chunk(2, &[POISON, attempt(Publish::Yes, Answer::Ack)])
+    );
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(letters!(tb), [1]);
+    assert_eq!(results!(tb), [2]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[derive(OutSlot)]
+#[publishes(Chunk)]
+struct Forwards;
+
+/// Sends each record to the dead-letter topic itself, with the delivery's headers, then answers
+/// it as its try says.
+#[subscriber(KafkaTopic::new(INPUT).commit(Commit::Transactional(PIPELINE.to_owned())))]
+async fn forward(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Calls>,
+    Out(forwards): Out<impl Publisher, Forwards>,
+) -> HandlerOutcome {
+    let n = ctx.state().note(chunk.id, None);
+    let this = chunk.tries.get(n).or_else(|| chunk.tries.last()).copied();
+    let this = this.unwrap_or_default();
+    let headers = ctx.headers().clone();
+    let sent = forwards
+        .message(chunk)
+        .to(DEAD)
+        .with_headers(headers)
+        .publish()
+        .await;
+    sent.expect("the handler's own publish leaves");
+    answer(this.answer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handlers_own_publish_to_the_dead_letter_leaves_as_written() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(forward)
+        .out(Forwards, PlainPublish::default())
+        .max_attempts(nonzero!(3u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(tb, chunk(1, &[attempt(Publish::No, Answer::Ack)]));
+    assert_eq!(letters!(tb), [1]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// The handler's own publish and the runtime's letter are two messages.
+#[tokio::test(start_paused = true)]
+async fn a_handlers_own_publish_leaves_where_the_record_is_dead_lettered_too() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(forward)
+        .out(Forwards, PlainPublish::default())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(tb, chunk(1, &[attempt(Publish::No, Answer::Retry)]));
+    assert_eq!(letters!(tb), [1, 1]);
+    assert_eq!(calls.of(1).len(), 1);
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_retry_copy_leaves_as_written() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(3u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(
+        tb,
+        chunk(
+            1,
+            &[
+                attempt(Publish::No, Answer::Later),
+                attempt(Publish::Yes, Answer::Ack)
+            ]
+        )
+    );
+    assert_eq!(input_records!(tb), 2);
+    assert_eq!(results!(tb), [1]);
+    assert_eq!(letters!(tb), Vec::<u64>::new());
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// Only the dead letter answers for the record: after a delayed copy, a neighbour's abort runs
+/// the record again as it would with no dead letter.
+#[tokio::test(start_paused = true)]
+async fn a_delayed_retry_copy_does_not_take_its_record_over() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(3u32))
+        .dead_letter(DEAD)
+        .build());
+    let first = [
+        attempt(Publish::No, Answer::Later),
+        attempt(Publish::Yes, Answer::Ack),
+    ];
+    seed!(
+        tb,
+        chunk(1, &first),
+        chunk(2, &[POISON, attempt(Publish::Yes, Answer::Ack)])
+    );
+    tb.advance(Duration::from_secs(1))
+        .await
+        .expect("the copy leaves");
+    assert_eq!(calls.of(1).len(), 3, "{:?}", calls.of(1));
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_record_with_no_failed_publish_is_dead_lettered() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(3u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(tb, chunk(1, &[attempt(Publish::No, Answer::Retry)]));
+    assert_eq!(calls.of(1), ["", "1", "2"]);
+    assert_eq!(letters!(tb), [1]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// A published record answered with `retry()` at the cap has both a result and a letter.
+#[tokio::test(start_paused = true)]
+async fn a_published_record_retried_at_the_cap_has_a_result_and_a_letter() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    seed!(tb, chunk(1, &[attempt(Publish::Yes, Answer::Retry)]));
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(results!(tb), [1]);
+    assert_eq!(letters!(tb), [1]);
+    tb.shutdown().await.expect("shutdown");
+}

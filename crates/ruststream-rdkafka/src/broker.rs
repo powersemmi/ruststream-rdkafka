@@ -265,6 +265,19 @@ impl ConnState {
             })
     }
 
+    /// The tracker of the subscription `subscription`, for a publish on behalf of a delivery of
+    /// it.
+    pub(crate) fn eos_tracker(&self, subscription: u64) -> Option<Arc<CommitTracker>> {
+        self.eos_sources
+            .lock()
+            .expect("eos source registry mutex poisoned")
+            .values()
+            .flatten()
+            .find(|source| source.reads(subscription))?
+            .subscription()
+            .map(|(tracker, _origin)| tracker)
+    }
+
     pub(crate) fn eos_sources(&self, pipeline: &str) -> Vec<EosSource> {
         let mut sources = self
             .eos_sources
@@ -1100,6 +1113,7 @@ impl ConnectedKafkaBroker {
                 literal.map_or(DeliveredTopic::PerRecord(None), DeliveredTopic::One)
             }
         };
+        tracker.declare_dead_letter(plan.settings.dead_letter.as_deref());
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state.register_eos(
                 pipeline,
@@ -1305,6 +1319,7 @@ impl ConnectedKafkaBroker {
             Arc::clone(&tracker),
         )?;
         let member = cluster.join(spec);
+        tracker.declare_dead_letter(plan.settings.dead_letter.as_deref());
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state.register_eos(
                 pipeline,
