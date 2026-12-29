@@ -41,7 +41,7 @@ use super::{EosPipeline, KafkaEosPublish, Phase, PipelineInner};
 use crate::{
     Commit, EosOptions, KafkaBroker, KafkaError, KafkaMessage, KafkaOptions, KafkaPosition,
     KafkaPublish, KafkaPublisher, KafkaSeeker, KafkaSubscriber, KafkaTopic, StartOffset,
-    broker::ConnectedKafkaBroker, context::KafkaBatchContext,
+    broker::ConnectedKafkaBroker, context::KafkaBatchContext, publisher::batches::OVERSIZED,
 };
 
 const PARTITIONS: i32 = 2;
@@ -82,6 +82,8 @@ enum Action {
     Retry { refused: bool },
     /// Publishes to a destination the cluster refuses, and answers `retry()`.
     FailRetry { refused: bool },
+    /// Publishes a record the cluster takes no batch with, and answers `retry()`.
+    Oversized,
     /// Publishes and answers `drop()`.
     Drop,
     /// Publishes to a destination the cluster refuses, and answers `drop()`.
@@ -136,6 +138,7 @@ fn event() -> impl Strategy<Value = Event> {
         8 => Just(Action::Publish),
         3 => prop::bool::weighted(0.15).prop_map(|refused| Action::Retry { refused }),
         2 => prop::bool::weighted(0.15).prop_map(|refused| Action::FailRetry { refused }),
+        2 => Just(Action::Oversized),
         1 => Just(Action::Drop),
         1 => Just(Action::FailDrop),
         1 => Just(Action::Skip),
@@ -567,14 +570,18 @@ fn note_published(
     drop(notes);
 }
 
-/// How the publishes `sent` of a delivery went, and what its `action` declares.
-fn judge(action: Action, sent: &[Result<(), String>]) -> Outcome {
+/// Whether the publishes `sent` of a delivery went, and what its `action` declares. A batch
+/// refused with other records in it (`company`) is nobody's attempt.
+fn judge(action: Action, sent: &[Result<(), String>], company: bool) -> Outcome {
     let published = sent.iter().all(Result::is_ok);
     // By the text, which the code must not do: a refusal as superseded, or because no
     // transaction took the publish.
     let refusals = sent.iter().filter_map(|result| result.as_ref().err());
     let superseded = |refused: &&String| {
-        refused.contains("superseded by its replay") || refused.contains("has gone back")
+        refused.contains("superseded by its replay")
+            || refused.contains("has gone back")
+            || refused.contains("PurgeQueue")
+            || (company && refused.contains("MessageSizeTooLarge"))
     };
     let unopened = |refused: &&String| {
         refused.contains("a transaction is already open")
@@ -654,6 +661,7 @@ async fn handle(
         | Action::Late(_) => {
             vec![publish(&pipelines.own, "out").await]
         }
+        Action::Oversized => vec![publish(&pipelines.own, OVERSIZED).await],
         Action::Fail | Action::FailRetry { .. } | Action::FailDrop => {
             vec![publish(&pipelines.own, "no such topic").await]
         }
@@ -670,9 +678,18 @@ async fn handle(
     if let Action::Slow(millis) = action {
         sleep(Duration::from_millis(millis)).await;
     }
-    let outcome = judge(action, &sent);
+    let company = pipelines
+        .own
+        .inner
+        .publisher
+        .batches()
+        .refused_in_company(&payload);
+    let outcome = judge(action, &sent, company);
     for (record, input) in records.into_iter().zip(inputs) {
         match action {
+            Action::Oversized => {
+                retry(pipelines, record, input, false, outcome, notes).await;
+            }
             Action::Retry { refused } | Action::FailRetry { refused } => {
                 retry(pipelines, record, input, refused, outcome, notes).await;
             }
@@ -762,8 +779,10 @@ impl World {
                 }
             }
         }
+        let own = pair(&broker, "model").await;
+        own.inner.publisher.batches().turn_on();
         let pipelines = Pipelines {
-            own: pair(&broker, "model").await,
+            own,
             foreign: pair(&broker, "foreign").await,
             dead: producer,
         };

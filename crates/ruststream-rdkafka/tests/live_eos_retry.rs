@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::live::{self, create_topic};
+use crate::live::{self, create_topic, create_topic_with};
 
 mod letter;
 
@@ -78,6 +78,8 @@ struct Chunk {
     delayed: u32,
     /// The output of this chunk is too large to publish, so its publish is refused every time.
     unpublishable: bool,
+    /// Bytes added to the output, which the client accepts and a topic may not.
+    bytes: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, Outgoing, JsonSchema)]
@@ -94,7 +96,7 @@ impl Converted {
             // Past `message.max.bytes`, so the publish fails.
             "x".repeat(2_000_000)
         } else {
-            String::new()
+            "x".repeat(chunk.bytes)
         };
         Self { id: chunk.id, pad }
     }
@@ -105,12 +107,16 @@ impl Converted {
 struct Conversions;
 
 /// What a run of the converter reads and writes.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Converter {
     output: String,
     tries: Arc<Mutex<HashMap<u64, u32>>>,
     /// The retry count header each try saw.
     seen: Arc<Mutex<HashMap<u64, Vec<String>>>>,
+    /// The records whose publish a topic refused as too large, one entry per refusal.
+    too_large: Arc<Mutex<Vec<u64>>>,
+    /// How many publishes the client purged.
+    purged: Arc<AtomicU64>,
 }
 
 impl Converter {
@@ -194,6 +200,16 @@ async fn capped(
         .source(position)
         .publish()
         .await;
+    if let Err(refused) = &sent
+        && format!("{refused:?}").contains("MessageSizeTooLarge")
+    {
+        let mut large = ctx
+            .state()
+            .too_large
+            .lock()
+            .expect("refusals mutex poisoned");
+        large.push(chunk.id);
+    }
     if sent.is_err() || earlier < chunk.fails_before_publish + chunk.fails_after_publish {
         return HandlerOutcome::retry();
     }
@@ -281,6 +297,8 @@ async fn convert_capped(url: &str, mounted: Mounted, chunks: Vec<Chunk>) -> Capp
         output: output.clone(),
         tries: Arc::default(),
         seen: Arc::default(),
+        too_large: Arc::default(),
+        purged: Arc::default(),
     };
     let seen = Arc::clone(&converter.seen);
     let source = KafkaTopic::new(&input)
@@ -504,6 +522,8 @@ async fn convert_within(
         output: output.clone(),
         tries: Arc::default(),
         seen: Arc::default(),
+        too_large: Arc::default(),
+        purged: Arc::default(),
     };
     let tries = Arc::clone(&converter.tries);
     let source = KafkaTopic::new(&input)
@@ -837,6 +857,8 @@ async fn reply_never_taken(dead_letter: bool) {
         output: output.clone(),
         tries: Arc::default(),
         seen: Arc::default(),
+        too_large: Arc::default(),
+        purged: Arc::default(),
     };
     let seen = Arc::clone(&converter.seen);
     let source = KafkaTopic::new(&input)
@@ -943,6 +965,8 @@ async fn convert_dead_lettered(
         output: output.clone(),
         tries: Arc::default(),
         seen: Arc::default(),
+        too_large: Arc::default(),
+        purged: Arc::default(),
     };
     let source = KafkaTopic::new(&input)
         .group(&group)
@@ -1031,4 +1055,372 @@ async fn an_own_failure_at_the_cap_sends_one_dead_letter() {
         ];
         convert_dead_lettered(&url, workers, Some(nonzero!(3u32)), chunks, (2, 1)).await;
     }
+}
+
+/// The cluster refuses a producer's batch whole, so a record over the output topic's
+/// `max.message.bytes` takes the eight small ones published with it along. They lose none of their
+/// attempts: each has its result, and only the large one is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_neighbour_in_a_refused_batch_loses_no_attempt() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    for dead_letter in [true, false] {
+        refused_batch(&url, nonzero!(2u32), dead_letter).await;
+    }
+}
+
+/// With one attempt the refusal in company is still nobody's: the good neighbours all get their
+/// output, and the refused record is given up after it is refused again, alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_neighbour_in_a_refused_batch_is_not_given_up_at_a_cap_of_one() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    for dead_letter in [true, false] {
+        refused_batch(&url, nonzero!(1u32), dead_letter).await;
+    }
+}
+
+/// Nine records the topic takes one by one and refuses together: all of them get their output,
+/// none is charged, even with one attempt, and the pipeline warns once.
+#[tokio::test(flavor = "current_thread")]
+async fn records_too_large_only_together_all_get_through() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (log, _guard) = letter::capture();
+    let (input, output, dead) = (
+        unique("together-in"),
+        unique("together-out"),
+        unique("together-dead"),
+    );
+    let (group, pipeline) = (unique("together-group"), unique("together-pipeline"));
+    create_topic(&url, &input, 1).await;
+    create_topic_with(&url, &output, 1, &[("max.message.bytes", "20000")]).await;
+    create_topic(&url, &dead, 1).await;
+
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for id in 1..=9 {
+        let chunk = Chunk {
+            id,
+            work_ms: 300,
+            bytes: 3_000,
+            ..Chunk::default()
+        };
+        seeder
+            .message(&chunk)
+            .to(&input)
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let mut results = broker
+        .subscribe_with(
+            KafkaTopic::new(&output)
+                .group(unique("together-reader"))
+                .start(StartOffset::Earliest)
+                .commit(Commit::Tracked),
+        )
+        .await
+        .expect("subscribe the output");
+
+    let converter = Converter {
+        output: output.clone(),
+        ..Converter::default()
+    };
+    let (seen, too_large) = (
+        Arc::clone(&converter.seen),
+        Arc::clone(&converter.too_large),
+    );
+    let source = KafkaTopic::new(&input)
+        .group(&group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(pipeline.clone()));
+    let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
+    let dead_letter = dead.clone();
+    let app = RustStream::new(AppInfo::new("too-large-together", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(converter))
+        .with_broker(
+            KafkaBroker::new([url.clone()]).producer_config("linger.ms", "500"),
+            |b| {
+                b.include(capped.map_source(|_| source).workers(nonzero!(9)))
+                    .out(Conversions, publish)
+                    .dead_letter(dead_letter)
+                    .max_attempts(nonzero!(1u32))
+                    .build()
+            },
+        );
+
+    let mut ids = Vec::new();
+    let watch = async {
+        read_outputs(&mut results, 9, &mut ids).await;
+        await_fully_committed(&url, &group, &input, 1).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let refused = too_large.lock().expect("refusals mutex poisoned").len();
+    assert!(refused > 1, "they were refused together: {refused}");
+    let seen = seen.lock().expect("seen mutex poisoned").clone();
+    for (id, headers) in seen {
+        assert!(headers.iter().all(String::is_empty), "{id}: {headers:?}");
+    }
+    assert_eq!(end_of(&url, &dead), 0, "letters written");
+    assert_eq!(log.refused_batches(), 1);
+    drop(results);
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// Publishes each record to the partition of its own, too large the first time.
+#[subscriber(KafkaTopic)]
+async fn two_partitions(
+    chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Converter>,
+    Ctx(position): Ctx<Position>,
+    Out(conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    let header = ctx.headers().get_str(RETRY_COUNT_HEADER).unwrap_or("");
+    ctx.state().note(chunk.id, header);
+    let output = Chunk {
+        bytes: if ctx.state().next(chunk.id) == 0 {
+            50_000
+        } else {
+            0
+        },
+        ..chunk.clone()
+    };
+    // Both publish within one linger.
+    sleep(Duration::from_millis(300)).await;
+    let sent = conversions
+        .message(&Converted::of(&output))
+        .to(ctx.state().output.as_str())
+        .source(position)
+        .partition(i32::from(chunk.id == 2))
+        .publish()
+        .await;
+    if let Err(refused) = &sent {
+        if format!("{refused:?}").contains("PurgeQueue") {
+            ctx.state().purged.fetch_add(1, Ordering::Relaxed);
+        }
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// One refusal leaves a gap in each output partition of the batches it refused. The client purges
+/// one publish for them, whose abort starts every partition anew, and no record pays for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_over_two_partitions_purge_one_publish_after_them() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, output) = (unique("gap-in"), unique("gap-out"));
+    let (group, pipeline) = (unique("gap-group"), unique("gap-pipeline"));
+    create_topic(&url, &input, 1).await;
+    create_topic_with(&url, &output, 2, &[("max.message.bytes", "20000")]).await;
+
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for id in 1..=2 {
+        let chunk = Chunk {
+            id,
+            ..Chunk::default()
+        };
+        seeder
+            .message(&chunk)
+            .to(&input)
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let mut results = broker
+        .subscribe_with(
+            KafkaTopic::new(&output)
+                .group(unique("gap-reader"))
+                .start(StartOffset::Earliest)
+                .commit(Commit::Tracked),
+        )
+        .await
+        .expect("subscribe the output");
+
+    let converter = Converter {
+        output: output.clone(),
+        ..Converter::default()
+    };
+    let (seen, purged) = (Arc::clone(&converter.seen), Arc::clone(&converter.purged));
+    let source = KafkaTopic::new(&input)
+        .group(&group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(pipeline.clone()));
+    let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
+    let app = RustStream::new(AppInfo::new("two-partitions", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(converter))
+        .with_broker(
+            KafkaBroker::new([url.clone()]).producer_config("linger.ms", "100"),
+            |b| {
+                b.include(two_partitions.map_source(|_| source).workers(nonzero!(2)))
+                    .out(Conversions, publish)
+                    .build()
+            },
+        );
+
+    let mut ids = Vec::new();
+    let watch = async {
+        read_outputs(&mut results, 2, &mut ids).await;
+        await_fully_committed(&url, &group, &input, 1).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    assert_eq!(purged.load(Ordering::Relaxed), 1, "one for both gaps");
+    let seen = seen.lock().expect("seen mutex poisoned").clone();
+    for (id, headers) in seen {
+        assert!(headers.iter().all(String::is_empty), "{id}: {headers:?}");
+    }
+    drop(results);
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// Runs the capped handler over one record whose output the topic refuses and eight it takes,
+/// published together, under `max_attempts(cap)`.
+#[allow(clippy::future_not_send)]
+async fn refused_batch(url: &str, cap: NonZeroU32, dead_letter: bool) {
+    let (input, output, dead) = (
+        unique("batch-in"),
+        unique("batch-out"),
+        unique("batch-dead"),
+    );
+    let (group, pipeline) = (unique("batch-group"), unique("batch-pipeline"));
+    create_topic(url, &input, 1).await;
+    create_topic_with(url, &output, 1, &[("max.message.bytes", "20000")]).await;
+    create_topic(url, &dead, 1).await;
+
+    let broker = KafkaBroker::new([url.to_owned()])
+        .connect()
+        .await
+        .expect("connect");
+    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+    for id in 1..=9 {
+        let chunk = Chunk {
+            id,
+            // All nine publish within one linger.
+            work_ms: 300,
+            bytes: if id == 1 { 50_000 } else { 0 },
+            ..Chunk::default()
+        };
+        seeder
+            .message(&chunk)
+            .to(&input)
+            .with_headers(letter::keyed())
+            .publish()
+            .await
+            .map_err(|err| err.to_string())
+            .expect("seed the input");
+    }
+    let committed = async |topic: &str| {
+        broker
+            .subscribe_with(
+                KafkaTopic::new(topic)
+                    .group(unique("batch-reader"))
+                    .start(StartOffset::Earliest)
+                    .commit(Commit::Tracked),
+            )
+            .await
+            .expect("subscribe")
+    };
+    let (mut results, mut letters) = (committed(&output).await, committed(&dead).await);
+
+    let converter = Converter {
+        output: output.clone(),
+        tries: Arc::default(),
+        seen: Arc::default(),
+        too_large: Arc::default(),
+        purged: Arc::default(),
+    };
+    let too_large = Arc::clone(&converter.too_large);
+    let seen = Arc::clone(&converter.seen);
+    let source = KafkaTopic::new(&input)
+        .group(&group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(pipeline.clone()));
+    let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
+    let app = RustStream::new(AppInfo::new("refused-batch", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(converter));
+    let connection = KafkaBroker::new([url.to_owned()]).producer_config("linger.ms", "100");
+    let handler = capped.map_source(|_| source).workers(nonzero!(9));
+    let app = if dead_letter {
+        let dead = dead.clone();
+        app.with_broker(connection, |b| {
+            b.include(handler)
+                .out(Conversions, publish)
+                .max_attempts(cap)
+                .dead_letter(dead)
+                .build()
+        })
+    } else {
+        app.with_broker(connection, |b| {
+            b.include(handler)
+                .out(Conversions, publish)
+                .max_attempts(cap)
+                .build()
+        })
+    };
+
+    let (mut ids, mut dead_ids) = (Vec::new(), Vec::new());
+    let watch = async {
+        read_outputs(&mut results, 8, &mut ids).await;
+        if dead_letter {
+            read_outputs(&mut letters, 1, &mut dead_ids).await;
+        }
+        await_fully_committed(url, &group, &input, 1).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    assert_refusals(&too_large, &seen, cap, dead_letter);
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 4, 5, 6, 7, 8, 9], "dead letter {dead_letter}");
+    let expected: &[u64] = if dead_letter { &[1] } else { &[] };
+    assert_eq!(dead_ids, expected, "dead letter {dead_letter}");
+    assert_eq!(
+        end_of(url, &dead),
+        i64::from(dead_letter),
+        "letters written"
+    );
+    drop((results, letters));
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// No try of a publishable record saw a count: the refusals beside it were nobody's attempt.
+fn assert_uncharged(seen: &Mutex<HashMap<u64, Vec<String>>>) {
+    let seen = seen.lock().expect("seen mutex poisoned").clone();
+    for id in 2..=9 {
+        let headers = &seen[&id];
+        assert!(headers.iter().all(String::is_empty), "{id}: {headers:?}");
+    }
+}
+
+/// Once in company, which counts for none, and then each of the `cap` attempts alone. The handler
+/// runs more often: a delivery handed out before the abort rewinds is superseded.
+fn assert_refusals(
+    too_large: &Mutex<Vec<u64>>,
+    seen: &Mutex<HashMap<u64, Vec<String>>>,
+    cap: NonZeroU32,
+    dead_letter: bool,
+) {
+    assert_uncharged(seen);
+    let large = too_large.lock().expect("refusals mutex poisoned");
+    let refusals = large.iter().filter(|&&id| id == 1).count();
+    drop(large);
+    let expected = usize::try_from(cap.get()).expect("a small cap") + 1;
+    assert_eq!(refusals, expected, "dead letter {dead_letter}");
 }

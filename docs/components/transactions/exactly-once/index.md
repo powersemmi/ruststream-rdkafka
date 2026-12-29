@@ -49,6 +49,15 @@ These answers count as an attempt:
 - [`retry_after`](../../settlement/retries.md#under-exactly-once), whose copy carries the number.
 
 A publish refused only because another record's failure aborted the window counts for nothing, and neither does one that no transaction took.
+
+The cluster may refuse a whole producer batch for one record, a record too large for its topic for example.
+That refusal is nobody's attempt, and the pipeline then publishes one record at a time until the records of the batch commit.
+So the guilty record is refused once more than `max_attempts(n)` says, and its handler may run more often still.
+A `drop()` after such a shared refusal is not final: the record comes back once more, alone, and a `drop()` there is final.
+The window after a refusal may be aborted too, and its records delivered again.
+Set the producer's [`message.max.bytes`](../../broker/config.md) at least 100 bytes below the topic's `max.message.bytes`.
+The client then refuses a large record itself, and the records beside it are not touched.
+A handler that drops its publish future in every window keeps a bad record of the same windows from reaching its cap.
 The count is kept by the service, so a restart starts it over.
 
 `drop()` after the delivery's own publish failed gives the record up: it is not delivered again.

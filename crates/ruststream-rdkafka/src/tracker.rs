@@ -1024,6 +1024,20 @@ impl CommitTracker {
         Some(kept)
     }
 
+    /// Whether the record at `highest` pulled in `generation` is still to be committed past, by
+    /// the partition it was pulled from.
+    pub(crate) fn owes(&self, index: usize, generation: u64, highest: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &partitions.states[index];
+        let owes =
+            state.repositioned_at <= generation && state.resume.is_none_or(|next| next <= highest);
+        drop(partitions);
+        owes
+    }
+
     /// The generation the last seek or revoke of a partition opened, for the model.
     #[cfg(test)]
     pub(crate) fn repositioned_at(&self, topic: &str, partition: i32) -> u64 {
