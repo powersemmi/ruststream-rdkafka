@@ -48,7 +48,7 @@ use crate::context::keys::Position;
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::Member;
-use crate::message::KafkaMessage;
+use crate::message::{KafkaMessage, retry_count_of};
 use crate::publisher::{
     CALL_SLICE, KafkaOutcome, KafkaPublish, KafkaTransactionalPublish, KafkaTransactionalPublisher,
     refused, transaction_time, work_time,
@@ -2587,10 +2587,16 @@ impl<C> PublishTransform<ForReply<C>, EosOptions> for EosReplies {
 
     fn apply(
         &self,
-        _out: &mut Outgoing<'_>,
+        out: &mut Outgoing<'_>,
         options: &mut Option<EosOptions>,
         cx: &PublishContext<'_, C>,
     ) {
+        // The runtime writes one more into the retry count of the copy it publishes for a
+        // delivery, which is left without a source: a header forwarded into a reply is equal.
+        if !out.headers().is_empty() && retry_count_of(out.headers()) > retry_count_of(cx.headers())
+        {
+            return;
+        }
         let source = cx
             .headers()
             .get_str(EOS_SOURCE_HEADER)
@@ -2651,6 +2657,10 @@ impl Publisher for EosPipeline {
     /// with the source position. Publish, then return `Ack`: the settled watermark is what
     /// releases the window's commit.
     ///
+    /// The copy the runtime publishes for a delivery, a dead letter or a `retry_after` copy,
+    /// joins no window: bound to the retry slot, the pipeline sends it at once through the
+    /// connection's plain producer.
+    ///
     /// # Errors
     ///
     /// Returns [`KafkaError::InvalidOptions`] when the options name no source, or a position built
@@ -2693,6 +2703,16 @@ impl Publisher for EosPipeline {
         let Some((options, source)) =
             options.and_then(|options| Some((options, options.source_setting()?)))
         else {
+            // The copy the runtime publishes for a delivery names no source: it follows the
+            // delivery's settle, and a window that a neighbour aborts would take it along.
+            if letter::of_settled_delivery(self.inner.publisher.state(), msg.headers()) {
+                // Boxed, so a publish into a window holds nothing of it.
+                let copy = self
+                    .inner
+                    .publisher
+                    .send_outside(msg, options.map(EosOptions::record));
+                return Box::pin(copy).await;
+            }
             let uncommitted = options.is_some_and(EosOptions::answers_uncommitted);
             return refused(self.refuse_unsourced(msg.name(), uncommitted), msg);
         };
@@ -3005,6 +3025,57 @@ mod tests {
             .subscribe(broker)
             .await
             .expect("subscribe")
+    }
+
+    /// A dead letter that joins a transaction open on the publisher of the copies does not come
+    /// to the once-per-record care, and is warned of.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_letter_joining_an_open_transaction_is_warned_of() {
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish the input");
+        let mut subscriber = reading(&broker, "warned", "warned").await;
+        let delivery = pin!(subscriber.stream())
+            .next()
+            .await
+            .expect("a delivery")
+            .expect("it is readable");
+        let headers = delivery.headers().clone();
+        let source = headers
+            .get_str(EOS_SOURCE_HEADER)
+            .and_then(decode_source)
+            .expect("the delivery says where it is from");
+        let read = source
+            .read()
+            .expect("read under a transactional subscription");
+        let tracker = broker.state().eos_tracker(read.tracker()).expect("tracked");
+        tracker.declare_dead_letter("dead");
+        delivery.nack(false).await.expect("rejected");
+        let copies = KafkaPublish::default()
+            .transactional_id("copies")
+            .pair(&broker)
+            .await
+            .expect("pair");
+        copies.begin().await.expect("begin");
+        copies
+            .publish(
+                OutgoingMessage::new("dead", b"input").with_headers(headers),
+                None,
+            )
+            .await
+            .expect("joins the transaction");
+
+        assert!(
+            !tracker.first_bypass(read.slot(), source.offset()),
+            "the warning is given"
+        );
     }
 
     /// A pipeline of another connection has no way to the subscription, so it cannot hold the

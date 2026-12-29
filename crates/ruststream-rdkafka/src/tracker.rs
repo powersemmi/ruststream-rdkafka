@@ -357,8 +357,7 @@ struct RefusedPublish {
     cause: Refused,
 }
 
-/// The rejection of one delivery of a subscription that declares a dead letter, kept for the
-/// publish of that letter.
+/// The rejection of one delivery, kept for the copy the runtime publishes of it.
 #[derive(Debug, Clone, Copy)]
 struct Rejection {
     /// The delivery gave its record up: a publish of it failed on its own, or no transaction
@@ -557,6 +556,8 @@ pub(crate) struct CommitTracker {
     id: TrackerId,
     /// The topic the subscription's rejected records are sent to, where it declares one.
     dead_letter: OnceLock<Box<str>>,
+    /// Whether a dead letter of the subscription has been warned of as leaving past its care.
+    bypassed: AtomicBool,
     /// How long publishes may wait for dead letters while the stream hands nothing out.
     letter_bound: Option<Duration>,
     partitions: Mutex<Assigned>,
@@ -679,10 +680,9 @@ impl CommitTracker {
     /// [`delivered_retried`](Self::delivered_retried)). Nothing is marked for a delivery whose
     /// publishes did not fail, nor for one pulled before a seek or a revoke.
     ///
-    /// Where a dead letter is declared, the rejection is also kept for
-    /// [`claim_letter`](Self::claim_letter).
+    /// Every rejection is also noted, for the copy the runtime publishes next (see
+    /// [`is_settled`](Self::is_settled) and [`claim_letter`](Self::claim_letter)).
     pub(crate) fn give_up(&self, slot: PartitionSlot, offset: i64) {
-        let declared = self.dead_letter.get().is_some();
         let mut partitions = self
             .partitions
             .lock()
@@ -691,15 +691,12 @@ impl CommitTracker {
         // A handler that drops a record no transaction opened for gives it up all the same.
         let gave_up = !state.refused.is_empty()
             && state.take_refused(slot.generation, offset) >= Some(Refused::Unopened);
-        if declared {
-            let superseded = slot.generation < state.generation;
-            let rejection = Rejection {
-                gave_up,
-                superseded,
-                committed: None,
-            };
-            state.rejected.insert((offset, slot.generation), rejection);
-        }
+        let rejection = Rejection {
+            gave_up,
+            superseded: slot.generation < state.generation,
+            committed: None,
+        };
+        state.rejected.insert((offset, slot.generation), rejection);
         if !gave_up || slot.generation < state.repositioned_at {
             return;
         }
@@ -753,6 +750,33 @@ impl CommitTracker {
         state.given_up.insert(offset, u64::MAX);
         drop(partitions);
         Letter::Send
+    }
+
+    /// Whether the delivery of `offset` pulled under `slot` is settled here: it was rejected, or
+    /// its record is not waiting to be committed. A copy is published for no other delivery.
+    pub(crate) fn is_settled(&self, slot: PartitionSlot, offset: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let state = &partitions.states[slot.index()];
+        let settled = state.rejected.contains_key(&(offset, slot.generation))
+            || state.resume.is_none_or(|resume| offset < resume);
+        drop(partitions);
+        settled
+    }
+
+    /// Whether the delivery of `offset` pulled under `slot` was rejected, and this is the first
+    /// dead letter of the subscription to be asked about. Its rejection is left as it is.
+    pub(crate) fn first_bypass(&self, slot: PartitionSlot, offset: i64) -> bool {
+        let partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        partitions.states[slot.index()]
+            .rejected
+            .contains_key(&(offset, slot.generation))
+            && !self.bypassed.swap(true, Ordering::Relaxed)
     }
 
     /// The moment a wait for a dead letter begun now has to end. The bound runs from the first
@@ -2547,6 +2571,39 @@ mod tests {
         tracker.give_up(slot, 0);
         assert_eq!(tracker.claim_letter(slot, 0), Letter::Send);
         assert_eq!(tracker.claim_letter(slot, 0), Letter::NotOurs);
+    }
+
+    /// Every rejection is noted, a dead letter declared or not, and two commits forget it: the
+    /// record is then below the committed offset, and settled all the same.
+    #[test]
+    fn a_rejection_stays_settled_after_the_commits_that_forget_it() {
+        let tracker = CommitTracker::default();
+        let first = tracker.delivered(&topic(), 0, 0);
+        let second = tracker.delivered(&topic(), 0, 1);
+        let third = tracker.delivered(&topic(), 0, 2);
+        assert!(!tracker.is_settled(first, 0), "still at work");
+        tracker.give_up(first, 0);
+        assert!(tracker.is_settled(first, 0), "rejected, not committed yet");
+        commit(&tracker, 0, first);
+        commit(&tracker, 1, second);
+        let noted = tracker.partitions.lock().expect("not poisoned").states[0]
+            .rejected
+            .len();
+        assert_eq!(noted, 0, "the note is gone");
+        assert!(tracker.is_settled(first, 0), "below the committed offset");
+        assert!(!tracker.is_settled(third, 2), "still at work");
+        tracker.reposition(&topic(), 0);
+        assert!(tracker.is_settled(third, 2), "moved away from");
+    }
+
+    #[test]
+    fn only_the_first_rejected_delivery_asked_of_is_a_first_bypass() {
+        let (tracker, slot) = declared();
+        assert!(!tracker.first_bypass(slot, 0), "nothing was rejected");
+        tracker.give_up(slot, 0);
+        assert!(tracker.first_bypass(slot, 0));
+        assert!(!tracker.first_bypass(slot, 0), "warned already");
+        assert_eq!(tracker.claim_letter(slot, 0), Letter::Send);
     }
 
     #[test]
