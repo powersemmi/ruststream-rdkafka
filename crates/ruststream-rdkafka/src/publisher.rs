@@ -35,7 +35,7 @@ use ruststream::{
 use tokio::sync::OnceCell;
 use tokio::task;
 use tokio::time::{Instant, sleep, timeout};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 #[cfg(feature = "testing")]
 use rdkafka::types::RDKafkaType;
@@ -1297,14 +1297,23 @@ impl TxInner {
     }
 
     /// Leaves the producer dead. The one place that says so in the log: what follows on it is
-    /// only the callers' own retries.
-    fn die(&self, transaction: &mut Current, cause: Cause, commit_in_doubt: bool) {
-        error!(
-            target: "ruststream_rdkafka",
-            transactional_id = %self.id,
-            error = %cause.error(),
-            "the transactional producer is dead: the next begin_transaction replaces it",
-        );
+    /// only the callers' own retries. Quiet where the pipeline's outage already says it (`said`).
+    fn die(&self, transaction: &mut Current, cause: Cause, commit_in_doubt: bool, said: bool) {
+        if said {
+            debug!(
+                target: "ruststream_rdkafka",
+                transactional_id = %self.id,
+                error = %cause.error(),
+                "the transactional producer is dead: the next begin_transaction replaces it",
+            );
+        } else {
+            error!(
+                target: "ruststream_rdkafka",
+                transactional_id = %self.id,
+                error = %cause.error(),
+                "the transactional producer is dead: the next begin_transaction replaces it",
+            );
+        }
         transaction.state = TxState::Dead {
             cause,
             commit_in_doubt,
@@ -1317,7 +1326,7 @@ impl TxInner {
     /// dead one flushes as it drops), so it runs on the blocking pool.
     // The lock is held across the calls on purpose: it is what keeps the replacement single.
     #[allow(clippy::significant_drop_tightening)]
-    fn replace(&self) -> Result<(), KafkaError> {
+    fn replace(&self, said: bool) -> Result<(), KafkaError> {
         let mut calls = self.calls();
         let (dead, cause) = match &*self.current() {
             Current {
@@ -1338,13 +1347,23 @@ impl TxInner {
         let old_id = self.id_after(calls.replaced);
         calls.replaced = next;
         drop(calls);
-        warn!(
-            target: "ruststream_rdkafka",
-            old_transactional_id = %old_id,
-            transactional_id = %new_id,
-            cause = %cause.error(),
-            "the dead transactional producer is replaced",
-        );
+        if said {
+            debug!(
+                target: "ruststream_rdkafka",
+                old_transactional_id = %old_id,
+                transactional_id = %new_id,
+                cause = %cause.error(),
+                "the dead transactional producer is replaced",
+            );
+        } else {
+            warn!(
+                target: "ruststream_rdkafka",
+                old_transactional_id = %old_id,
+                transactional_id = %new_id,
+                cause = %cause.error(),
+                "the dead transactional producer is replaced",
+            );
+        }
         drop(dead);
         Ok(())
     }
@@ -1529,7 +1548,12 @@ impl TxInner {
                     }
                 }
                 Failure::Final => {
-                    self.die(&mut self.transaction(), Cause::Client(err.clone()), true);
+                    self.die(
+                        &mut self.transaction(),
+                        Cause::Client(err.clone()),
+                        true,
+                        false,
+                    );
                     return Err(KafkaError::publish(err));
                 }
             }
@@ -1594,7 +1618,12 @@ impl TxInner {
                 return Ok(());
             };
             if matches!(Failure::of(&err), Failure::Final) {
-                self.die(&mut self.transaction(), Cause::Client(err.clone()), false);
+                self.die(
+                    &mut self.transaction(),
+                    Cause::Client(err.clone()),
+                    false,
+                    false,
+                );
                 return Err(KafkaError::publish(err));
             }
             if Instant::now() >= deadline || self.state.ensure_open(&self.id).is_err() {
@@ -1945,7 +1974,7 @@ impl KafkaTransactionalPublisher {
                     // The cluster refuses an end only to a producer it has fenced.
                     if let Err(err) = &ended {
                         let cause = Cause::InProcess(err.to_string().into());
-                        self.inner.die(&mut transaction, cause, false);
+                        self.inner.die(&mut transaction, cause, false, false);
                     }
                     return ended;
                 }
@@ -1975,12 +2004,18 @@ impl KafkaTransactionalPublisher {
     /// [`begin_transaction`](TransactionalPublisher::begin_transaction) without the pause of a
     /// dead publisher, for a caller that holds something others wait for.
     pub(crate) async fn begin(&self) -> Result<(), KafkaError> {
+        self.begin_while(false).await
+    }
+
+    /// [`begin`](Self::begin) for a caller that has already said why transactions do not open
+    /// (`said`), so the producer's own lines about its death and replacement are not said again.
+    pub(crate) async fn begin_while(&self, said: bool) -> Result<(), KafkaError> {
         self.inner.state.ensure_open(&self.inner.id)?;
         // One recovery per call: an unanswered end is settled, or a dead producer is replaced.
         // What it leaves behind is answered to the caller.
-        match self.try_begin()? {
+        match self.try_begin(said)? {
             Next::Opened => return Ok(()),
-            Next::Replace(_) => self.replace().await?,
+            Next::Replace(_) => self.replace(said).await?,
             Next::Settle(sent, since) => {
                 let producer = self.inner.current().producer.clone();
                 let producer = match producer {
@@ -2000,7 +2035,7 @@ impl KafkaTransactionalPublisher {
                 }
             }
         }
-        match self.try_begin()? {
+        match self.try_begin(said)? {
             Next::Opened => Ok(()),
             Next::Replace(cause) => Err(cause.error()),
             Next::Settle(..) => Err(self.inner.unknown()),
@@ -2009,14 +2044,14 @@ impl KafkaTransactionalPublisher {
 
     /// Replaces the dead producer on the blocking pool, where it also completes when the caller's
     /// future is dropped.
-    async fn replace(&self) -> Result<(), KafkaError> {
+    async fn replace(&self, said: bool) -> Result<(), KafkaError> {
         // The in-process cluster answers at once, so the harness sees no work off the runtime.
         #[cfg(feature = "testing")]
         if self.inner.state.in_process().is_some() {
-            return self.inner.replace();
+            return self.inner.replace(said);
         }
         let inner = Arc::clone(&self.inner);
-        task::spawn_blocking(move || inner.replace())
+        task::spawn_blocking(move || inner.replace(said))
             .await
             .map_err(|err| KafkaError::Publish(Box::new(err)))?
     }
@@ -2039,7 +2074,7 @@ impl KafkaTransactionalPublisher {
     /// Opens a transaction if nothing stands in the way, or names what does.
     // The guard spans the begin call on purpose, so clippy's earlier drop would be a race.
     #[allow(clippy::significant_drop_tightening)]
-    fn try_begin(&self) -> Result<Next, KafkaError> {
+    fn try_begin(&self, said: bool) -> Result<Next, KafkaError> {
         // The guard spans the begin call: check-and-begin must be atomic so two concurrent
         // begins cannot both pass the check.
         let mut transaction = self.inner.transaction();
@@ -2059,7 +2094,7 @@ impl KafkaTransactionalPublisher {
                 if let Err(err) = producer.begin_transaction() {
                     if matches!(&err, ClientError::Transaction(err) if err.is_fatal()) {
                         self.inner
-                            .die(&mut transaction, Cause::Client(err.clone()), false);
+                            .die(&mut transaction, Cause::Client(err.clone()), false, said);
                     } else {
                         transaction.state = TxState::Refused;
                     }
@@ -2070,7 +2105,7 @@ impl KafkaTransactionalPublisher {
             TxProducer::InProcess { cluster, id } => {
                 if let Err(err) = cluster.begin(&id, self.inner.state.runtime()) {
                     let cause = Cause::InProcess(err.to_string().into());
-                    self.inner.die(&mut transaction, cause, false);
+                    self.inner.die(&mut transaction, cause, false, said);
                     return Err(err);
                 }
             }
