@@ -50,6 +50,9 @@ enum Answer {
 struct Chunk {
     id: u64,
     tries: Vec<Try>,
+    /// Bytes that make the record, and so its dead letter, large.
+    #[serde(default)]
+    pad: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -222,6 +225,7 @@ fn chunk(id: u64, tries: &[Try]) -> Chunk {
     Chunk {
         id,
         tries: tries.to_vec(),
+        pad: String::new(),
     }
 }
 

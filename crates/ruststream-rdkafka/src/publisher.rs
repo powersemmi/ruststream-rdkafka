@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::thread;
 use std::time::{Duration, Instant as StdInstant};
 
+use futures::{FutureExt, TryFutureExt};
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::ConsumerGroupMetadata;
@@ -43,7 +44,7 @@ use ruststream::Str;
 
 use crate::broker::{ConnState, ConnectedKafkaBroker};
 use crate::convert;
-use crate::eos::letter::{self, Passage};
+use crate::eos::letter::{self, DeadLetter, Passage};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
 use crate::in_process::{Cluster, ProducerId, create_offline};
@@ -585,6 +586,11 @@ async fn send_via<'msg>(
         },
         _ => None,
     };
+    if let (Some(letter), Some(state)) = (letter, letters) {
+        // Boxed, so an ordinary publish's future holds nothing of the tries of a dead letter.
+        let tries = send_letter(state, letter, producer, queue_timeout, msg, options);
+        return Box::pin(tries).await;
+    }
     let sent = {
         let record = future_record(&msg, parts.key.as_deref(), parts.headers, options);
         let queue_timeout = queue_timeout.map_or(Timeout::Never, Timeout::After);
@@ -592,13 +598,65 @@ async fn send_via<'msg>(
     };
     match delivered(sent) {
         Ok(()) => Ok(()),
-        Err(mut error) => {
-            if let Some(letter) = letter {
-                error = letter::refused(&letter, msg.name(), error);
+        Err(error) => refused(error, msg),
+    }
+}
+
+/// Sends a dead letter through `producer`, as often as [`letter::send`] asks.
+async fn send_letter<'msg>(
+    state: &ConnState,
+    letter: Box<DeadLetter>,
+    producer: &FutureProducer,
+    queue_timeout: Option<Duration>,
+    msg: OutgoingMessage<'msg>,
+    options: Option<&KafkaOptions>,
+) -> KafkaOutcome<'msg> {
+    let once = || queue_letter(producer, queue_timeout, &msg, options).map_ok(answered);
+    let followed = state.followed();
+    let sent = letter::send(&letter, msg.name(), state.closed(), followed, once).await;
+    match sent {
+        Ok(()) => Ok(()),
+        Err(error) => refused(error, msg),
+    }
+}
+
+/// One try of a dead letter as far as the client's queue, its record built anew: librdkafka took
+/// the last one's headers. It waits for room as the client's `send` does; dropped before it
+/// resolves, the record was never handed over.
+async fn queue_letter(
+    producer: &FutureProducer,
+    queue_timeout: Option<Duration>,
+    msg: &OutgoingMessage<'_>,
+    options: Option<&KafkaOptions>,
+) -> Result<DeliveryFuture, KafkaError> {
+    let parts = convert::headers_for_publish(msg.headers());
+    let mut record = future_record(msg, parts.key.as_deref(), parts.headers, options);
+    let since = Instant::now();
+    loop {
+        match producer.send_result(record) {
+            Ok(delivery) => return Ok(delivery),
+            Err((ClientError::MessageProduction(RDKafkaErrorCode::QueueFull), back))
+                if queue_timeout.is_none_or(|limit| since.elapsed() < limit) =>
+            {
+                record = back;
+                sleep(QUEUE_FULL_PAUSE).await;
             }
-            refused(error, msg)
+            Err((error, _record)) => return Err(KafkaError::publish(error)),
         }
     }
+}
+
+/// What the cluster says of a queued record. Dropping this leaves the record with the client.
+fn answered(
+    delivery: DeliveryFuture,
+) -> impl Future<Output = Result<(), KafkaError>> + Send + Unpin + 'static {
+    delivery.map(|answer| {
+        answer.map_or_else(
+            // The producer went away without a report.
+            |_canceled| Err(KafkaError::publish(ClientError::Canceled)),
+            delivered,
+        )
+    })
 }
 
 /// What one try at queuing a record into the open transaction found.
@@ -647,14 +705,20 @@ impl Publisher for KafkaPublisher {
                 Passage::Answered => return Ok(()),
                 Passage::Refused(error) => return refused(error, msg),
             };
-            return match produce_in_process(cluster, &msg, options, None) {
-                Ok(()) => Ok(()),
-                Err(mut error) => {
-                    if let Some(letter) = letter {
-                        error = letter::refused(&letter, msg.name(), error);
-                    }
-                    refused(error, msg)
+            let sent = match letter {
+                None => produce_in_process(cluster, &msg, options, None),
+                Some(letter) => {
+                    let once = || {
+                        let answer = produce_in_process(cluster, &msg, options, None);
+                        ready(Ok(ready(answer)))
+                    };
+                    let (closed, followed) = (self.state.closed(), self.state.followed());
+                    Box::pin(letter::send(&letter, msg.name(), closed, followed, once)).await
                 }
+            };
+            return match sent {
+                Ok(()) => Ok(()),
+                Err(error) => refused(error, msg),
             };
         }
         match self.state.producer() {
