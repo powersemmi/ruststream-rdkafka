@@ -69,6 +69,9 @@ const MAX_UNSOURCED_NAMES: usize = 32;
 
 /// The Kafka Streams default for exactly-once commit intervals.
 const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a publish purged with its transaction waits to hear which publish broke it. The client
+/// reports the two together, so this is a turn or two of the runtime, with room for a busy one.
+const CULPRIT_WAIT: Duration = Duration::from_millis(100);
 /// How long a window waits before it asks for the group's committed offsets again.
 const OFFSETS_RETRY: Duration = Duration::from_millis(100);
 
@@ -1766,20 +1769,40 @@ impl<'a> Admitted<'a> {
 }
 
 impl Admitted<'_> {
-    /// Why the publish admitted here ended with `error`: superseded where the window's
-    /// transaction was ended under it, and the window had failed already or is gone, so the
-    /// failure is not this publish's own.
-    fn cause_of(&self, error: &KafkaError) -> Refused {
-        let fell = ends_with_the_transaction(error)
-            && self
-                .inner
-                .window
-                .lock()
-                .is_ok_and(|window| window.epoch != self.epoch || window.failed.is_some());
-        if fell {
-            Refused::Superseded
-        } else {
-            Refused::Own
+    /// Fails the window for the publish admitted here, which ended with `error`, and says why it
+    /// did: superseded where the window's transaction was ended under it, and the window had
+    /// failed already or is gone, so the failure is not this publish's own.
+    ///
+    /// The client purges the neighbours of a record in the breath it refuses it in, so theirs may
+    /// be heard of first: such a publish waits [`CULPRIT_WAIT`] for one that failed on its own.
+    /// Where none does, the first to run out of the wait answers for the transaction, so that a
+    /// record whose every publish ends so still reaches its cap.
+    async fn fail(&mut self, error: &KafkaError) -> Refused {
+        // Also where the publish is dropped in the wait: its transaction is over.
+        self.failed = true;
+        let ended = ends_with_the_transaction(error);
+        let deadline = Instant::now() + CULPRIT_WAIT;
+        let mut waited = !ended;
+        loop {
+            let moved = self.inner.phase_changed.notified();
+            {
+                let mut window = self.inner.window.lock().expect("window mutex poisoned");
+                let gone = window.epoch != self.epoch;
+                if ended && (gone || window.failed.is_some()) {
+                    return Refused::Superseded;
+                }
+                if waited {
+                    // Under the lock of the look above, so one purged publish answers and no
+                    // second.
+                    if !gone {
+                        window.failed.get_or_insert(Failure::Publish);
+                    }
+                    drop(window);
+                    self.inner.phase_changed.notify_waiters();
+                    return Refused::Own;
+                }
+            }
+            waited = timeout_at(deadline, moved).await.is_err();
         }
     }
 }
@@ -2821,13 +2844,12 @@ impl Publisher for EosPipeline {
             .publish_in_transaction(msg, Some(options.record()))
             .await;
         if let Err(refused) = &sent {
-            // Ahead of `admitted`, whose drop fails the window and wakes it: what is read here
-            // is what had failed it before this publish ended.
-            match admitted.cause_of(refused.error()) {
+            // Ahead of `admitted`, whose drop wakes the window to abort. Boxed, so a publish that
+            // succeeds holds nothing of the wait.
+            match Box::pin(admitted.fail(refused.error())).await {
                 Refused::Own => self.note_own_failure(source, refused.error()),
                 cause => self.note_failed(source, cause),
             }
-            admitted.failed = true;
         }
         sent
     }
@@ -2851,6 +2873,8 @@ mod tests {
     #[cfg(feature = "testing")]
     use futures::poll;
     use rdkafka::mocking::MockCluster;
+    #[cfg(feature = "testing")]
+    use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
     #[cfg(feature = "testing")]
     use ruststream::testing::InProcess as _;
     #[cfg(feature = "testing")]
@@ -5416,13 +5440,94 @@ mod tests {
         );
     }
 
+    /// The cluster refuses one record, and the client purges the publishes of its neighbours in
+    /// the same breath: whichever is heard of first, only the refused record's is an attempt.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_publish_purged_with_a_refused_one_counts_no_retry() {
+        const NEIGHBOURS: usize = 16;
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        for topic in ["in", "out", "late"] {
+            cluster.create_topic(topic, 1, 1).expect("topic");
+        }
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            // What follows the refused record waits in the client's queue for its answer.
+            .producer_config("max.in.flight.requests.per.connection", "1")
+            .connect()
+            .await
+            .expect("connect");
+        let pipeline = KafkaEosPublish::new("purged-with")
+            .commit_interval(Duration::from_secs(30))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        for _ in 0..=NEIGHBOURS {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish the input");
+        }
+        let mut subscriber = reading(&broker, "purged-with", "purged-with").await;
+        let mut deliveries = Vec::new();
+        for _ in 0..=NEIGHBOURS {
+            deliveries.push(delivery_of(&mut subscriber).await);
+        }
+        // Opens the window, and has the client know both topics.
+        for topic in ["out", "late"] {
+            let options = EosOptions::default().source(deliveries[0].record_position());
+            pipeline
+                .publish(OutgoingMessage::new(topic, b"output"), Some(&options))
+                .await
+                .expect("publish into a window");
+        }
+        cluster
+            .broker_round_trip_time(1, Duration::from_millis(300))
+            .expect("delay");
+        cluster.request_errors(
+            RDKafkaApiKey::Produce,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE],
+        );
+        let mut publishing = Vec::new();
+        for (index, delivery) in deliveries.into_iter().enumerate() {
+            let pipeline = pipeline.clone();
+            publishing.push(tokio::spawn(async move {
+                let topic = if index == 0 { "out" } else { "late" };
+                let options = EosOptions::default().source(delivery.record_position());
+                let sent = pipeline
+                    .publish(OutgoingMessage::new(topic, b"output"), Some(&options))
+                    .await;
+                let error = sent.expect_err("the transaction is gone").into_error();
+                assert_eq!(ends_with_the_transaction(&error), index != 0, "{error:?}");
+                delivery.nack(true).await.expect("retry");
+            }));
+            if index == 0 {
+                // The refused record is on the wire before its neighbours are queued.
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        for publish in publishing {
+            publish.await.expect("the handler ends");
+        }
+        cluster
+            .broker_round_trip_time(1, Duration::ZERO)
+            .expect("recover");
+        let mut attempts = Vec::new();
+        for _ in 0..=NEIGHBOURS {
+            attempts.push(delivery_of(&mut subscriber).await.redelivery_count());
+        }
+        let mut expected = vec![Some(1); NEIGHBOURS + 1];
+        expected[0] = Some(2);
+        assert_eq!(attempts, expected);
+    }
+
     /// What an ended transaction answers is this publish's own only while the window it was
     /// admitted into is sound; any other error is its own whatever the window holds.
     #[cfg(feature = "testing")]
     #[tokio::test(start_paused = true)]
     async fn a_publish_is_superseded_only_by_a_window_that_failed_before_it() {
         let (_broker, pipeline, _subscriber, delivery) = one_delivery("causes").await;
-        let admitted = pipeline
+        let mut admitted = pipeline
             .admit(&delivery.record_position())
             .await
             .expect("admitted");
@@ -5434,19 +5539,25 @@ mod tests {
         let too_large = KafkaError::publish(ClientError::MessageProduction(
             RDKafkaErrorCode::MessageSizeTooLarge,
         ));
+        let window = || pipeline.inner.window.lock().expect("not poisoned");
+        // Its window was torn down and another one took its place.
+        window().epoch += 1;
+        assert_eq!(admitted.fail(&purged()).await, Refused::Superseded);
+        assert_eq!(window().failed, None, "the successor is sound");
+        window().epoch -= 1;
         assert_eq!(
-            admitted.cause_of(&purged()),
+            admitted.fail(&purged()).await,
             Refused::Own,
             "nothing else failed"
         );
-        // Its window was torn down and another one took its place.
-        pipeline.inner.window.lock().expect("not poisoned").epoch += 1;
-        assert_eq!(admitted.cause_of(&purged()), Refused::Superseded);
-        pipeline.inner.window.lock().expect("not poisoned").epoch -= 1;
-        pipeline.inner.window.lock().expect("not poisoned").failed = Some(Failure::Publish);
-        assert_eq!(admitted.cause_of(&purged()), Refused::Superseded);
-        assert_eq!(admitted.cause_of(&gone()), Refused::Superseded);
-        assert_eq!(admitted.cause_of(&too_large), Refused::Own, "its own error");
+        assert_eq!(window().failed, Some(Failure::Publish));
+        assert_eq!(admitted.fail(&purged()).await, Refused::Superseded);
+        assert_eq!(admitted.fail(&gone()).await, Refused::Superseded);
+        assert_eq!(
+            admitted.fail(&too_large).await,
+            Refused::Own,
+            "its own error"
+        );
     }
 
     /// A transaction that did not open is no attempt of the record: however long the outage,
