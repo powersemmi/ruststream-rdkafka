@@ -748,6 +748,7 @@ async fn seed_one_refused_one_good(broker: &ConnectedKafkaBroker, input: &str) {
         seeder
             .message(&chunk)
             .to(input)
+            .with_headers(letter::keyed())
             .publish()
             .await
             .map_err(|err| err.to_string())
@@ -848,6 +849,7 @@ async fn reply_never_taken(dead_letter: bool) {
     if let Some(dead) = &dead {
         assert_eq!(dead_ids, [1], "the given-up record is in the dead letter");
         assert_eq!(end_of(&url, dead), 1, "and only once");
+        letter::assert_letter_carries_its_record(&url, &input, 0, dead);
     }
     drop((reader, letters));
     broker.shutdown().await.expect("shutdown");
@@ -879,6 +881,7 @@ async fn convert_dead_lettered(
         seeder
             .message(chunk)
             .to(&input)
+            .with_headers(letter::keyed())
             .publish()
             .await
             .map_err(|err| err.to_string())
@@ -930,6 +933,13 @@ async fn convert_dead_lettered(
 
     assert_eq!(ids, [result], "the committed outputs");
     assert_eq!(dead_ids, [letter], "the dead letters");
+    // The seeded ids start at one, the offsets at zero.
+    letter::assert_letter_carries_its_record(
+        url,
+        &input,
+        i64::try_from(letter).unwrap() - 1,
+        &dead,
+    );
     assert_fully_committed(url, &group, &input, 1);
     assert_eq!(end_of(url, &input), 2, "no copy on the input");
     drop((results, letters));
