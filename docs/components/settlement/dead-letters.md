@@ -21,7 +21,7 @@ The dead-letter topic is the service's own infrastructure, an ordinary topic: a 
 ## Under exactly-once
 
 A dead letter of a [`Commit::Transactional`](../transactions/exactly-once/index.md) subscription leaves outside the transaction.
-It is delivered at least once: a second one is possible after a crash, a seek or a rebalance that moves the partition.
+It is delivered at least once: a second one is possible after a seek, a rebalance that moves the partition, or a restart that comes before the offset of the record is committed.
 A handler that published a result and then answers `retry()` at the cap gets both, the result and the dead letter.
 Nothing has to be added to the mount for this.
 
