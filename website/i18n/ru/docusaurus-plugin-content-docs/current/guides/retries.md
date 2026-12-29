@@ -45,6 +45,7 @@ Kafka не придерживает записи и не считает дост
 
 [`retry`](api:ruststream::runtime::HandlerOutcome::retry) при объявленном пределе тоже становится копией, которая публикуется сразу.
 Без предела он возвращает запись подписке при [`Commit::Tracked`](../components/settlement/tracked.md), как показывает руководство [Фиксация и гарантии доставки](commits.md).
+В режиме [exactly-once](exactly-once.md) `retry` возвращает саму запись, с пределом и без него.
 
 ## Предел попыток и тема dead-letter
 

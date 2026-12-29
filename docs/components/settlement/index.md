@@ -18,6 +18,7 @@ The descriptor chooses how with `.commit(..)`: [`KafkaTopic`](../subscriptions/k
 `Commit::Transactional` hands the offsets to an [exactly-once pipeline](../transactions/exactly-once/index.md), which commits them in the producer's transaction.
 Under `Tracked` an ack and a [`drop`](api:ruststream::runtime::HandlerOutcome::drop) both settle the offset, and nothing comes back.
 A [`retry`](api:ruststream::runtime::HandlerOutcome::retry) hands the delivery back to its subscription instead.
+Under `Transactional` a delivery that published can also bring its window back, and [exactly-once](../transactions/exactly-once/index.md#attempts) says what a retry, a drop and a cap do there.
 
 ## Example
 

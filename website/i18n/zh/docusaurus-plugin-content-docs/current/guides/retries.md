@@ -45,6 +45,7 @@ Kafka 既不扣留记录，也不统计投递次数。
 
 在声明了上限时，[`retry`](api:ruststream::runtime::HandlerOutcome::retry) 也会变成一份副本，并立即发布。
 没有上限时，它在 [`Commit::Tracked`](../components/settlement/tracked.md) 下把记录交还给订阅，[提交与投递保证](commits.md)展示了这一点。
+在[精确一次](exactly-once.md)下，无论有没有上限，`retry` 都让记录本身回来。
 
 ## 上限与死信主题 {/* #the-cap-and-the-dead-letter-topic */}
 

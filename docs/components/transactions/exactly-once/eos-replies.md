@@ -40,6 +40,14 @@ A [`TestApp`](api:ruststream::testing::TestApp) test that checks the reply catch
 
 A handler that settles without a reply, a drop or an `Err(outcome)`, publishes nothing, and its offset still commits with the window.
 
+## A reply the cluster never takes
+
+A reply the cluster refuses, one too large for example, is read again with its record.
+Mount with [`max_attempts(n)`](api:ruststream::runtime::RouterWith::max_attempts) to bound it, and name a [`dead_letter(topic)`](../../settlement/dead-letters.md#under-exactly-once) to keep the record.
+At the last attempt the broker sends the record to the dead letter itself.
+The transforms and publish layers of `.out_retry(..)` do not see this copy, metrics do not count it, and the handler's `.error` does not hear of it.
+With no dead letter declared, the record is dropped with an error in the log.
+
 ## Example
 
 A payment is booked on a pool of four lanes; a payment of zero is dropped.
@@ -80,6 +88,8 @@ A batch body's replies take the batch's position and commit with every record of
 The body takes `_: Ctx<BatchPosition>`, the [`BatchPosition`](api:ruststream_rdkafka::context::keys::BatchPosition) key, so the batch's position is there for the replies.
 A body that also takes the seek handle names the whole `ctx: &mut Context<'_, KafkaBatchContext>` instead.
 The manual form writes the [`KafkaBatchContext`](api:ruststream_rdkafka::context::KafkaBatchContext) type in its signature.
+A batch of replies is answered as one: at the cap all its records go to the dead letter, or are dropped where none is declared.
+Publish through [`Out`](./eos-pipeline.md) to answer for each record.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

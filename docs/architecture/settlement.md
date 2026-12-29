@@ -23,7 +23,7 @@ export const retries = {
   "title": "A retry on Kafka: the attempt cap decides between a copy to the topic, the dead-letter topic and a drop",
   "text": "The diagram as text",
   "record": ["A record", "x-ruststream-retry-count says which attempt it is"],
-  "outcome": ["The handler returns", "retry_after(delay), or retry() under a declaration"],
+  "outcome": ["The handler returns", "retry_after, or a declared retry() outside EOS"],
   "cap": ["max_attempts: is this attempt below the cap?"],
   "copy": ["Below the cap:", "the original", "settles, a copy", "goes to the topic"],
   "deadLetter": ["At the cap:", "a copy goes to", "the dead-letter", "topic"],
@@ -76,8 +76,14 @@ consumed offsets and the published records become visible together, as
 Kafka holds no record back and counts no deliveries, so the runtime does both. A `retry_after`
 outcome, and a `retry()` on a registration that declares
 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) or a [dead-letter topic](../components/settlement/dead-letters.md),
-take this path in every commit mode. The attempt count travels in the copy's
+take this path. The attempt count travels in the copy's
 `x-ruststream-retry-count` header, and the first delivery counts as one.
+
+Under `Commit::Transactional` a `retry()` below the cap makes no copy: the record itself comes back,
+and the service counts its [attempts](../components/transactions/exactly-once/index.md#attempts). The
+[dead letter](../components/settlement/dead-letters.md#under-exactly-once) and the `retry_after` copy
+leave outside the transaction. After a failed publish `drop` gives the record up, while `ack` brings it
+back.
 
 The copy goes to the address the descriptor reports. A
 [`KafkaTopic`](../components/subscriptions/kafka-topic.md) subscription reports its own topic. A
