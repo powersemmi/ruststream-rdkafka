@@ -152,6 +152,7 @@ mod tests {
     use ruststream::{Broker as _, Str};
 
     use super::super::capture::{Log, capture};
+    use super::super::letter::Turns;
     use super::*;
     use crate::KafkaBroker;
     use crate::tracker::{CommitTracker, Refused};
@@ -162,7 +163,7 @@ mod tests {
     #[allow(clippy::unnecessary_box_returns)]
     fn spent() -> Box<Spent> {
         let tracker = CommitTracker::default();
-        tracker.declare_dead_letter("dead");
+        tracker.declare_dead_letter("dead", &Turns::default());
         tracker.declare_cap(NonZeroU32::new(1));
         let slot = tracker.delivered(&Str::from_static("in"), 2, 7);
         tracker.note_refused(0, 0, 7, 7, Refused::Own);
@@ -271,7 +272,7 @@ mod tests {
                     .expect("readable")
             };
             let tracker = delivery.tracker();
-            tracker.declare_dead_letter("dead");
+            tracker.declare_dead_letter("dead", &Turns::default());
             tracker.declare_cap(NonZeroU32::new(1));
             tracker.note_refused(0, 0, 0, 0, Refused::Own);
             delivery

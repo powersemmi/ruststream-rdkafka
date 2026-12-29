@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use tracing::{error, warn};
 
 use crate::attention::Attention;
+use crate::eos::letter::{Turn, Turns};
 use crate::eos::{PipelineInner, PipelineLink};
 use crate::error::KafkaError;
 use crate::pulse::DEFAULT_MAX_POLL_INTERVAL;
@@ -632,13 +633,20 @@ impl PartitionState {
     }
 }
 
+/// Where a subscription's rejected records go, and the turn its letters there take.
+#[derive(Debug)]
+struct DeadLetterTopic {
+    name: Box<str>,
+    turn: Turn,
+}
+
 /// Shared offset bookkeeping for one subscription in `Commit::Tracked` or
 /// `Commit::Transactional` mode.
 #[derive(Debug, Default)]
 pub(crate) struct CommitTracker {
     id: TrackerId,
     /// The topic the subscription's rejected records are sent to, where it declares one.
-    dead_letter: OnceLock<Box<str>>,
+    dead_letter: OnceLock<DeadLetterTopic>,
     /// The attempts the subscription gives a record, where it declares a cap.
     max_attempts: OnceLock<NonZeroU32>,
     /// Whether a dead letter of the subscription has been warned of as leaving past its care.
@@ -801,17 +809,22 @@ impl CommitTracker {
         drop(partitions);
     }
 
-    /// Names the topic the subscription's rejected records are sent to.
-    pub(crate) fn declare_dead_letter<'a>(&self, topic: impl Into<Option<&'a str>>) {
+    /// Names the topic the subscription's rejected records are sent to, and takes the topic's
+    /// turn from `turns`.
+    pub(crate) fn declare_dead_letter<'a>(&self, topic: impl Into<Option<&'a str>>, turns: &Turns) {
         // A tracker serves one subscription, so nothing has named it before.
-        if let Some(topic) = topic.into() {
-            let _ = self.dead_letter.set(topic.into());
+        if let Some(name) = topic.into() {
+            let turn = turns.of(name);
+            let _ = self.dead_letter.set(DeadLetterTopic {
+                name: name.into(),
+                turn,
+            });
         }
     }
 
     /// Keeps what the registration declared that the tracker acts on.
-    pub(crate) fn declare_retry(&self, settings: &GroupSettings) {
-        self.declare_dead_letter(settings.dead_letter.as_deref());
+    pub(crate) fn declare_retry(&self, settings: &GroupSettings, turns: &Turns) {
+        self.declare_dead_letter(settings.dead_letter.as_deref(), turns);
         self.declare_cap(settings.max_attempts);
     }
 
@@ -825,7 +838,7 @@ impl CommitTracker {
 
     /// Where the subscription's rejected records are sent, where it declares a dead letter.
     pub(crate) fn dead_letter(&self) -> Option<&str> {
-        self.dead_letter.get().map(|topic| &**topic)
+        self.dead_letter.get().map(|dead| &*dead.name)
     }
 
     /// Whether this is the first letter of an acknowledged record the subscription sends.
@@ -835,7 +848,13 @@ impl CommitTracker {
 
     /// Whether `topic` is where the subscription's rejected records are sent.
     pub(crate) fn is_dead_letter(&self, topic: &str) -> bool {
-        self.dead_letter.get().is_some_and(|name| **name == *topic)
+        self.turn_of_dead_letter(topic).is_some()
+    }
+
+    /// The turn of the letters to `topic`, where it is the subscription's dead letter.
+    pub(crate) fn turn_of_dead_letter(&self, topic: &str) -> Option<&Turn> {
+        let dead = self.dead_letter.get()?;
+        (*dead.name == *topic).then_some(&dead.turn)
     }
 
     /// Decides a publish to the dead-letter topic on behalf of the delivery of `offset` pulled
@@ -2799,7 +2818,7 @@ mod tests {
     /// A delivery of offset 0 of a subscription with a dead letter.
     fn declared() -> (CommitTracker, PartitionSlot) {
         let tracker = CommitTracker::default();
-        tracker.declare_dead_letter("dead");
+        tracker.declare_dead_letter("dead", &Turns::default());
         let slot = tracker.delivered(&topic(), 0, 0);
         (tracker, slot)
     }
@@ -3053,7 +3072,7 @@ mod tests {
         for declared in [true, false] {
             let tracker = CommitTracker::default();
             tracker.declare_cap(NonZeroU32::new(1));
-            tracker.declare_dead_letter(declared.then_some("dead"));
+            tracker.declare_dead_letter(declared.then_some("dead"), &Turns::default());
             let slot = tracker.delivered(&topic(), 0, 0);
             tracker.note_refused(0, 0, 0, 0, Refused::Own);
             assert!(tracker.settle_published(slot, 0, || 1).is_some());

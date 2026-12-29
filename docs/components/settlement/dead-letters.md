@@ -27,6 +27,8 @@ A handler that published a result and then answers `retry()` at the cap gets bot
 Nothing has to be added to the mount for this.
 
 The cluster gets up to three tries, and one where the refusal is final, a topic that does not exist for example.
+A try after a refusal that a whole batch can get goes out on its own, and the letters of that topic wait for it.
+A bad record the service itself publishes to the dead-letter topic can still take a letter with it, which the three tries are there for.
 A dead letter the cluster never takes is lost, with an error in the log.
 
 Workers wait for dead letters for at most half of the subscription's `max.poll.interval.ms`, 150 seconds at the default, a whole batch together.

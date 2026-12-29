@@ -4,23 +4,42 @@
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::mem;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::FutureExt;
+use futures::future::{Either, select};
 use rdkafka::error::{KafkaError as ClientError, RDKafkaErrorCode};
 use ruststream::HeaderMap;
 use tokio::runtime::Handle;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout_at};
 use tracing::{error, info, warn};
 
-use super::{EOS_SOURCE_HEADER, decode_source};
+use super::{EOS_SOURCE_HEADER, decode_source, refuses_a_batch};
 use crate::broker::ConnState;
 use crate::error::KafkaError;
 use crate::tracker::Letter;
+
+/// The turn of one dead-letter topic on one connection. The letters on their way to the topic
+/// share it, and a try after a refusal a whole batch can get holds it alone: a batch then holds no
+/// other letter of the topic, so what is refused is the letter's own.
+pub(crate) type Turn = Arc<RwLock<()>>;
+
+/// The turns of a connection's dead-letter topics, one per topic, whichever subscriptions send to
+/// it.
+#[derive(Default)]
+pub(crate) struct Turns(Mutex<HashMap<String, Turn>>);
+
+impl Turns {
+    pub(crate) fn of(&self, topic: &str) -> Turn {
+        let mut turns = self.0.lock().expect("letter turns mutex poisoned");
+        Arc::clone(turns.entry(topic.to_owned()).or_default())
+    }
+}
 
 /// What becomes of a publish that carries a delivery's source.
 pub(crate) enum Passage {
@@ -40,6 +59,8 @@ pub(crate) struct DeadLetter {
     offset: i64,
     /// When the wait for this letter ends.
     deadline: Instant,
+    /// The turn of the topic it goes to.
+    turn: Turn,
 }
 
 /// Decides the publish of `headers` to `name`. Only the dead letter of a delivery rejected here
@@ -54,9 +75,9 @@ pub(crate) fn passage(state: &ConnState, name: &str, headers: &HeaderMap) -> Pas
     let Some(tracker) = state.eos_tracker(read.tracker()) else {
         return Passage::Send(None);
     };
-    if !tracker.is_dead_letter(name) {
+    let Some(turn) = tracker.turn_of_dead_letter(name) else {
         return Passage::Send(None);
-    }
+    };
     let (topic, partition, offset) = (source.topic(), source.partition(), source.offset());
     // Looked at before any wait of this publish: two commits could pass in one, and the
     // tracker would have forgotten the rejection.
@@ -67,6 +88,7 @@ pub(crate) fn passage(state: &ConnState, name: &str, headers: &HeaderMap) -> Pas
             partition,
             offset,
             deadline: tracker.letter_deadline(),
+            turn: Arc::clone(turn),
         }))),
         Letter::Duplicate => Passage::Answered,
         // An error here would have the runtime report a lost message and run the handler's
@@ -147,12 +169,13 @@ pub(crate) fn warn_bypass(state: &ConnState, name: &str, headers: &HeaderMap) {
     );
 }
 
-/// The pauses before the second and the third try of a refused letter. Short: the letter only has
-/// to leave its batch, or the cluster a moment of trouble.
+/// The pauses before the second and the third try of a refused letter. Short: they give the
+/// cluster a moment of trouble to pass. A letter refused for what its batch held needs no longer
+/// one, since its next try is alone among the letters of its topic.
 const PAUSES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
 
-/// Whether no further try can change what the cluster said: it refused the record itself, or its
-/// topic. Too large is not one of these, since a whole batch gets it, small records included.
+/// Whether no further try can change what the cluster said: it refused the topic. A refusal of a
+/// record is not one of these, since a whole batch gets it, the good records included.
 fn lasting(error: &KafkaError) -> bool {
     use RDKafkaErrorCode as Code;
     let KafkaError::Publish(source) = error else {
@@ -163,16 +186,44 @@ fn lasting(error: &KafkaError) -> bool {
             .downcast_ref::<ClientError>()
             .and_then(ClientError::rdkafka_error_code),
         Some(
-            Code::InvalidRecord
-                | Code::InvalidTimestamp
-                | Code::PolicyViolation
-                | Code::InvalidTopic
+            Code::InvalidTopic
                 | Code::UnknownPartition
                 | Code::UnknownTopicOrPartition
                 | Code::UnknownTopic
                 | Code::TopicAuthorizationFailed
         )
     )
+}
+
+/// A topic's turn as one try holds it: with the other letters, or alone.
+type Held<'a> = (
+    Option<RwLockReadGuard<'a, ()>>,
+    Option<RwLockWriteGuard<'a, ()>>,
+);
+
+async fn take(turn: &RwLock<()>, alone: bool) -> Held<'_> {
+    if alone {
+        (None, Some(turn.write().await))
+    } else {
+        (Some(turn.read().await), None)
+    }
+}
+
+/// The turn the next try of `letter` is made under: nothing where its deadline passed first, so
+/// that the try is made all the same, and `None` where the broker closed while it waited.
+async fn wait_turn<'a>(
+    letter: &'a DeadLetter,
+    alone: bool,
+    closed: Pin<&mut impl Future<Output = ()>>,
+) -> Option<Held<'a>> {
+    let turn = pin!(take(&letter.turn, alone));
+    // The turn is polled first, so a free one is taken without a look at `closed`.
+    let waited = select(turn, closed);
+    match timeout_at(letter.deadline, waited).await {
+        Ok(Either::Left((held, _))) => Some(held),
+        Ok(Either::Right(_)) => None,
+        Err(_) => Some((None, None)),
+    }
 }
 
 /// A letter still on its way. Dropped before it is settled, it reports its record lost, so a try
@@ -361,10 +412,12 @@ fn watch(letters: &Mutex<Letters>, id: u64, cx: &mut Context<'_>) -> Poll<()> {
     Poll::Ready(())
 }
 
-/// Publishes a dead letter: once where the refusal is lasting, else up to three times. `queue`
-/// makes one try as far as the client's queue and yields the wait for the cluster's answer.
-/// `closed` resolves when the broker closes, and ends the pauses. Nothing else brings the record
-/// back, so a letter given up is reported lost.
+/// Publishes a dead letter: once where the refusal is lasting, else up to three times. A try holds
+/// the letter's [`Turn`] from before it is queued until it is answered, alone where the refusal
+/// before it was one a whole batch can get. A pause holds nothing, and neither does a try no
+/// longer waited for. `queue` makes one try as far as the client's queue and yields the wait for
+/// the cluster's answer. `closed` resolves when the broker closes, and ends the pauses and the
+/// waits for a turn. Nothing else brings the record back, so a letter given up is reported lost.
 ///
 /// The worker is held until then, and no later than the letter's deadline: the letters of one
 /// subscription hold it for at most half of `max.poll.interval.ms` between two hand-outs of its
@@ -397,7 +450,13 @@ where
         unanswered: false,
         settled: false,
     };
+    let mut alone = false;
+    let mut shut = false;
     loop {
+        let Some(held) = wait_turn(letter, alone, closed.as_mut()).await else {
+            shut = true;
+            break;
+        };
         // Polled once even past the deadline, which is what hands the record to the client.
         let Ok(queued) = timeout_at(letter.deadline, queue()).await else {
             break;
@@ -427,11 +486,13 @@ where
             }
             Err(error) => Err(error),
         };
+        drop(held);
         let Err(error) = outcome else {
             way.settled = true;
             return Ok(());
         };
         let pause = if lasting(&error) { None } else { pauses.next() };
+        alone = refuses_a_batch(&error);
         let refusal = way.refusal.insert(error);
         let Some(pause) = pause else { break };
         let resume = Instant::now() + pause;
@@ -456,10 +517,25 @@ where
         }
     }
     way.give_up();
-    Err(way
-        .refusal
-        .take()
-        .unwrap_or_else(|| waited_out(letter, name, false)))
+    Err(way.refusal.take().unwrap_or_else(|| {
+        if shut {
+            closed_out(letter, name)
+        } else {
+            waited_out(letter, name, false)
+        }
+    }))
+}
+
+/// The error of a letter still waiting for its turn when the broker closed.
+fn closed_out(letter: &DeadLetter, name: &str) -> KafkaError {
+    KafkaError::Publish(
+        format!(
+            "the dead letter of {}[{}] offset {} to {name:?} was not sent: the broker shut down \
+             while it waited for its turn, and its record is lost",
+            letter.topic, letter.partition, letter.offset,
+        )
+        .into(),
+    )
 }
 
 /// The error of a letter whose deadline passed with the cluster's answer, or the room in the
@@ -486,6 +562,7 @@ mod tests {
     use std::future::{Ready, pending, ready};
 
     use futures::FutureExt;
+    use futures::future::join;
     use tokio::sync::oneshot;
     use tokio::time::{sleep, timeout};
 
@@ -501,6 +578,7 @@ mod tests {
             partition: 2,
             offset: 7,
             deadline: Instant::now() + BOUND,
+            turn: Turn::default(),
         }
     }
 
@@ -533,29 +611,39 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_no_further_try_can_change_is_lasting() {
+    fn only_a_refusal_of_the_topic_is_lasting_and_none_a_batch_can_get() {
         use RDKafkaErrorCode as Code;
         for code in [
-            Code::InvalidRecord,
-            Code::InvalidTimestamp,
-            Code::PolicyViolation,
             Code::InvalidTopic,
             Code::UnknownPartition,
             Code::UnknownTopicOrPartition,
             Code::UnknownTopic,
             Code::TopicAuthorizationFailed,
         ] {
-            assert!(lasting(&refusal(code)), "{code:?}");
+            let error = refusal(code);
+            assert!(lasting(&error) && !refuses_a_batch(&error), "{code:?}");
         }
         for code in [
+            Code::InvalidMessage,
             Code::MessageSizeTooLarge,
+            Code::MessageBatchTooLarge,
+            Code::InvalidTimestamp,
+            Code::PolicyViolation,
+            Code::InvalidRecord,
+            Code::InvalidDifferentRecord,
+        ] {
+            let error = refusal(code);
+            assert!(!lasting(&error) && refuses_a_batch(&error), "{code:?}");
+        }
+        for code in [
             Code::MessageTimedOut,
             Code::RequestTimedOut,
             Code::QueueFull,
             Code::NotEnoughReplicas,
             Code::BrokerTransportFailure,
         ] {
-            assert!(!lasting(&refusal(code)), "{code:?}");
+            let error = refusal(code);
+            assert!(!lasting(&error) && !refuses_a_batch(&error), "{code:?}");
         }
         assert!(!lasting(&KafkaError::Publish("no client".into())));
     }
@@ -564,7 +652,7 @@ mod tests {
     async fn a_lasting_refusal_is_given_up_at_once() {
         let (log, _guard) = capture();
         let started = Instant::now();
-        let outcome = sent(RDKafkaErrorCode::PolicyViolation, usize::MAX).await;
+        let outcome = sent(RDKafkaErrorCode::TopicAuthorizationFailed, usize::MAX).await;
         assert_eq!(outcome, (1, false));
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!((log.count("WARN"), log.count("ERROR")), (0, 1));
@@ -607,11 +695,111 @@ mod tests {
         assert_eq!((log.count("WARN"), log.count("ERROR")), (0, 0));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_try_after_a_batchs_refusal_waits_for_the_other_letters() {
+        let followed = followed();
+        for (code, second) in [
+            (
+                RDKafkaErrorCode::RequestTimedOut,
+                Duration::from_millis(100),
+            ),
+            (RDKafkaErrorCode::InvalidRecord, Duration::from_secs(1)),
+        ] {
+            let letter = letter();
+            let started = Instant::now();
+            let mut tried = Vec::new();
+            let sending = send(&letter, "dead", pending(), &followed, || {
+                tried.push(started.elapsed());
+                queued(ready(if tried.len() == 1 {
+                    Err(refusal(code))
+                } else {
+                    Ok(())
+                }))
+            });
+            // Another letter is on its way from before the second try to the end of a second.
+            let beside = async {
+                sleep(Duration::from_millis(50)).await;
+                let other = letter.turn.read().await;
+                sleep(Duration::from_millis(950)).await;
+                drop(other);
+            };
+            let (left, ()) = join(sending, beside).await;
+            assert!(left.is_ok(), "{code:?}");
+            assert_eq!(tried, [Duration::ZERO, second], "{code:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_letter_past_the_bound_while_it_waits_for_its_turn_is_handed_over_once() {
+        let (log, _guard) = capture();
+        let letter = letter();
+        let other = letter.turn.write().await;
+        let started = Instant::now();
+        let mut tries = 0;
+        let left = send(&letter, "dead", pending(), &followed(), || {
+            tries += 1;
+            queued(late(2 * BOUND, None))
+        })
+        .await;
+        assert_eq!((tries, started.elapsed()), (1, BOUND));
+        assert!(left.is_err());
+        assert!(log.has("the client goes on with it"));
+        drop(other);
+        assert!(letter.turn.try_write().is_ok(), "the letter holds no turn");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_letter_dropped_while_it_waits_for_its_turn_is_reported_lost() {
+        let followed = followed();
+        let (log, _guard) = capture();
+        let letter = letter();
+        let other = letter.turn.write().await;
+        let mut tries = 0;
+        let sending = send(&letter, "dead", pending(), &followed, || {
+            tries += 1;
+            queued(ready(Ok(())))
+        });
+        assert!(timeout(Duration::from_secs(1), sending).await.is_err());
+        assert_eq!(tries, 0);
+        assert_eq!(log.count("ERROR"), 1);
+        assert!(log.has("its record is lost") && log.has(" tries=0"));
+        drop(other);
+        let next = send(&letter, "dead", pending(), &followed, || {
+            queued(ready(Ok(())))
+        });
+        assert!(next.await.is_ok());
+        assert!(letter.turn.try_write().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closing_broker_ends_the_wait_for_a_turn() {
+        let (log, _guard) = capture();
+        let letter = letter();
+        let _other = letter.turn.write().await;
+        let started = Instant::now();
+        let mut tries = 0;
+        let left = send(
+            &letter,
+            "dead",
+            sleep(Duration::from_secs(1)),
+            &followed(),
+            || {
+                tries += 1;
+                queued(ready(Ok(())))
+            },
+        )
+        .await;
+        assert_eq!((tries, started.elapsed()), (0, Duration::from_secs(1)));
+        let error = left.expect_err("the letter never left").to_string();
+        assert!(error.contains("the broker shut down"), "{error}");
+        assert_eq!(log.count("ERROR"), 1);
+    }
+
     /// The tracker of a subscription with a dead letter, whose consumer may go unpolled for
     /// twice [`BOUND`].
     fn subscription() -> CommitTracker {
         let tracker = CommitTracker::bounded(2 * BOUND);
-        tracker.declare_dead_letter("dead");
+        tracker.declare_dead_letter("dead", &Turns::default());
         tracker
     }
 
