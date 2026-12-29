@@ -363,9 +363,9 @@ struct RefusedPublish {
     error: Option<Arc<str>>,
 }
 
-/// A record dropped at the cap because the delivery that spent its last attempt was
-/// acknowledged, so that the error is logged once the partitions are unlocked.
-struct Spent {
+/// A record given up at the cap because the delivery that spent its last attempt was
+/// acknowledged: its dead letter is sent, or the loss logged, once the partitions are unlocked.
+pub(crate) struct Spent {
     topic: Str,
     partition: i32,
     offset: i64,
@@ -374,7 +374,8 @@ struct Spent {
 }
 
 impl Spent {
-    fn report(&self, dead_letter: Option<&str>) {
+    /// The one error of a record lost: no letter of it leaves.
+    pub(crate) fn report(&self, dead_letter: Option<&str>) {
         let message = dead_letter.map_or_else(
             || {
                 "a record is dropped: its publish failed at its last attempt and it was \
@@ -400,12 +401,15 @@ impl Spent {
     }
 }
 
-/// The rejection of one delivery, kept for the copy the runtime publishes of it.
+/// The rejection of one delivery, kept for its dead letter.
 #[derive(Debug, Clone, Copy)]
 struct Rejection {
     /// The delivery gave its record up: a publish of it failed on its own, or no transaction
     /// took one.
     gave_up: bool,
+    /// The delivery was acknowledged: the runtime publishes no letter of it, so it hears of none
+    /// that is not sent.
+    acked: bool,
     /// The record was already being read again when the delivery was rejected.
     superseded: bool,
     /// What the commit of the delivery's own settle found, `None` until one took it.
@@ -438,6 +442,8 @@ pub(crate) enum Letter {
     Superseded,
     /// A seek or a revoke came first, so the record is left to the new read position.
     Repositioned,
+    /// As `Repositioned`, for a delivery that was acknowledged.
+    AckedRepositioned,
     /// Another delivery of the record has sent its letter.
     Duplicate,
     /// The letter leaves, and the record is not run again.
@@ -611,6 +617,8 @@ pub(crate) struct CommitTracker {
     max_attempts: OnceLock<NonZeroU32>,
     /// Whether a dead letter of the subscription has been warned of as leaving past its care.
     bypassed: AtomicBool,
+    /// Whether the letter of an acknowledged record has been warned of.
+    acked_letter: AtomicBool,
     /// How long publishes may wait for dead letters while the stream hands nothing out.
     letter_bound: Option<Duration>,
     partitions: Mutex<Assigned>,
@@ -748,6 +756,7 @@ impl CommitTracker {
                 .is_some_and(|(cause, _)| cause >= Refused::Unopened);
         let rejection = Rejection {
             gave_up,
+            acked: false,
             superseded: slot.generation < state.generation,
             committed: None,
         };
@@ -782,6 +791,16 @@ impl CommitTracker {
         }
     }
 
+    /// Where the subscription's rejected records are sent, where it declares a dead letter.
+    pub(crate) fn dead_letter(&self) -> Option<&str> {
+        self.dead_letter.get().map(|topic| &**topic)
+    }
+
+    /// Whether this is the first letter of an acknowledged record the subscription sends.
+    pub(crate) fn first_acked_letter(&self) -> bool {
+        !self.acked_letter.swap(true, Ordering::Relaxed)
+    }
+
     /// Whether `topic` is where the subscription's rejected records are sent.
     pub(crate) fn is_dead_letter(&self, topic: &str) -> bool {
         self.dead_letter.get().is_some_and(|name| **name == *topic)
@@ -806,7 +825,11 @@ impl CommitTracker {
             None => {}
         }
         if slot.generation < state.repositioned_at {
-            return Letter::Repositioned;
+            return if rejection.acked {
+                Letter::AckedRepositioned
+            } else {
+                Letter::Repositioned
+            };
         }
         if !rejection.gave_up && (rejection.superseded || slot.generation < state.generation) {
             return Letter::Superseded;
@@ -1488,7 +1511,8 @@ impl CommitTracker {
 
     /// [`settle_with`](Self::settle_with) under `Commit::Transactional`, where an
     /// acknowledgement that follows a publish of the delivery's own failure is an attempt of the
-    /// record, the one `attempt` names. The last attempt the cap allows drops the record.
+    /// record, the one `attempt` names. The last attempt the cap allows gives the record up
+    /// and returns it: the caller owes it its dead letter, or the report of its loss.
     // The guard spans the count and the settlement: no replay is pulled between them.
     #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn settle_published(
@@ -1496,7 +1520,7 @@ impl CommitTracker {
         slot: PartitionSlot,
         offset: i64,
         attempt: impl FnOnce() -> u64,
-    ) {
+    ) -> Option<Box<Spent>> {
         let mut partitions = self
             .partitions
             .lock()
@@ -1511,20 +1535,19 @@ impl CommitTracker {
             self.settle_in_state(state, slot, offset, |_position, _target| Ok(()));
         settled.expect("no-op store cannot fail");
         drop(partitions);
-        if let Some(spent) = spent {
-            spent.report(self.dead_letter.get().map(|topic| &**topic));
-        }
+        spent
     }
 
     /// Counts the delivery of `offset` being acknowledged, where a publish of it failed on its
-    /// own, and gives its record up where that spent the last attempt.
+    /// own, and gives its record up where that spent the last attempt. With a dead letter
+    /// declared the delivery is noted as rejected, so that its letter is claimed as any other.
     fn count_acked(
         &self,
         state: &mut PartitionState,
         slot: PartitionSlot,
         offset: i64,
         attempt: impl FnOnce() -> u64,
-    ) -> Option<Spent> {
+    ) -> Option<Box<Spent>> {
         let (cause, error) = state.take_refused(slot.generation, offset)?;
         if cause != Refused::Own || slot.generation < state.repositioned_at {
             return None;
@@ -1539,13 +1562,22 @@ impl CommitTracker {
             return None;
         };
         mark.insert(GivenUp::Unlettered);
-        Some(Spent {
+        if self.dead_letter.get().is_some() {
+            let rejection = Rejection {
+                gave_up: true,
+                acked: true,
+                superseded: slot.generation < state.generation,
+                committed: None,
+            };
+            state.rejected.insert((offset, slot.generation), rejection);
+        }
+        Some(Box::new(Spent {
             topic: state.topic.clone(),
             partition: state.partition,
             offset,
             attempts,
             error,
-        })
+        }))
     }
 
     #[allow(clippy::significant_drop_tightening)]
@@ -2954,6 +2986,29 @@ mod tests {
             tracker.note_refused(0, 0, 0, 0, cause);
             assert_eq!(acknowledged(&tracker, slot, 2), count, "{cause:?}");
             assert!(!tracker.given_up(slot, 0), "no cap is declared");
+        }
+    }
+
+    #[test]
+    fn a_record_given_up_at_its_acknowledgement_has_one_letter() {
+        for declared in [true, false] {
+            let tracker = CommitTracker::default();
+            tracker.declare_cap(NonZeroU32::new(1));
+            tracker.declare_dead_letter(declared.then_some("dead"));
+            let slot = tracker.delivered(&topic(), 0, 0);
+            tracker.note_refused(0, 0, 0, 0, Refused::Own);
+            assert!(tracker.settle_published(slot, 0, || 1).is_some());
+            let expected = if declared {
+                Letter::Send
+            } else {
+                Letter::NotOurs
+            };
+            assert_eq!(tracker.claim_letter(slot, 0), expected, "{declared}");
+            assert_eq!(tracker.claim_letter(slot, 0), Letter::NotOurs);
+            assert!(
+                tracker.settle_published(slot, 0, || 1).is_none(),
+                "given up once"
+            );
         }
     }
 

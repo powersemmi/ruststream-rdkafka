@@ -32,8 +32,8 @@ use ruststream::{
 use ruststream_rdkafka::context::keys::Position;
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
-    Commit, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker, KafkaEosPublish,
-    KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
+    Commit, ConnectedKafkaBroker, EosOptions, EosPublishSteps as _, EosReplies, KafkaBroker,
+    KafkaEosPublish, KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
@@ -722,19 +722,18 @@ impl Handle<Chunk, Converted> for Answers {
 /// result, and the group's position passes both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_the_cluster_never_takes_is_given_up_at_the_cap() {
-    let Some(url) = live::url("KAFKA_TEST_URL") else {
-        return;
-    };
-    let (input, output) = (unique("reply-in"), unique("reply-out"));
-    let (group, pipeline) = (unique("reply-group"), unique("reply-pipeline"));
-    create_topic(&url, &input, 1).await;
-    create_topic(&url, &output, 1).await;
+    reply_never_taken(false).await;
+}
 
-    let broker = KafkaBroker::new([url.clone()])
-        .connect()
-        .await
-        .expect("connect");
-    let seeder = KafkaPublish::default().pair(&broker).await.expect("pair");
+/// As above with a dead letter declared: the given-up record is in it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_the_cluster_never_takes_is_dead_lettered_at_the_cap() {
+    reply_never_taken(true).await;
+}
+
+/// Seeds record 1, whose output is never taken, and record 2 behind it.
+async fn seed_one_refused_one_good(broker: &ConnectedKafkaBroker, input: &str) {
+    let seeder = KafkaPublish::default().pair(broker).await.expect("pair");
     for chunk in [
         Chunk {
             id: 1,
@@ -748,21 +747,51 @@ async fn a_reply_the_cluster_never_takes_is_given_up_at_the_cap() {
     ] {
         seeder
             .message(&chunk)
-            .to(&input)
+            .to(input)
             .publish()
             .await
             .map_err(|err| err.to_string())
             .expect("seed the input");
     }
-    let mut reader = broker
-        .subscribe_with(
-            KafkaTopic::new(&output)
-                .group(unique("reply-reader"))
-                .start(StartOffset::Earliest)
-                .commit(Commit::Tracked),
-        )
+}
+
+/// Runs [`Answers`] over a record whose reply is never taken and one behind it, under
+/// `max_attempts(3)`, with a dead letter where `dead_letter` says so.
+#[allow(clippy::future_not_send)]
+async fn reply_never_taken(dead_letter: bool) {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (input, output) = (unique("reply-in"), unique("reply-out"));
+    let (group, pipeline) = (unique("reply-group"), unique("reply-pipeline"));
+    create_topic(&url, &input, 1).await;
+    create_topic(&url, &output, 1).await;
+    let dead = dead_letter.then(|| unique("reply-dead"));
+    if let Some(dead) = &dead {
+        create_topic(&url, dead, 1).await;
+    }
+
+    let broker = KafkaBroker::new([url.clone()])
+        .connect()
         .await
-        .expect("subscribe the output");
+        .expect("connect");
+    seed_one_refused_one_good(&broker, &input).await;
+    let committed = async |topic: &str| {
+        broker
+            .subscribe_with(
+                KafkaTopic::new(topic)
+                    .group(unique("reply-reader"))
+                    .start(StartOffset::Earliest)
+                    .commit(Commit::Tracked),
+            )
+            .await
+            .expect("subscribe")
+    };
+    let mut reader = committed(&output).await;
+    let mut letters = match &dead {
+        Some(dead) => Some(committed(dead).await),
+        None => None,
+    };
 
     let converter = Converter {
         output: output.clone(),
@@ -780,19 +809,34 @@ async fn a_reply_the_cluster_never_takes_is_given_up_at_the_cap() {
         .to(output.clone())
         .build();
     let publish = KafkaEosPublish::new(pipeline).transaction_timeout(DEADLINE);
-    let app = RustStream::new(AppInfo::new("answered", "0.0.0")).with_broker(
-        KafkaBroker::new([url.clone()]),
-        |b| {
+    // A declared dead letter is part of the registration's type, so each case builds its own app.
+    let app = RustStream::new(AppInfo::new("answered", "0.0.0"));
+    let connection = KafkaBroker::new([url.clone()]);
+    let app = match dead.clone() {
+        Some(dead) => app.with_broker(connection, |b| {
+            b.include(handler)
+                .out_reply(publish)
+                .transform(EosReplies)
+                .max_attempts(nonzero!(3u32))
+                .dead_letter(dead)
+                .build()
+        }),
+        None => app.with_broker(connection, |b| {
             b.include(handler)
                 .out_reply(publish)
                 .transform(EosReplies)
                 .max_attempts(nonzero!(3u32))
                 .build()
-        },
-    );
+        }),
+    };
 
-    let mut ids: Vec<u64> = Vec::new();
-    let watch = read_outputs(&mut reader, 1, &mut ids);
+    let (mut ids, mut dead_ids) = (Vec::new(), Vec::new());
+    let watch = async {
+        read_outputs(&mut reader, 1, &mut ids).await;
+        if let Some(letters) = &mut letters {
+            read_outputs(letters, 1, &mut dead_ids).await;
+        }
+    };
     App::run_until(app, watch).await.expect("run");
 
     assert_eq!(ids, [2], "the neighbour has its one result");
@@ -801,7 +845,11 @@ async fn a_reply_the_cluster_never_takes_is_given_up_at_the_cap() {
         ["", "1", "2"]
     );
     assert_fully_committed(&url, &group, &input, 1);
-    drop(reader);
+    if let Some(dead) = &dead {
+        assert_eq!(dead_ids, [1], "the given-up record is in the dead letter");
+        assert_eq!(end_of(&url, dead), 1, "and only once");
+    }
+    drop((reader, letters));
     broker.shutdown().await.expect("shutdown");
 }
 

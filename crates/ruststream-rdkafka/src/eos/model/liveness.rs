@@ -58,8 +58,10 @@ impl Standing {
         notes: &Shared,
     ) {
         match self.fate(input) {
-            Fate::Good if outcome.published => acknowledge(record, input, outcome, notes).await,
-            Fate::Ack => acknowledge(record, input, outcome, notes).await,
+            Fate::Good if outcome.published => {
+                acknowledge(pipelines, record, input, outcome, notes).await;
+            }
+            Fate::Ack => acknowledge(pipelines, record, input, outcome, notes).await,
             Fate::Drop => {
                 if outcome.failed {
                     note_given_up(&record, input, notes);
