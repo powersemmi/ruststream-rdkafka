@@ -38,7 +38,15 @@ const LONGEST: Duration = Duration::from_secs(5);
 const BUDGET: Duration = Duration::from_millis(10);
 
 /// librdkafka's default `max.poll.interval.ms`.
-const DEFAULT_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// The `max.poll.interval.ms` of a consumer configured by `config`.
+pub(crate) fn max_poll_interval(config: &ClientConfig) -> Duration {
+    config
+        .get("max.poll.interval.ms")
+        .and_then(|ms| ms.parse().ok())
+        .map_or(DEFAULT_MAX_POLL_INTERVAL, Duration::from_millis)
+}
 
 /// Heard by the waker of a poll that served an event.
 #[derive(Default)]
@@ -81,11 +89,7 @@ pub(crate) struct Pulse {
 impl Pulse {
     /// The pulse of a consumer configured by `config`.
     pub(crate) fn from_config(config: &ClientConfig) -> Self {
-        let interval = config
-            .get("max.poll.interval.ms")
-            .and_then(|ms| ms.parse().ok())
-            .map_or(DEFAULT_MAX_POLL_INTERVAL, Duration::from_millis);
-        Self::new(interval, Instant::now())
+        Self::new(max_poll_interval(config), Instant::now())
     }
 
     fn new(max_poll_interval: Duration, now: Instant) -> Self {

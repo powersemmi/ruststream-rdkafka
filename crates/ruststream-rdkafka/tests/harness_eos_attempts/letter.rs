@@ -1,7 +1,12 @@
 //! Whether the dead letter of a record leaves, with nothing written at the mount for the copies:
 //! each input ends in one result or one letter.
 
+use std::fmt::{Debug, Write as _};
+
 use ruststream_rdkafka::prelude::Publish as PlainPublish;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Dispatch, Event, Metadata, Subscriber};
 
 use super::*;
 
@@ -388,5 +393,177 @@ async fn a_letter_kept_back_for_a_replay_reports_no_loss() {
     );
     assert_eq!(results!(tb), [1], "{:?}", calls.of(1));
     assert_eq!(letters!(tb), [2], "{:?}", calls.of(1));
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// The warnings and errors of the crate, one line each: level, message and fields.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn of(&self, level: &str) -> Vec<String> {
+        let lines = self.0.lock().expect("log mutex poisoned");
+        lines
+            .iter()
+            .filter(|line| line.starts_with(level) && line.contains("dead letter"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Subscriber for Log {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target().starts_with("ruststream_rdkafka")
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        struct Line(String);
+        impl Visit for Line {
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                write!(self.0, " {}={value:?}", field.name()).expect("write to a string");
+            }
+        }
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut line = Line(event.metadata().level().to_string());
+        event.record(&mut line);
+        self.0.lock().expect("log mutex poisoned").push(line.0);
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+    let log = Log::default();
+    // A second dispatcher keeps the interest of the callsites from being cached per thread.
+    let _second = Dispatch::new(log.clone());
+    let guard = tracing::subscriber::set_default(log.clone());
+    (log, guard)
+}
+
+/// A record the cluster takes and whose dead letter, with its added headers, it refuses as too
+/// large.
+fn oversized(id: u64, tries: &[Try]) -> Chunk {
+    let mut chunk = chunk(id, tries);
+    let bare = serde_json::to_vec(&chunk)
+        .expect("a chunk serializes")
+        .len();
+    // The default `message.max.bytes`, less the framing of the input record and ten bytes: fewer
+    // than the header a dead letter adds.
+    chunk.pad = "x".repeat(1_000_000 - 36 - 10 - bare);
+    chunk
+}
+
+const GIVEN_UP_AT_ONCE: Try = attempt(Publish::No, Answer::Retry);
+
+#[tokio::test(start_paused = true)]
+async fn a_letter_too_large_gets_three_tries_and_is_given_up_once() {
+    let (log, _guard) = capture();
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    let neighbour = [attempt(Publish::Yes, Answer::Ack)];
+    seed!(tb, oversized(1, &[GIVEN_UP_AT_ONCE]), chunk(2, &neighbour));
+    assert_eq!(calls.of(1), [""]);
+    assert_eq!(letters!(tb), Vec::<u64>::new());
+    assert_eq!(results!(tb), [2]);
+    seed!(tb, chunk(3, &neighbour));
+    assert_eq!(results!(tb), [2, 3], "the subscription goes on");
+    let (warnings, errors) = (log.of("WARN"), log.of("ERROR"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(" tries=3"), "{errors:?}");
+    assert!(errors[0].contains(" offset=0"), "{errors:?}");
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// Starts a letter that will be refused and returns while its tries are still going.
+macro_rules! between_tries {
+    ($tb:ident) => {{
+        let kafka = $tb.broker::<KafkaBroker>();
+        let record = oversized(1, &[GIVEN_UP_AT_ONCE]);
+        let publish = kafka.message(&record).to(INPUT).publish();
+        let settled = timeout(Duration::from_millis(50), publish).await;
+        assert!(settled.is_err(), "the letter is still being tried");
+    }};
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_between_tries_waits_for_the_letter_and_reports_it_once() {
+    let (log, _guard) = capture();
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert)
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    between_tries!(tb);
+    timeout(Duration::from_secs(5), tb.shutdown())
+        .await
+        .expect("the shutdown ends in time")
+        .expect("shutdown");
+    let errors = log.of("ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(" tries=3"), "{errors:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_timeout_between_tries_reports_the_letter_once() {
+    let (log, _guard) = capture();
+    let calls = Calls::default();
+    let state = calls.clone();
+    let app = RustStream::new(AppInfo::new("svc", "0.1.0"))
+        .on_startup(move |()| async move { Ok::<_, Infallible>(state) })
+        .shutdown_timeout(Duration::from_millis(10))
+        .with_broker(broker(), |b| {
+            b.include(convert)
+                .out(Conversions, eos())
+                .max_attempts(nonzero!(1u32))
+                .dead_letter(DEAD)
+                .build()
+        });
+    let tb = TestApp::start(app).await.expect("start");
+    between_tries!(tb);
+    let stopped = timeout(Duration::from_millis(100), tb.shutdown()).await;
+    assert!(stopped.is_ok(), "the shutdown ends by its timeout");
+    let errors = log.of("ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(" tries=1"), "{errors:?}");
+    assert!(errors[0].contains("its record is lost"), "{errors:?}");
+}
+
+/// A neighbour's refused publish aborts the window while the letter is between its tries.
+#[tokio::test(start_paused = true)]
+async fn an_abort_between_tries_does_not_run_the_record_again() {
+    let calls = Calls::default();
+    let tb = service!(calls, |b| b
+        .include(convert.workers(nonzero!(4)))
+        .out(Conversions, eos())
+        .max_attempts(nonzero!(1u32))
+        .dead_letter(DEAD)
+        .build());
+    let poison = Try {
+        work_ms: 50,
+        ..attempt(Publish::Refused, Answer::Ack)
+    };
+    seed!(tb, oversized(1, &[GIVEN_UP_AT_ONCE]), chunk(2, &[poison]));
+    assert_eq!(calls.of(1), [""], "{:?}", calls.of(2));
+    assert_eq!(letters!(tb), [2]);
     tb.shutdown().await.expect("shutdown");
 }

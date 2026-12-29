@@ -38,6 +38,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::live::{self, create_topic};
 
+mod letter;
+
 /// How long a run may take, start of the group included. The transaction deadline is longer, so
 /// a run that waits one out fails.
 const PROMPT: Duration = Duration::from_secs(25);
