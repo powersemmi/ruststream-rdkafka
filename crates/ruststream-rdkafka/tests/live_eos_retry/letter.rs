@@ -5,9 +5,10 @@
 use std::fmt::{Debug, Write as _};
 
 use rdkafka::message::{Headers as _, Message as _};
+use rdkafka::producer::{FutureProducer, FutureRecord};
 use ruststream::HeaderMap;
 use ruststream_rdkafka::PARTITION_KEY_HEADER;
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 use tokio::task;
 use tokio::time::Instant;
 use tracing::field::{Field, Visit};
@@ -695,4 +696,201 @@ pub(super) fn assert_letter_carries_its_record(url: &str, input: &str, offset: i
         .position(|(name, _)| name == RETRY_COUNT_HEADER);
     letter_headers.remove(count.expect("the letter says how often its record ran"));
     assert_eq!(letter_headers, headers, "the letter's headers");
+}
+
+/// Writes `chunks` to `topic` in order, each under its id as the key, except `keyless`. The record
+/// of `large` carries 30 kB its handler does not read.
+async fn seed_keyed(url: &str, topic: &str, chunks: &[Chunk], keyless: u64, large: u64) {
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", url)
+        .create()
+        .expect("seeder");
+    for chunk in chunks {
+        let mut value = serde_json::to_value(chunk).expect("a chunk encodes");
+        if chunk.id == large {
+            value["pad"] = "x".repeat(30_000).into();
+        }
+        let payload = serde_json::to_vec(&value).expect("a chunk encodes");
+        let key = chunk.id.to_string();
+        let mut record = FutureRecord::<str, [u8]>::to(topic).payload(payload.as_slice());
+        if chunk.id != keyless {
+            record = record.key(key.as_str());
+        }
+        producer
+            .send(record, Duration::from_secs(10))
+            .await
+            .expect("seed the input");
+    }
+}
+
+/// The broker at `url`, its producer set up by `settings` on top of the defaults.
+fn with_producer(url: &str, settings: &[(&str, &str)]) -> KafkaBroker {
+    settings.iter().fold(
+        KafkaBroker::new([url.to_owned()]),
+        |broker, (key, value)| broker.producer_config(*key, *value),
+    )
+}
+
+/// Nine workers give their records up at once, and the dead-letter topic refuses one letter of
+/// the nine for what it is: the other eight arrive, and only its record is lost.
+// The tests run on a current-thread runtime, so the future never crosses a thread.
+#[allow(clippy::future_not_send)]
+async fn give_up_nine(
+    url: String,
+    setting: (&str, &str),
+    producer: &[(&str, &str)],
+    keyless: u64,
+    large: u64,
+) {
+    let (log, _guard) = capture();
+    let run = Run::new();
+    create_topic(&url, &run.input, 1).await;
+    create_topic(&url, &run.output, 1).await;
+    create_topic_with(&url, &run.dead, 1, &[setting]).await;
+    let chunks: Vec<_> = (1..=9)
+        .map(|id| Chunk {
+            id,
+            fails_before_publish: 1,
+            ..Chunk::default()
+        })
+        .collect();
+    seed_keyed(&url, &run.input, &chunks, keyless, large).await;
+
+    let converter = run.converter();
+    let source = KafkaTopic::new(&run.input)
+        .group(&run.group)
+        .start(StartOffset::Earliest)
+        .commit(Commit::Transactional(run.pipeline.clone()));
+    let publish = KafkaEosPublish::new(run.pipeline.clone()).transaction_timeout(DEADLINE);
+    let app = RustStream::new(AppInfo::new("kept-neighbours", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(converter))
+        .with_broker(with_producer(&url, producer), |b| {
+            b.include(capped.map_source(|_| source).workers(nonzero!(9)))
+                .out(Conversions, publish)
+                .dead_letter(run.dead.clone())
+                .max_attempts(nonzero!(1u32))
+                .build()
+        });
+
+    let watch = async {
+        log.a_line("ERROR").await;
+        await_fully_committed(&url, &run.group, &run.input, 1).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    assert_eq!(end_of(&url, &run.dead), 8, "the letters that arrived");
+    let errors = log.of("ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].1.contains("its record is lost") && errors[0].1.contains("tries=3"),
+        "{errors:?}"
+    );
+}
+
+/// A compacted topic refuses a record with no key.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bad_letter_does_not_take_its_neighbours_with_it() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    give_up_nine(url, ("cleanup.policy", "compact"), &[], 5, 0).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_letter_does_not_take_its_neighbours_with_it() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    give_up_nine(url, ("max.message.bytes", "20000"), &[], 0, 5).await;
+}
+
+/// An idempotent producer numbers its batches, and a refused one leaves a gap the next have to
+/// get over.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bad_letter_of_an_idempotent_producer_does_not_take_its_neighbours_with_it() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let idempotent = [("enable.idempotence", "true")];
+    give_up_nine(url, ("cleanup.policy", "compact"), &idempotent, 5, 0).await;
+}
+
+/// Gives a record up once `ctx` has as many workers holding one as it waits for, so that their
+/// letters leave at once.
+#[subscriber(KafkaTopic)]
+async fn gives_up_together(
+    _chunk: &Chunk,
+    ctx: &mut Context<'_, KafkaContext, Arc<Barrier>>,
+    Out(_conversions): Out<impl Publisher<Options = EosOptions>, Conversions>,
+) -> HandlerOutcome {
+    ctx.state().wait().await;
+    HandlerOutcome::retry()
+}
+
+/// Two subscriptions send their letters to one dead-letter topic, and the topic refuses one of
+/// the first: each letter of the second arrives beside it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bad_letter_of_another_subscription_takes_none_of_these_with_it() {
+    let Some(url) = live::url("KAFKA_TEST_URL") else {
+        return;
+    };
+    let (log, _guard) = capture();
+    let bad = Run::new();
+    let good = Run::new();
+    for run in [&bad, &good] {
+        create_topic(&url, &run.input, 1).await;
+        create_topic(&url, &run.output, 1).await;
+    }
+    create_topic_with(&url, &bad.dead, 1, &[("cleanup.policy", "compact")]).await;
+    let chunk = |id| Chunk {
+        id,
+        ..Chunk::default()
+    };
+    seed_keyed(&url, &bad.input, &[chunk(1)], 1, 0).await;
+    let others: Vec<_> = (2..=9).map(chunk).collect();
+    seed_keyed(&url, &good.input, &others, 0, 0).await;
+
+    let source = |run: &Run| {
+        KafkaTopic::new(&run.input)
+            .group(&run.group)
+            .start(StartOffset::Earliest)
+            .commit(Commit::Transactional(run.pipeline.clone()))
+    };
+    let publish =
+        |run: &Run| KafkaEosPublish::new(run.pipeline.clone()).transaction_timeout(DEADLINE);
+    let together = Arc::new(Barrier::new(9));
+    let (first, second) = (source(&bad), source(&good));
+    let (first_publish, second_publish) = (publish(&bad), publish(&good));
+    let app = RustStream::new(AppInfo::new("kept-neighbours", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(together))
+        .with_broker(KafkaBroker::new([url.clone()]), |b| {
+            b.include(gives_up_together.map_source(|_| first))
+                .out(Conversions, first_publish)
+                .dead_letter(bad.dead.clone())
+                .max_attempts(nonzero!(1u32))
+                .include(
+                    gives_up_together
+                        .map_source(|_| second)
+                        .workers(nonzero!(8)),
+                )
+                .out(Conversions, second_publish)
+                .dead_letter(bad.dead.clone())
+                .max_attempts(nonzero!(1u32))
+                .build()
+        });
+
+    let watch = async {
+        log.a_line("ERROR").await;
+        await_fully_committed(&url, &bad.group, &bad.input, 1).await;
+        await_fully_committed(&url, &good.group, &good.input, 1).await;
+    };
+    App::run_until(app, watch).await.expect("run");
+
+    assert_eq!(end_of(&url, &bad.dead), 8, "the letters that arrived");
+    let errors = log.of("ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].1.contains("its record is lost") && errors[0].1.contains(&bad.input),
+        "{errors:?}"
+    );
 }

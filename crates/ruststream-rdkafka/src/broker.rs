@@ -30,7 +30,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::{self, JoinHandle};
 
-use crate::eos::letter::Followed;
+use crate::eos::letter::{Followed, Turns};
 use crate::eos::{EosSource, PipelineLink};
 use crate::error::KafkaError;
 #[cfg(feature = "testing")]
@@ -80,6 +80,8 @@ pub(crate) struct ConnState {
     refused_unsourced: AtomicBool,
     /// The dead letters their workers stopped waiting for while the client still had them.
     followed: Followed,
+    /// What the letters to each dead-letter topic take turns by.
+    turns: Turns,
     /// The last commits of subscriptions that were dropped, awaited by `shutdown`.
     farewells: Mutex<Vec<JoinHandle<()>>>,
     /// The runtime `connect` ran on. Every task the broker starts runs here, such as an
@@ -189,6 +191,10 @@ impl ConnState {
 
     pub(crate) const fn followed(&self) -> &Followed {
         &self.followed
+    }
+
+    pub(crate) const fn turns(&self) -> &Turns {
+        &self.turns
     }
 
     pub(crate) fn add_farewell(&self, farewell: JoinHandle<()>) {
@@ -695,6 +701,7 @@ impl Broker for KafkaBroker {
             closing: Notify::new(),
             refused_unsourced: AtomicBool::new(false),
             followed: Followed::new(Handle::current()),
+            turns: Turns::default(),
             farewells: Mutex::new(Vec::new()),
             runtime: Handle::current(),
             #[cfg(feature = "schema-registry")]
@@ -764,6 +771,7 @@ impl KafkaBroker {
             closing: Notify::new(),
             refused_unsourced: AtomicBool::new(false),
             followed: Followed::new(Handle::current()),
+            turns: Turns::default(),
             farewells: Mutex::new(Vec::new()),
             // Taken when the transition is called, which is on the runtime that awaits it.
             runtime: Handle::current(),
@@ -1122,7 +1130,7 @@ impl ConnectedKafkaBroker {
                 literal.map_or(DeliveredTopic::PerRecord(None), DeliveredTopic::One)
             }
         };
-        tracker.declare_retry(&plan.settings);
+        tracker.declare_retry(&plan.settings, self.state.turns());
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state.register_eos(
                 pipeline,
@@ -1328,7 +1336,7 @@ impl ConnectedKafkaBroker {
             Arc::clone(&tracker),
         )?;
         let member = cluster.join(spec);
-        tracker.declare_retry(&plan.settings);
+        tracker.declare_retry(&plan.settings, self.state.turns());
         if let Commit::Transactional(pipeline) = &plan.settings.commit {
             self.state.register_eos(
                 pipeline,
