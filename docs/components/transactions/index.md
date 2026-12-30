@@ -53,6 +53,11 @@ After a failed `begin_transaction`, while the producer is dead, while a commit i
 While a commit is unanswered it returns `TransactionOutcomeUnknown`.
 Once a failed commit has been aborted, the publisher publishes like a plain one again, so a handler begins a new transaction before it publishes more.
 
+After the cluster refused a record of a transaction, the next transaction of this publisher that writes to the same partition may fail too, though nothing is wrong with it.
+Its publish and its commit both return an error, so nothing is lost in silence.
+The service repeats it like any failed transaction, and the one after works.
+To keep the size of a record from causing this, set the producer's [`message.max.bytes`](../broker/config.md) at least 100 bytes below the topic's `max.message.bytes`.
+
 A plain transactional publisher does not commit the input its service reads, so that service is at-least-once.
 
 ## Choosing the kind of transaction
