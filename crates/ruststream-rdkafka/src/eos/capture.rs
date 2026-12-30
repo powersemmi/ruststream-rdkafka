@@ -9,15 +9,15 @@ use tracing::{Dispatch, Event, Metadata, Subscriber};
 
 /// The warnings and errors of a test, one line each: level, message and fields.
 #[derive(Clone, Default)]
-pub(super) struct Log(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Log(Arc<Mutex<Vec<String>>>);
 
 impl Log {
-    pub(super) fn count(&self, level: &str) -> usize {
+    pub(crate) fn count(&self, level: &str) -> usize {
         let lines = self.0.lock().expect("log mutex poisoned");
         lines.iter().filter(|line| line.starts_with(level)).count()
     }
 
-    pub(super) fn of(&self, level: &str) -> Vec<String> {
+    pub(crate) fn of(&self, level: &str) -> Vec<String> {
         let lines = self.0.lock().expect("log mutex poisoned");
         lines
             .iter()
@@ -26,7 +26,7 @@ impl Log {
             .collect()
     }
 
-    pub(super) fn has(&self, part: &str) -> bool {
+    pub(crate) fn has(&self, part: &str) -> bool {
         let lines = self.0.lock().expect("log mutex poisoned");
         lines.iter().any(|line| line.contains(part))
     }
@@ -62,7 +62,7 @@ impl Subscriber for Log {
     fn exit(&self, _: &Id) {}
 }
 
-pub(super) fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+pub(crate) fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
     let log = Log::default();
     // A second dispatcher keeps the interest of the callsites from being cached per thread.
     let _second = Dispatch::new(log.clone());

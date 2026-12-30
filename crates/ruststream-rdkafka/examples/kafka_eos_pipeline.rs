@@ -48,7 +48,8 @@ async fn split(
             .publish()
             .await;
         // A failed publish aborts the window, which redelivers the cart.
-        if sent.is_err() {
+        if let Err(err) = sent {
+            tracing::warn!(cart.id, error = %err, "cart line not published");
             return HandlerOutcome::retry();
         }
     }

@@ -15,6 +15,7 @@ librdkafka sends records in the background, so a publish the cluster has not yet
 At shutdown the broker closes the connection first and then flushes that queue.
 Before it closes the connection, it waits up to two seconds for the [exactly-once](../transactions/exactly-once/index.md) subscriptions to commit what they settled last.
 What is not committed by then is read again after the restart.
+A warning names the pipeline and the topic of each subscription whose last commit was not seen through.
 A worker that is sending a [dead letter](../settlement/dead-letters.md#under-exactly-once) of an exactly-once subscription holds the shutdown until the cluster answers, for at most half of `max.poll.interval.ms` (150 seconds at the default).
 [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) shortens that.
 A dead letter still unanswered after the flush is logged as an error: its record is lost unless the request already made delivers it.

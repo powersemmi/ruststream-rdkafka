@@ -7,6 +7,8 @@
 //! cargo test --example kafka_testing --features testing
 //! ```
 
+use std::fmt::Display;
+
 use serde::{Deserialize, Serialize};
 
 use ruststream_rdkafka::prelude::*;
@@ -50,7 +52,11 @@ async fn refund(
     order: &Refund,
     Out(lines): Out<impl TransactionalPublisher, Lines>,
 ) -> HandlerOutcome {
-    if lines.begin_transaction().await.is_err() {
+    let failed = |step: &str, err: &dyn Display| {
+        tracing::warn!(subscription = "refunds", order_id = order.order_id, error = %err, "{step}");
+    };
+    if let Err(err) = lines.begin_transaction().await {
+        failed("transaction not begun", &err);
         return HandlerOutcome::retry();
     }
     for line in 0..order.lines {
@@ -58,17 +64,21 @@ async fn refund(
             order_id: order.order_id,
             line,
         };
-        if lines.message(&entry).publish().await.is_err() {
-            lines.abort().await.ok();
+        if let Err(err) = lines.message(&entry).publish().await {
+            failed("refund line not published", &err);
+            if let Err(err) = lines.abort().await {
+                failed("transaction not aborted", &err);
+            }
             return HandlerOutcome::retry();
         }
     }
-    let settled = if order.settle {
-        lines.commit().await
+    let (step, settled) = if order.settle {
+        ("transaction not committed", lines.commit().await)
     } else {
-        lines.abort().await
+        ("transaction not aborted", lines.abort().await)
     };
-    if settled.is_err() {
+    if let Err(err) = settled {
+        failed(step, &err);
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()

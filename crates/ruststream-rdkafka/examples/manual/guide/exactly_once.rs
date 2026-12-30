@@ -7,6 +7,7 @@
 //! cargo run --example manual_guide_exactly_once --features testing,ruststream/logging -- run
 //! ```
 
+use std::fmt::Display;
 use std::future::{Future, ready};
 use std::process::ExitCode;
 
@@ -83,8 +84,12 @@ where
         outs: &Outs<(S,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
+        let failed = |step: &str, err: &dyn Display| {
+            tracing::warn!(subscription = "paid-orders", order.id, error = %err, "{step}");
+        };
         let shipments = outs.get(Shipments);
-        if shipments.begin_transaction().await.is_err() {
+        if let Err(err) = shipments.begin_transaction().await {
+            failed("transaction not begun", &err);
             return Err(HandlerOutcome::retry());
         }
         for item in &order.items {
@@ -92,7 +97,10 @@ where
                 tracing::warn!(order.id, sku = %item.sku, "order with an empty line dropped");
                 return match shipments.abort().await {
                     Ok(()) => Err(HandlerOutcome::drop()),
-                    Err(_) => Err(HandlerOutcome::retry()),
+                    Err(err) => {
+                        failed("transaction not aborted", &err);
+                        Err(HandlerOutcome::retry())
+                    }
                 };
             }
             let line = ShipmentLine {
@@ -100,12 +108,16 @@ where
                 sku: item.sku.clone(),
                 quantity: item.quantity,
             };
-            if shipments.message(&line).publish().await.is_err() {
-                shipments.abort().await.ok();
+            if let Err(err) = shipments.message(&line).publish().await {
+                failed("shipment line not published", &err);
+                if let Err(err) = shipments.abort().await {
+                    failed("transaction not aborted", &err);
+                }
                 return Err(HandlerOutcome::retry());
             }
         }
-        if shipments.commit().await.is_err() {
+        if let Err(err) = shipments.commit().await {
+            failed("transaction not committed", &err);
             return Err(HandlerOutcome::retry());
         }
         tracing::info!(order.id, lines = order.items.len(), "order shipped");
@@ -152,11 +164,19 @@ where
         outs: &Outs<(L,)>,
         ctx: &mut Context<'_, KafkaContext>,
     ) -> Result<(), HandlerOutcome> {
-        let partition = ctx.context(Partition);
-        let Ok(items) = outs.get(DefaultSlot).for_partition(partition).await else {
-            return Err(HandlerOutcome::retry());
+        let failed = |step: &str, err: &dyn Display| {
+            tracing::warn!(subscription = "billable-orders", order.id, error = %err, "{step}");
         };
-        if items.begin_transaction().await.is_err() {
+        let partition = ctx.context(Partition);
+        let items = match outs.get(DefaultSlot).for_partition(partition).await {
+            Ok(items) => items,
+            Err(err) => {
+                failed("no publisher for the partition", &err);
+                return Err(HandlerOutcome::retry());
+            }
+        };
+        if let Err(err) = items.begin_transaction().await {
+            failed("transaction not begun", &err);
             return Err(HandlerOutcome::retry());
         }
         for item in &order.items {
@@ -165,12 +185,16 @@ where
                 sku: item.sku.clone(),
                 quantity: item.quantity,
             };
-            if items.message(&line).publish().await.is_err() {
-                items.abort().await.ok();
+            if let Err(err) = items.message(&line).publish().await {
+                failed("invoice line not published", &err);
+                if let Err(err) = items.abort().await {
+                    failed("transaction not aborted", &err);
+                }
                 return Err(HandlerOutcome::retry());
             }
         }
-        if items.commit().await.is_err() {
+        if let Err(err) = items.commit().await {
+            failed("transaction not committed", &err);
             return Err(HandlerOutcome::retry());
         }
         tracing::info!(order.id, partition, "order invoiced");

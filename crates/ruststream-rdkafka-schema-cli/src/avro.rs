@@ -66,7 +66,8 @@ fn verdict(result: Result<Compatibility, CompatibilityError>) -> Result<()> {
         Ok(Compatibility::Partial) => {
             bail!("resolution fails for some values: a union branch or an enum symbol is missing")
         }
-        Err(err) => bail!("{err}"),
+        // Passed on whole: what the two types are is a cause of the error, not its text.
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -197,6 +198,23 @@ mod tests {
             run("NONE", &[V1], "{\"type\":\"recrd\"}").expect_err("parse")
         );
         assert!(err.contains("is not an Avro schema"), "{err}");
+    }
+
+    #[test]
+    fn a_changed_field_type_names_the_field_and_both_types() {
+        let was = r#"{"type":"record","name":"R","fields":[{"name":"amount","type":"string"}]}"#;
+        let is = r#"{"type":"record","name":"R","fields":[{"name":"amount","type":"int"}]}"#;
+        let err = format!(
+            "{:#}",
+            run("BACKWARD", &[was], is).expect_err("string to int")
+        );
+        for part in [
+            "Field 'amount'",
+            "Writer schema is 'String'",
+            "reader schema is 'Int'",
+        ] {
+            assert_eq!(err.matches(part).count(), 1, "{part}: {err}");
+        }
     }
 
     #[test]
