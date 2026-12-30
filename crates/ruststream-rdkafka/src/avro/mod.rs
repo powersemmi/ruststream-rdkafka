@@ -241,12 +241,13 @@ pub(crate) fn avro_to_json(
     serde_json::to_vec(&json).map_err(KafkaError::schema_registry)
 }
 
-/// Serializes a JSON document as an Avro datum against the subject's registry schema.
+/// Appends to `out` the Avro datum of a JSON document, against the subject's registry schema.
 pub(crate) fn json_to_avro(
     registry: &SchemaRegistry,
     schema: &RegisteredSchema,
     payload: &[u8],
-) -> Result<Vec<u8>, KafkaError> {
+    out: &mut BytesMut,
+) -> Result<(), KafkaError> {
     let parsed = registry.parsed_avro(schema)?;
     let json: serde_json::Value =
         serde_json::from_slice(payload).map_err(KafkaError::schema_registry)?;
@@ -262,8 +263,9 @@ pub(crate) fn json_to_avro(
     GenericDatumWriter::builder(&parsed)
         .build()
         .map_err(KafkaError::schema_registry)?
-        .write_value_to_vec(value)
-        .map_err(KafkaError::schema_registry)
+        .write_value(&mut out.writer(), value)
+        .map_err(KafkaError::schema_registry)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -339,8 +341,9 @@ mod tests {
         let (_server, registry, schema) = registry_with_order(7).await;
         let json = br#"{"id":42,"item":"anvil"}"#;
 
-        let datum = json_to_avro(&registry, &schema, json).expect("encode");
-        assert_ne!(datum.as_slice(), json, "the wire form is Avro, not JSON");
+        let mut datum = BytesMut::new();
+        json_to_avro(&registry, &schema, json, &mut datum).expect("encode");
+        assert_ne!(&datum[..], json, "the wire form is Avro, not JSON");
 
         let back = avro_to_json(&registry, &schema, &datum).expect("decode");
         let order: Order = serde_json::from_slice(&back).expect("deserialize");
@@ -356,8 +359,13 @@ mod tests {
     #[tokio::test]
     async fn schema_mismatches_error_clearly() {
         let (_server, registry, schema) = registry_with_order(7).await;
-        let err = json_to_avro(&registry, &schema, br#"{"id":"not-a-number"}"#)
-            .expect_err("a document violating the schema must fail");
+        let err = json_to_avro(
+            &registry,
+            &schema,
+            br#"{"id":"not-a-number"}"#,
+            &mut BytesMut::new(),
+        )
+        .expect_err("a document violating the schema must fail");
         assert!(matches!(err, KafkaError::SchemaRegistry(_)));
     }
 }

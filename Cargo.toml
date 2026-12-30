@@ -29,6 +29,9 @@ ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-ma
 # The client runs on tokio, so every build names the core's tokio runner.
 ruststream = { version = "0.8", default-features = false, features = ["tokio"] }
 
+# A subject's name on the stack, so naming one costs no allocation; the range the core uses.
+heapless = { version = "0.9", default-features = false }
+
 # The `tracing` feature routes librdkafka's own log lines through `tracing` instead of `log`.
 rdkafka = { version = "0.40", features = ["tokio", "tracing"] }
 bytes = "1"
