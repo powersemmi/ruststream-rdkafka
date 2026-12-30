@@ -16,6 +16,8 @@ pub(crate) mod letter;
 mod options;
 mod outage;
 
+#[cfg(all(test, feature = "testing"))]
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::pending;
@@ -23,6 +25,8 @@ use std::hash::{BuildHasher as _, RandomState};
 use std::mem;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(test, feature = "testing"))]
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -71,6 +75,12 @@ const MAX_UNSOURCED_NAMES: usize = 32;
 const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a window waits before it asks for the group's committed offsets again.
 const OFFSETS_RETRY: Duration = Duration::from_millis(100);
+
+#[cfg(all(test, feature = "testing"))]
+thread_local! {
+    /// Told by [`EosPipeline::admit`] on this thread that it is about to take the window's lock.
+    static AT_THE_WINDOW: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+}
 
 /// One `Commit::Transactional` subscription registered under a pipeline id: the watermark
 /// tracker deciding which positions are settled, and the consumer whose group metadata
@@ -1301,6 +1311,12 @@ impl EosPipeline {
                 }
             }
             let mut widened = false;
+            #[cfg(all(test, feature = "testing"))]
+            AT_THE_WINDOW.with_borrow(|told| {
+                if let Some(told) = told {
+                    told.send(()).ok();
+                }
+            });
             let (action, unanswered) = {
                 let mut window = self.inner.window.lock().expect("window mutex poisoned");
                 if let Some(refused) = window.refusal(consulted.as_deref(), participant, source) {
@@ -4766,19 +4782,25 @@ mod tests {
         let tracker = tracker_of(&owner, 0);
         let (held, later) = (first.record_position(), second.record_position());
         let (_, index) = owner.participant(&held).expect("delivered");
+        let (told, at_the_window) = mpsc::channel();
         let admitted = thread::scope(|scope| {
             let mut window = owner.inner.window.lock().expect("window mutex poisoned");
             let admitting = scope.spawn(|| {
+                AT_THE_WINDOW.set(Some(told));
                 block_on(owner.admit(&later))
                     .map(drop)
                     .map_err(|err| err.to_string())
             });
-            // The other thread gets as far as the window's lock, which is held here.
-            thread::sleep(Duration::from_millis(200));
+            // The other thread is past every check that comes before the window's lock, which is
+            // held here.
+            let arrived = at_the_window.recv_timeout(Duration::from_secs(30));
             assert_eq!(tracker.hold(index, 0, 0, None), Some(0));
             assert!(!window.fail_if_held(&tracker), "nothing of it is in yet");
+            // Released before anything can panic: the other thread waits for it.
             drop(window);
-            admitting.join().expect("no panic")
+            let admitted = admitting.join().expect("no panic");
+            arrived.expect("the record never got as far as the window's lock");
+            admitted
         });
         let refused = admitted.expect_err("the window could never commit with it");
         assert!(refused.contains("held at offset 0"), "{refused}");

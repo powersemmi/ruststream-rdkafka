@@ -3069,6 +3069,8 @@ mod tests {
             RDKafkaApiKey::AddOffsetsToTxn,
             &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS; 100],
         );
+        // A good part of the work time is spent: a wait counted from the call would end at 13 s.
+        sleep(Duration::from_secs(4)).await;
         publisher
             .send_offsets(offsets, metadata)
             .await
@@ -3076,13 +3078,58 @@ mod tests {
         let took = began.elapsed();
 
         assert!(
-            (Duration::from_secs(9)..Duration::from_millis(9800)).contains(&took),
+            (Duration::from_secs(9)..Duration::from_secs(11)).contains(&took),
             "took {took:?}"
         );
         publisher
             .abort()
             .await
             .expect("the transaction is still its own to abort");
+        broker.shutdown().await.expect("shutdown");
+    }
+
+    /// The work of a transaction has nine tenths of its time: a flush with a record that cannot
+    /// leave is given up there, not at the transaction's end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flush_is_given_up_a_tenth_before_the_transaction_ends() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("tenth", 1, 1).expect("topic");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        let publisher = broker
+            .transactional_publisher(
+                KafkaPublish::default()
+                    .transactional_id("tenth")
+                    .transaction_timeout(Duration::from_secs(100)),
+            )
+            .await
+            .expect("publisher");
+        publisher.begin_transaction().await.expect("begin");
+        cluster.request_errors(
+            RDKafkaApiKey::Produce,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT; 200],
+        );
+        let mut queued =
+            pin!(publisher.publish(OutgoingMessage::new("tenth", b"one".as_slice()), None));
+        assert!(timeout(Duration::ZERO, queued.as_mut()).await.is_err());
+        let TxProducer::Kafka(producer) = publisher.inner.current().producer.clone() else {
+            panic!("a librdkafka producer");
+        };
+        // As if it had begun 95 s ago: its work is over, and 5 s of the transaction are left.
+        let since = Instant::now()
+            .checked_sub(Duration::from_secs(95))
+            .expect("a clock that has run long enough");
+
+        let asked = Instant::now();
+        publisher
+            .inner
+            .flush(&producer, since)
+            .expect_err("the record cannot leave");
+
+        let took = asked.elapsed();
+        assert!(took < Duration::from_millis(2500), "took {took:?}");
         broker.shutdown().await.expect("shutdown");
     }
 
