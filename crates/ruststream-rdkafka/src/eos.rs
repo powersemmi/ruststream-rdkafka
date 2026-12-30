@@ -3152,6 +3152,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::capture::capture;
+    use super::letter::Turns;
     use super::*;
     #[cfg(feature = "testing")]
     use crate::context::KafkaBatchContext;
@@ -3443,7 +3444,7 @@ mod tests {
             .read()
             .expect("read under a transactional subscription");
         let tracker = broker.state().eos_tracker(read.tracker()).expect("tracked");
-        tracker.declare_dead_letter("dead");
+        tracker.declare_dead_letter("dead", &Turns::default());
         delivery.nack(false).await.expect("rejected");
         let copies = KafkaPublish::default()
             .transactional_id("copies")
@@ -3480,7 +3481,7 @@ mod tests {
             let (subscriber, delivery) = first_delivery(&broker, &id).await;
             let pipeline = KafkaEosPublish::new(&id).pair(&broker).await.expect("pair");
             let tracker = Arc::clone(delivery.tracker());
-            tracker.declare_dead_letter("dead");
+            tracker.declare_dead_letter("dead", &Turns::default());
             tracker.declare_cap(NonZeroU32::new(1));
             let too_large = vec![0; 2_000_000];
             let refused = pipeline
@@ -3525,7 +3526,7 @@ mod tests {
             .await
             .expect("pair");
         let tracker = Arc::clone(delivery.tracker());
-        tracker.declare_dead_letter("dead");
+        tracker.declare_dead_letter("dead", &Turns::default());
         tracker.declare_cap(NonZeroU32::new(1));
         let too_large = vec![0; 2_000_000];
         let refused = pipeline
