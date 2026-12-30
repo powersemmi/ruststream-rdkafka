@@ -323,6 +323,9 @@ enum Failure {
 #[derive(Debug)]
 struct Gap;
 
+/// The delivery a publish stands for, or the batch by the record that heads it.
+type Sender = (Participant, i64);
+
 /// The open window's state.
 #[derive(Debug)]
 struct Window {
@@ -332,8 +335,11 @@ struct Window {
     /// Publishes admitted and not finished: a transaction must not end under one, or its record
     /// would land in the next.
     publishing: usize,
-    /// Every publish ever admitted: one that reads the same number when it is answered was joined
-    /// by no other.
+    /// The delivery or batch every publish in flight stands for; `None` where they stand for
+    /// several.
+    in_flight: Option<Sender>,
+    /// Counts the admissions beside no publish or beside one of another delivery: a publish that
+    /// reads the same number when it is answered was joined by its own delivery's alone.
     admissions: u64,
     /// Set once a publish was dropped before its answer: its record may still be queued, so none
     /// of this window is alone.
@@ -362,14 +368,16 @@ struct Window {
     outage: Outage,
 }
 
-/// Publishing one record at a time, so that a record refused again answers for itself.
+/// Publishing for one delivery, or one batch, at a time, so that one refused again answers for
+/// itself. The publishes of one go together: they share its attempt, and a large batch has no time
+/// to send them one by one within its window.
 #[derive(Debug, Default)]
 struct Careful {
     /// The records whose publishes were refused in company and are not committed past yet. The
     /// pipeline is careful while there is any. They outlive their window: the next one may commit
     /// other partitions only.
     owed: HashMap<Participant, Owed>,
-    /// Set while a publish waits for the one in flight, whose end then wakes it.
+    /// Set while a publish waits for the ones in flight, whose end then wakes it.
     queued: bool,
     /// Set once the pipeline has said that a batch of it was refused whole.
     warned: bool,
@@ -423,10 +431,10 @@ impl Careful {
 }
 
 impl Window {
-    /// What [`Admitted`] keeps of the publish just enrolled: the count of admissions where it is
-    /// alone, a number never reached where it is not.
+    /// What [`Admitted`] keeps of the publish just enrolled: the count of admissions where only
+    /// its own delivery publishes, a number never reached where another does.
     const fn ticket(&self) -> u64 {
-        if self.publishing == 1 && !self.abandoned {
+        if self.in_flight.is_some() && !self.abandoned {
             self.admissions
         } else {
             0
@@ -445,8 +453,15 @@ impl Window {
         participant: Participant,
         source: &RecordPosition,
     ) -> bool {
+        let sender = Some((participant, source.offset()));
+        if self.publishing == 0 {
+            self.in_flight = sender;
+            self.admissions += 1;
+        } else if self.in_flight != sender {
+            self.in_flight = None;
+            self.admissions += 1;
+        }
         self.publishing += 1;
-        self.admissions += 1;
         let Some((tracker, parts)) = consulted.zip(source.batch()) else {
             let offset = source.offset();
             return self.extend(participant, offset, offset, || source.key());
@@ -1214,6 +1229,7 @@ impl EosPipeline {
                 phase: Phase::Idle,
                 enrolled: HashMap::new(),
                 publishing: 0,
+                in_flight: None,
                 admissions: 0,
                 abandoned: false,
                 careful: Careful::default(),
@@ -1298,8 +1314,11 @@ impl EosPipeline {
                     self.read_again(source, participant);
                     return Err(refused);
                 }
-                // While careful, a publish does not join one in flight: it waits for its answer.
-                let behind = window.publishing > 0 && window.careful.is_on();
+                // While careful, a publish does not join those of another delivery: it waits for
+                // their answers.
+                let behind = window.publishing > 0
+                    && window.in_flight != Some((participant, source.offset()))
+                    && window.careful.is_on();
                 let action = match window.phase {
                     Phase::Idle => {
                         window.phase = Phase::Opening;
@@ -1895,8 +1914,8 @@ impl<'a> Admitted<'a> {
 
 impl Admitted<'_> {
     /// Takes `error`, which the cluster answered the publish of `source` with, as nobody's where
-    /// the whole producer batch can have got it and another publish was in flight beside this one:
-    /// fails the window, turns the pipeline careful and answers `true`.
+    /// the whole producer batch can have got it and a publish of another delivery was in flight
+    /// beside this one: fails the window, turns the pipeline careful and answers `true`.
     fn refused_in_company(
         &mut self,
         error: &KafkaError,
@@ -1928,9 +1947,9 @@ impl Admitted<'_> {
                 pipeline = %self.inner.id,
                 topic,
                 error = %error,
-                "the cluster refused a producer batch, so its records are published one at a time \
-                 until they commit; if each is taken alone, set the producer's message.max.bytes \
-                 at least 100 bytes below the topic's max.message.bytes",
+                "the cluster refused a producer batch, so the pipeline publishes for one delivery \
+                 at a time until its records commit; if each is taken alone, set the producer's \
+                 message.max.bytes at least 100 bytes below the topic's max.message.bytes",
             );
         }
         true
@@ -1943,9 +1962,9 @@ impl Admitted<'_> {
     ///
     /// Where the window's transaction was ended under the publish, the failure is its own only if
     /// nothing else can have ended it: the window had not failed, no refusal left a
-    /// [gap](Window::gap), and no other publish was in flight beside it. So a record whose every
-    /// publish ends so still reaches its cap. One in company turns the pipeline careful, and is
-    /// alone the next time.
+    /// [gap](Window::gap), and no other delivery's publish was in flight beside it. So a
+    /// record whose every publish ends so still reaches its cap. One in company turns the pipeline
+    /// careful, and is alone the next time.
     fn fail(
         &mut self,
         error: &KafkaError,
@@ -3014,14 +3033,14 @@ impl Publisher for EosPipeline {
     /// answered within the transaction's time.
     ///
     /// A broker refuses a producer batch whole, so a record it will not take (too large for the
-    /// topic, say) fails the publishes batched with it. Where another publish was in flight, such a
-    /// refusal is no attempt of any record. The pipeline then publishes one record at a time until
-    /// those records are committed, and a refusal of a lone publish is that record's own. It is
-    /// logged once. So the guilty record is refused once more than `max_attempts(..)` says, and its
-    /// handler may run more often still. The window after a refusal may be aborted too, and its
-    /// records delivered again. A producer whose `message.max.bytes` is at least 100 bytes below
-    /// the topic's `max.message.bytes` refuses a large record itself, and the records beside it
-    /// are not touched.
+    /// topic, say) fails the publishes batched with it. Where a publish of another delivery was in
+    /// flight, such a refusal is no attempt of any record. The pipeline then publishes for one
+    /// delivery, or one batch, at a time until those records are committed, and a refusal is then
+    /// that delivery's own. It is logged once. So the guilty record is refused once more than
+    /// `max_attempts(..)` says, and its handler may run more often still. The window after a
+    /// refusal may be aborted too, and its records delivered again. A producer whose
+    /// `message.max.bytes` is at least 100 bytes below the topic's `max.message.bytes` refuses a
+    /// large record itself, and the records beside it are not touched.
     ///
     /// A handler that answers `drop()` to a failed publish gives the record up: the replay passes
     /// over it. After a refusal shared by a batch a `drop()` is not final: the record comes back
@@ -3109,6 +3128,8 @@ mod tests {
     use futures::StreamExt as _;
     use futures::executor::block_on;
     use futures::future::join;
+    #[cfg(feature = "testing")]
+    use futures::future::join_all;
     #[cfg(feature = "testing")]
     use futures::poll;
     use rdkafka::mocking::MockCluster;
@@ -6120,15 +6141,13 @@ mod tests {
         assert_eq!(again.redelivery_count(), Some(2));
     }
 
-    /// Two publishes of one record joined lie in one batch the first time. Careful, the pipeline
-    /// sends them one after the other, and the refused one answers for itself: after one round
-    /// purged for the gap the first refusal left, which is nobody's. It says so once.
+    /// Two publishes of one record joined lie in one batch, and its refusal is that record's own:
+    /// no other delivery had a part in it.
     #[cfg(feature = "testing")]
     #[tokio::test(start_paused = true)]
-    async fn publishes_of_one_record_joined_end_by_being_sent_one_at_a_time() {
-        let (log, _guard) = capture();
+    async fn a_refusal_among_the_publishes_of_one_record_is_its_own() {
         let (_broker, pipeline, mut subscriber) = batched("joined", 1).await;
-        for attempt in [1, 1, 1, 2] {
+        for attempt in 1..=3 {
             let delivery = delivery_of(&mut subscriber).await;
             assert_eq!(delivery.redelivery_count(), Some(attempt));
             let sent = join(
@@ -6139,7 +6158,7 @@ mod tests {
             assert!(!sent.0, "{attempt}");
             delivery.nack(true).await.expect("retry");
         }
-        assert_eq!(log.count("WARN"), 1, "{:?}", log.of("WARN"));
+        assert!(!careful(&pipeline));
     }
 
     /// Two handlers of one batch subscription hold a batch each: refused together, neither
@@ -6175,6 +6194,74 @@ mod tests {
             let again = delivery_of(&mut subscriber).await;
             assert_eq!(again.redelivery_count(), Some(1));
         }
+    }
+
+    /// Two batches refused together then go one after the other, each with all its publishes at
+    /// once: one by one they would take longer than the window has, every time.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_careful_pipeline_sends_a_large_batch_together() {
+        const RECORDS: usize = 600;
+        let (_broker, pipeline, mut subscriber) = batched("large", 2 * RECORDS).await;
+        let mut batches = pin!(subscriber.batches(ruststream::nonzero!(600)));
+        let mut refuses = true;
+        let mut committed = 0;
+        for _ in 0..6 {
+            let mut held: Vec<Vec<KafkaMessage>> = Vec::new();
+            while held.iter().map(Vec::len).sum::<usize>() < 2 * RECORDS - committed {
+                let mut records = Vec::new();
+                timeout(
+                    Duration::from_secs(60),
+                    poll_fn(|cx| batches.as_mut().poll_fill(cx, &mut records)),
+                )
+                .await
+                .expect("the records are read again")
+                .expect("open")
+                .expect("readable");
+                held.push(records);
+            }
+            let handled = held.into_iter().enumerate().map(|(at, records)| {
+                let (pipeline, oversized) = (&pipeline, refuses && at == 0);
+                async move {
+                    for record in &records {
+                        assert_eq!(record.redelivery_count(), Some(1), "nobody's attempt");
+                    }
+                    let position = KafkaBatchContext::build(&records[0]).position();
+                    let sent = join_all((0..records.len()).map(|index| {
+                        let destination = if oversized && index == 0 {
+                            OVERSIZED
+                        } else {
+                            "out"
+                        };
+                        sent_for(pipeline, destination, position.clone())
+                    }))
+                    .await;
+                    let went = sent.into_iter().all(|sent| sent);
+                    let published = records.len();
+                    for record in records {
+                        let settled = if went {
+                            record.ack().await
+                        } else {
+                            record.nack(true).await
+                        };
+                        settled.expect("settle");
+                    }
+                    if went { published } else { 0 }
+                }
+            });
+            committed += join_all(handled).await.into_iter().sum::<usize>();
+            if refuses {
+                assert_eq!(committed, 0, "one producer batch, refused whole");
+                assert!(careful(&pipeline));
+                refuses = false;
+            }
+            if committed == 2 * RECORDS {
+                sleep(WINDOW_DEADLINE).await;
+                assert!(!careful(&pipeline), "committed past");
+                return;
+            }
+        }
+        panic!("the batches never got through: {committed} records published");
     }
 
     /// A seek, or a revoke, takes the records a careful pipeline waits for away from it, and the

@@ -51,7 +51,7 @@ These answers count as an attempt:
 A publish refused only because another record's failure aborted the window counts for nothing, and neither does one that no transaction took.
 
 The cluster may refuse a whole producer batch for one record, a record too large for its topic for example.
-That refusal is nobody's attempt, and the pipeline then publishes one record at a time until the records of the batch commit.
+Where publishes of several deliveries were in flight, that refusal is nobody's attempt, and the pipeline then publishes for one delivery, or one batch, at a time until those records commit.
 So the guilty record is refused once more than `max_attempts(n)` says, and its handler may run more often still.
 A `drop()` after such a shared refusal is not final: the record comes back once more, alone, and a `drop()` there is final.
 The window after a refusal may be aborted too, and its records delivered again.
