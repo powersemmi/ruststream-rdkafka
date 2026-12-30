@@ -13,7 +13,8 @@
 use std::fmt::{Debug, Write as _};
 use std::future::{Future, ready};
 use std::process;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -37,6 +38,7 @@ use ruststream_rdkafka::{
     KafkaPublish, KafkaPublishSteps as _, KafkaTopic, StartOffset,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::task;
 use tokio::time::{sleep, timeout};
 use tracing::field::{Field, Visit};
@@ -426,7 +428,11 @@ pub(crate) struct Warnings(pub(crate) Arc<Mutex<Vec<String>>>);
 
 impl TracingSubscriber for Warnings {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() <= Level::WARN || metadata.target() == PULSE
+        let level = *metadata.level();
+        level <= Level::WARN
+            || metadata.target() == PULSE
+            || (metadata.target() == CLIENT && level == Level::DEBUG)
+            || (metadata.target() == PRODUCERS && level == Level::TRACE)
     }
 
     fn new_span(&self, _: &Attributes<'_>) -> Id {
@@ -450,6 +456,20 @@ impl TracingSubscriber for Warnings {
             event.metadata().target()
         ));
         event.record(&mut fields);
+        if event.metadata().target() == CLIENT && *event.metadata().level() == Level::DEBUG {
+            if CLIENT_MARKS.iter().any(|mark| fields.0.contains(mark)) {
+                CLIENT_LINES.send_modify(|lines| lines.push(fields.0));
+            }
+            return;
+        }
+        if event.metadata().target() == PRODUCERS && *event.metadata().level() == Level::TRACE {
+            if fields.0.contains("ThreadedProducer destroyed") {
+                let thread = thread::current();
+                let gone = format!("{PRODUCER_GONE} {}", thread.name().unwrap_or_default());
+                CLIENT_LINES.send_modify(|lines| lines.push(gone));
+            }
+            return;
+        }
         let lines = if *event.metadata().level() == Level::DEBUG {
             &SEEK_BACKS
         } else {
@@ -607,6 +627,29 @@ const PULSE: &str = "ruststream_rdkafka::pulse";
 /// The records such a poll took and sought back to, kept apart from the warnings and never
 /// cleared: a test picks its own by the topic.
 static SEEK_BACKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The target of librdkafka's own lines. A client writes debug lines only where its `debug`
+/// property asks for them.
+const CLIENT: &str = "librdkafka";
+
+/// The debug lines of a client that are kept, all others are dropped.
+const CLIENT_MARKS: [&str; 2] = ["Transactional API ", ": flushing"];
+
+/// The target under which rdkafka says, on the thread that drops it, that a producer is gone.
+const PRODUCERS: &str = "rdkafka::producer::base_producer";
+
+/// What is kept of that line, ahead of the thread's name.
+pub(crate) const PRODUCER_GONE: &str = "a producer is gone on";
+
+static CLIENT_LINES: LazyLock<watch::Sender<Vec<String>>> =
+    LazyLock::new(|| watch::Sender::new(Vec::new()));
+
+/// What the clients that ask for debug lines say they do, and which threads drop a producer, as it
+/// comes. Taken before such a client's broker is built: rdkafka reads the log level then.
+pub(crate) fn client_lines() -> watch::Receiver<Vec<String>> {
+    global_log();
+    CLIENT_LINES.subscribe()
+}
 
 /// What [`SEEK_BACKS`] holds about `topic`, once [`global_log`] is installed.
 // Its one reader rides the harness feature.

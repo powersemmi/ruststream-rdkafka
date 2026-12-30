@@ -2,7 +2,11 @@
 //! refused, against librdkafka's mock cluster: the cluster delays its answers or answers a
 //! request with an error, as a real one does when its coordinator stalls or rejects a call.
 
-use std::pin::pin;
+// A test holds its turn at the client's log to its end, past the last line it reads.
+#![allow(clippy::significant_drop_tightening)]
+
+use std::fmt::Debug;
+use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
 
 use rdkafka::mocking::MockCluster;
@@ -12,11 +16,90 @@ use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher, Transactio
 use ruststream_rdkafka::{
     ConnectedKafkaBroker, KafkaBroker, KafkaError, KafkaPublish, KafkaTransactionalPublisher,
 };
-use tokio::time::timeout;
+use tokio::runtime::Builder;
+use tokio::sync::{Mutex, MutexGuard, watch};
+use tokio::time::{sleep, timeout};
+
+use crate::live_eos_replies::{PRODUCER_GONE, client_lines};
 
 type Cluster = MockCluster<'static, DefaultProducerContext>;
 
 const TOPIC: &str = "transactions";
+
+/// The client's lines about a call into its transactional API.
+const COMMIT_CALLED: &str = "Transactional API called: commit_transaction";
+const INIT_CALLED: &str = "Transactional API called: init_transactions";
+/// The line of a flush, which wakes the broker threads (under `debug=queue`).
+const FLUSHING: &str = "in state >= UP: flushing";
+
+/// The tests that read what their own client logs take turns: a line does not name the client
+/// that wrote it, and only these tests ask a client for its debug lines.
+static TURN: Mutex<()> = Mutex::const_new(());
+
+/// One test's turn at what its client says it does.
+struct ClientLog {
+    lines: watch::Receiver<Vec<String>>,
+    /// The lines before this one are not looked at.
+    from: usize,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl ClientLog {
+    async fn take_turn() -> Self {
+        let turn = TURN.lock().await;
+        let mut log = Self {
+            lines: client_lines(),
+            from: 0,
+            _turn: turn,
+        };
+        log.forget();
+        log
+    }
+
+    /// Looks only at what is said from now on. A client's lines come in order, so once its latest
+    /// one is here none of its earlier ones can follow.
+    fn forget(&mut self) {
+        self.from = self.lines.borrow().len();
+    }
+
+    /// Waits for `count` lines that hold `mark`.
+    async fn said(&mut self, mark: &str, count: usize) {
+        let from = self.from;
+        let said = self.lines.wait_for(|lines| {
+            lines[from..]
+                .iter()
+                .filter(|line| line.contains(mark))
+                .count()
+                >= count
+        });
+        let came = timeout(Duration::from_secs(30), said).await.is_ok();
+        assert!(came, "the client never said {count} times {mark:?}");
+    }
+
+    /// Runs `call` until the client has said `mark` `count` times, the call still not over.
+    async fn during<Call>(&mut self, call: Pin<&mut Call>, mark: &str, count: usize)
+    where
+        Call: Future,
+        Call::Output: Debug,
+    {
+        tokio::select! {
+            biased;
+            outcome = call => panic!("over before {count} times {mark:?}: {outcome:?}"),
+            () = self.said(mark, count) => {}
+        }
+    }
+}
+
+/// A broker whose producers say what they do, under one of librdkafka's `debug` contexts.
+// A test runs on one task, and the mock cluster is not `Sync`.
+#[allow(clippy::future_not_send)]
+async fn telling(cluster: &Cluster, context: &str) -> ConnectedKafkaBroker {
+    KafkaBroker::new([cluster.bootstrap_servers()])
+        .producer_config("debug", context)
+        .connect()
+        .await
+        .expect("connect")
+}
 
 fn cluster() -> Cluster {
     let cluster = Cluster::new(1).expect("mock cluster");
@@ -276,7 +359,10 @@ async fn a_flush_outlasting_the_work_time_is_aborted_before_the_transaction_ends
         RDKafkaApiKey::Produce,
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT; 200],
     );
-    timeout(Duration::from_millis(100), publish(&publisher))
+    // A good part of the work time is spent: a wait counted from the commit would end at 13 s.
+    sleep(Duration::from_secs(4)).await;
+    let mut queued = pin!(publish(&publisher));
+    timeout(Duration::from_millis(100), queued.as_mut())
         .await
         .expect_err("the record stays queued");
 
@@ -284,9 +370,15 @@ async fn a_flush_outlasting_the_work_time_is_aborted_before_the_transaction_ends
     let took = began.elapsed();
 
     assert!(
-        (Duration::from_secs(9)..Duration::from_millis(9800)).contains(&took),
+        (Duration::from_secs(9)..Duration::from_secs(11)).contains(&took),
         "took {took:?}"
     );
+    // The record had time of its own left, so only the abort can have ended it.
+    let purged = timeout(Duration::from_secs(30), queued)
+        .await
+        .expect("answered")
+        .expect_err("aborted");
+    assert!(purged.to_string().contains("Purge"), "{purged}");
     publisher
         .begin_transaction()
         .await
@@ -352,30 +444,47 @@ async fn dead(broker: &ConnectedKafkaBroker, cluster: &Cluster) -> KafkaTransact
 
 /// A dead publisher answers `begin_transaction` after a pause, so that a handler that retries does
 /// not spin. The pause holds nothing a publish needs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dead_publisher_answers_a_begin_after_a_pause() {
-    let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers()).await;
-    let publisher = dead(&broker, &cluster).await;
+// Its runtime is built here for the thread name, which tells its dropped producer from those of
+// the tests beside it.
+#[test]
+fn a_dead_publisher_answers_a_begin_after_a_pause() {
+    const THREADS: &str = "a-dead-publisher";
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name(THREADS)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let mut log = ClientLog::take_turn().await;
+        let cluster = cluster();
+        let broker = connected(cluster.bootstrap_servers()).await;
+        let publisher = dead(&broker, &cluster).await;
+        log.forget();
 
-    let mut begin = pin!(publisher.begin_transaction());
-    timeout(Duration::from_millis(700), &mut begin)
-        .await
-        .expect_err("the answer is held back");
-    timeout(Duration::from_millis(100), publish(&publisher))
-        .await
-        .expect("a publish does not wait for the pause")
-        .expect_err("dead");
-    // No time limit: the replacement ahead of the pause takes as long as the machine lets it.
-    begin.await.expect_err("dead");
+        let mut begin = pin!(publisher.begin_transaction());
+        // A refused replacement is dropped ahead of the pause. Its own lines can be lost with it.
+        let refused = format!("{PRODUCER_GONE} {THREADS}");
+        log.during(begin.as_mut(), &refused, 1).await;
+        timeout(Duration::from_millis(300), &mut begin)
+            .await
+            .expect_err("the answer is held back");
+        timeout(Duration::from_millis(100), publish(&publisher))
+            .await
+            .expect("a publish does not wait for the pause")
+            .expect_err("dead");
+        // No time limit: what is left of the pause takes as long as the machine lets it.
+        begin.await.expect_err("dead");
+    });
 }
 
 /// Shutdown ends a commit that is still waiting for its records to leave: nothing was sent, so
 /// there is nothing to wait for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_commit_that_is_flushing() {
+    let mut log = ClientLog::take_turn().await;
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers()).await;
+    let broker = telling(&cluster, "queue").await;
     let publisher = publisher(&broker, "flushing", Duration::from_secs(20)).await;
     publisher.begin_transaction().await.expect("begin");
 
@@ -383,7 +492,9 @@ async fn shutdown_ends_a_commit_that_is_flushing() {
     timeout(Duration::from_millis(100), publish(&publisher))
         .await
         .expect_err("the record stays queued");
-    let outcome = shut_down_during_commit(broker, &publisher, Duration::from_millis(500)).await;
+    let mut commit = pin!(publisher.commit());
+    log.during(commit.as_mut(), FLUSHING, 1).await;
+    let outcome = shut_down_during_commit(broker, commit).await;
     assert!(
         matches!(outcome, Err(KafkaError::Closed { .. })),
         "{outcome:?}"
@@ -394,13 +505,16 @@ async fn shutdown_ends_a_commit_that_is_flushing() {
 /// Shutdown ends a commit that is being resumed call after call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_commit_that_is_being_resumed() {
+    let mut log = ClientLog::take_turn().await;
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers()).await;
+    let broker = telling(&cluster, "eos").await;
     let publisher = publisher(&broker, "resumed", Duration::from_secs(10)).await;
     begin_and_publish(&publisher).await;
 
     stall(&cluster, Duration::from_secs(30));
-    let outcome = shut_down_during_commit(broker, &publisher, Duration::from_millis(2500)).await;
+    let mut commit = pin!(publisher.commit());
+    log.during(commit.as_mut(), COMMIT_CALLED, 2).await;
+    let outcome = shut_down_during_commit(broker, commit).await;
     assert!(
         matches!(outcome, Err(KafkaError::TransactionOutcomeUnknown { .. })),
         "{outcome:?}"
@@ -430,8 +544,9 @@ async fn a_replacement_answered_late_goes_through() {
 /// Shutdown ends a replacement the cluster does not answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_replacement() {
+    let mut log = ClientLog::take_turn().await;
     let cluster = cluster();
-    let broker = connected(cluster.bootstrap_servers()).await;
+    let broker = telling(&cluster, "eos").await;
     let publisher = publisher(&broker, "replacing", Duration::from_secs(10)).await;
     begin_and_publish(&publisher).await;
     cluster.request_errors(
@@ -439,12 +554,12 @@ async fn shutdown_ends_a_replacement() {
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
     );
     publisher.commit().await.expect_err("refused for good");
+    log.said(COMMIT_CALLED, 1).await;
+    log.forget();
 
     stall(&cluster, Duration::from_secs(30));
     let mut begin = pin!(publisher.begin_transaction());
-    timeout(Duration::from_millis(1500), &mut begin)
-        .await
-        .expect_err("the cluster does not answer");
+    log.during(begin.as_mut(), INIT_CALLED, 1).await;
     broker.shutdown().await.expect("shutdown");
     let outcome = timeout(Duration::from_secs(2), begin)
         .await
@@ -456,17 +571,12 @@ async fn shutdown_ends_a_replacement() {
     recover(&cluster);
 }
 
-/// Commits, shuts the broker down `after` the commit started, and returns what the commit
-/// answered, which has to happen soon after the shutdown.
+/// Shuts the broker down with `commit` under way, and returns what it answered, which has to
+/// happen soon after the shutdown.
 async fn shut_down_during_commit(
     broker: ConnectedKafkaBroker,
-    publisher: &KafkaTransactionalPublisher,
-    after: Duration,
+    commit: Pin<&mut impl Future<Output = Result<(), KafkaError>>>,
 ) -> Result<(), KafkaError> {
-    let mut commit = pin!(publisher.commit());
-    timeout(after, &mut commit)
-        .await
-        .expect_err("the cluster does not answer");
     broker.shutdown().await.expect("shutdown");
     timeout(Duration::from_secs(2), commit)
         .await

@@ -752,6 +752,7 @@ mod tests {
                 Startup::released(),
             ))
             .expect("consumer");
+        // Every answer takes this long, so the read is unanswered for at least as long.
         cluster
             .broker_round_trip_time(1, Duration::from_secs(1))
             .expect("delay");
@@ -771,8 +772,14 @@ mod tests {
                     StartDeadlines::single(until),
                 )
             });
-            thread::sleep(Duration::from_millis(500));
-            assert!(startup.offsets_unanswered(), "the read has no answer yet");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !startup.offsets_unanswered() {
+                assert!(
+                    !reading.is_finished() && Instant::now() < deadline,
+                    "the read was never seen without an answer"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             reading.join().expect("no panic").expect("answered");
         });
         assert!(!startup.offsets_unanswered(), "the read was answered");
