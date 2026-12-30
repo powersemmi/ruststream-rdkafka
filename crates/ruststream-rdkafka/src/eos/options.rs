@@ -51,7 +51,8 @@ use crate::seek::RecordPosition;
 ///     Out(ledger): Out<impl Publisher<Options = EosOptions>, Ledger>,
 /// ) -> HandlerOutcome {
 ///     let entry = Entry { payment_id: payment.id };
-///     if ledger.message(&entry).source(position).publish().await.is_err() {
+///     if let Err(err) = ledger.message(&entry).source(position).publish().await {
+///         tracing::warn!(payment.id, error = %err, "ledger entry not published");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -178,7 +179,8 @@ impl EosOptions {
 ///     for item in &cart.items {
 ///         let line = CartLine { cart_id: cart.id, item: item.clone() };
 ///         // A failed publish aborts the window, which redelivers the cart.
-///         if lines.message(&line).source(position.clone()).publish().await.is_err() {
+///         if let Err(err) = lines.message(&line).source(position.clone()).publish().await {
+///             tracing::warn!(cart.id, error = %err, "cart line not published");
 ///             return HandlerOutcome::retry();
 ///         }
 ///     }

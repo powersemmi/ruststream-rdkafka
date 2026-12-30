@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use rdkafka::consumer::{Consumer as _, StreamConsumer};
 use rdkafka::producer::{BaseProducer, FutureProducer, Producer as _};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
@@ -26,9 +27,11 @@ use ruststream::{
     AddressedCopies, Broker, ConnectedBroker, DescribeServer, ServerSpec, Str, Subscribe,
     SubscriptionSource,
 };
+use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::{self, JoinHandle};
+use tracing::warn;
 
 use crate::eos::letter::{Followed, Turns};
 use crate::eos::{EosSource, PipelineLink};
@@ -83,7 +86,7 @@ pub(crate) struct ConnState {
     /// What the letters to each dead-letter topic take turns by.
     turns: Turns,
     /// The last commits of subscriptions that were dropped, awaited by `shutdown`.
-    farewells: Mutex<Vec<JoinHandle<()>>>,
+    farewells: Mutex<Vec<Farewell>>,
     /// The runtime `connect` ran on. Every task the broker starts runs here, such as an
     /// exactly-once pipeline's commit window, whichever thread's publish opens it.
     runtime: Handle,
@@ -197,10 +200,20 @@ impl ConnState {
         &self.turns
     }
 
-    pub(crate) fn add_farewell(&self, farewell: JoinHandle<()>) {
+    pub(crate) fn add_farewell(&self, added: Farewell) {
         let mut farewells = self.farewells.lock().expect("farewells mutex poisoned");
-        farewells.retain(|farewell| !farewell.is_finished());
-        farewells.push(farewell);
+        farewells.retain_mut(|farewell| {
+            if !farewell.task.is_finished() {
+                return true;
+            }
+            match (&mut farewell.task).now_or_never() {
+                Some(Err(err)) => farewell.say_unconfirmed(&err),
+                Some(Ok(())) => {}
+                None => return true,
+            }
+            false
+        });
+        farewells.push(added);
     }
 
     /// Errors once the connection this handle aliases has been shut down, naming the topic the
@@ -317,6 +330,43 @@ impl fmt::Debug for ConnState {
 
 /// How long `shutdown` waits for the last commits of the closed subscriptions.
 const FAREWELL_LIMIT: Duration = Duration::from_secs(2);
+
+/// Why a subscription did not start: the transaction its pipeline left behind stays open.
+#[derive(Debug, Error)]
+#[error(
+    "subscription {subscription:?} could not end the transaction its pipeline {pipeline:?} left \
+     behind: {source}"
+)]
+struct TakeoverFailed {
+    subscription: String,
+    pipeline: String,
+    source: KafkaError,
+}
+
+/// The last commit of a subscription that was dropped, and what names it in the log.
+pub(crate) struct Farewell {
+    pub(crate) pipeline: String,
+    pub(crate) topic: String,
+    pub(crate) task: JoinHandle<()>,
+}
+
+impl Farewell {
+    fn say_unconfirmed(&self, reason: &dyn fmt::Display) {
+        say_unconfirmed(&self.pipeline, &self.topic, reason);
+    }
+}
+
+/// Says that nothing saw the last commit of a closed subscription through.
+pub(crate) fn say_unconfirmed(pipeline: &str, topic: &str, reason: &dyn fmt::Display) {
+    warn!(
+        target: "ruststream_rdkafka",
+        pipeline = %pipeline,
+        topic = %topic,
+        reason = %reason,
+        "the last offsets of a closing subscription are not known to be committed; if they are \
+         not, its records are read again after a restart",
+    );
+}
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1175,15 +1225,12 @@ impl ConnectedKafkaBroker {
         };
         publisher::end_left_behind(&self.state, pipeline, deadline)
             .await
-            .map_err(|err| {
-                KafkaError::Subscribe(
-                    format!(
-                        "subscription {:?} could not end the transaction its pipeline \
-                         {pipeline:?} left behind: {err}",
-                        plan.name,
-                    )
-                    .into(),
-                )
+            .map_err(|source| {
+                KafkaError::Subscribe(Box::new(TakeoverFailed {
+                    subscription: plan.name.clone(),
+                    pipeline: pipeline.clone(),
+                    source,
+                }))
             })
     }
 
@@ -1370,7 +1417,8 @@ impl ConnectedBroker for ConnectedKafkaBroker {
     /// subscribers drop.
     ///
     /// Before it closes the connection, it waits at most two seconds for the exactly-once
-    /// subscriptions that were dropped to commit what they settled last.
+    /// subscriptions that were dropped to commit what they settled last. A warning names the
+    /// pipeline and the topic of each one whose commit it did not see through.
     ///
     /// A dead letter of an exactly-once subscription that its worker stopped waiting for, and
     /// that the cluster has not answered by the end of the flush, is logged as lost.
@@ -1394,9 +1442,15 @@ impl ConnectedBroker for ConnectedKafkaBroker {
         // One limit for them all: a commit the cluster does not answer must not hold the
         // shutdown. A commit that outlives it goes on until the connection closes under it.
         let deadline = tokio::time::Instant::now() + FAREWELL_LIMIT;
-        for farewell in farewells {
+        for mut farewell in farewells {
             // A commit that panicked, or one still running, has nothing left to be waited for.
-            let _ = tokio::time::timeout_at(deadline, farewell).await;
+            match tokio::time::timeout_at(deadline, &mut farewell.task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => farewell.say_unconfirmed(&err),
+                Err(_) => farewell.say_unconfirmed(&format_args!(
+                    "no answer within {FAREWELL_LIMIT:?} of the shutdown"
+                )),
+            }
         }
         // Closed before the flush: a publish racing the teardown must not enter a queue nobody
         // will drain afterwards.
@@ -1551,9 +1605,58 @@ impl ConnectedKafkaBroker {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as StdError;
+    use std::iter::successors;
+
+    use rdkafka::error::KafkaError as ClientError;
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::types::{RDKafkaApiKey, RDKafkaErrorCode, RDKafkaRespErr};
     use ruststream::{OutgoingMessage, Publisher as _};
 
     use super::*;
+    #[cfg(feature = "testing")]
+    use crate::eos::capture::capture;
+
+    /// A last commit that panicked is said when the next one is registered, and otherwise at
+    /// shutdown; one that finished says nothing.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_panicked_farewell_is_said() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let farewell = |topic: &str, panics: bool| Farewell {
+            pipeline: "orders".to_owned(),
+            topic: topic.to_owned(),
+            task: task::spawn(async move { assert!(!panics, "the commit broke") }),
+        };
+        let said = || {
+            let mut lines = log.of("WARN");
+            lines.retain(|line| line.contains("not known to be committed"));
+            lines
+        };
+
+        broker.state().add_farewell(farewell("early", true));
+        task::yield_now().await;
+        broker.state().add_farewell(farewell("done", false));
+        let early = said();
+        assert!(
+            matches!(&early[..], [line]
+                if line.contains("topic=early") && line.contains("the commit broke")),
+            "{early:?}"
+        );
+        broker.state().add_farewell(farewell("late", true));
+        broker.shutdown().await.expect("shutdown");
+
+        let lines = said();
+        assert!(
+            matches!(&lines[..], [_, line]
+                if line.contains("topic=late") && line.contains("pipeline=orders")),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn only_the_default_limit_of_an_exactly_once_start_grows_with_the_transaction_time() {
@@ -1637,5 +1740,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, KafkaError::InvalidOptions(_)));
+    }
+
+    /// A subscription that cannot end the transaction its pipeline left behind keeps the
+    /// client's error among its sources.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_takeover_keeps_the_clients_error() {
+        let cluster = MockCluster::new(1).expect("mock cluster");
+        let broker = KafkaBroker::new([cluster.bootstrap_servers()])
+            .connect()
+            .await
+            .expect("connect");
+        cluster.request_errors(
+            RDKafkaApiKey::InitProducerId,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED],
+        );
+
+        let err = KafkaTopic::new("taken")
+            .group("readers")
+            .commit(Commit::Transactional("orders".to_owned()))
+            .subscribe(&broker)
+            .await
+            .map(drop)
+            .expect_err("the takeover is refused");
+
+        let text = err.to_string();
+        assert!(
+            text.starts_with(
+                "kafka subscribe error: subscription \"taken\" could not end the transaction its \
+                 pipeline \"orders\" left behind: kafka publish error: "
+            ),
+            "{text}"
+        );
+        let client = successors(Some(&err as &(dyn StdError + 'static)), |&err| err.source())
+            .find_map(|err| err.downcast_ref::<ClientError>())
+            .expect("the client's error is a source");
+        assert_eq!(
+            client.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::TransactionalIdAuthorizationFailed),
+            "{client}"
+        );
     }
 }

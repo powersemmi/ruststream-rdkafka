@@ -8,6 +8,7 @@
 // A plain build compiles the service; the tests that use it exist only in the test build.
 #![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
+use std::fmt::Display;
 use std::time::Duration;
 
 use ruststream_rdkafka::prelude::*;
@@ -38,13 +39,18 @@ async fn ship(
     order: &Order,
     Out(shipments): Out<impl TransactionalPublisher, Shipments>,
 ) -> HandlerOutcome {
-    if shipments.begin_transaction().await.is_err() {
+    let failed = |step: &str, err: &dyn Display| {
+        tracing::warn!(subscription = "orders", order.id, error = %err, "{step}");
+    };
+    if let Err(err) = shipments.begin_transaction().await {
+        failed("transaction not begun", &err);
         return HandlerOutcome::retry();
     }
     for item in &order.items {
         if item.is_empty() {
             // The shipments already sent belong to the transaction, so the abort discards them.
-            if shipments.abort().await.is_err() {
+            if let Err(err) = shipments.abort().await {
+                failed("transaction not aborted", &err);
                 return HandlerOutcome::retry();
             }
             tracing::warn!(
@@ -57,12 +63,16 @@ async fn ship(
             order_id: order.id,
             item: item.clone(),
         };
-        if shipments.message(&shipment).publish().await.is_err() {
-            shipments.abort().await.ok();
+        if let Err(err) = shipments.message(&shipment).publish().await {
+            failed("shipment not published", &err);
+            if let Err(err) = shipments.abort().await {
+                failed("transaction not aborted", &err);
+            }
             return HandlerOutcome::retry();
         }
     }
-    if shipments.commit().await.is_err() {
+    if let Err(err) = shipments.commit().await {
+        failed("transaction not committed", &err);
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()

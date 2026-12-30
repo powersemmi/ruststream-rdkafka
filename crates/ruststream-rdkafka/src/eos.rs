@@ -11,7 +11,7 @@
 
 pub(crate) mod acked;
 #[cfg(test)]
-mod capture;
+pub(crate) mod capture;
 pub(crate) mod letter;
 mod options;
 mod outage;
@@ -46,7 +46,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tracing::{debug, error, warn};
 
 pub use self::options::{EosOptions, EosPublishSteps};
-use crate::broker::{ConnState, ConnectedKafkaBroker};
+use crate::broker::{ConnState, ConnectedKafkaBroker, Farewell, say_unconfirmed};
 use crate::context::KafkaBatchContext;
 use crate::context::keys::Position;
 use crate::error::KafkaError;
@@ -2339,7 +2339,8 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
         return;
     }
     let pipeline = Arc::clone(&inner);
-    let farewell = state.runtime().spawn(async move {
+    let closing = topic.to_owned();
+    let task = state.runtime().spawn(async move {
         // A window that commits takes these positions along, and another publish may take the
         // pipeline each time it is free.
         while source.tracker.has_uncommitted() {
@@ -2367,13 +2368,22 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
             pipeline.interrupted.notify_one();
             // A window waiting for a delivery nobody will settle now is left to its deadline.
             if stuck {
+                say_unconfirmed(
+                    &pipeline.id,
+                    &closing,
+                    &"its window waits for a delivery that will not be settled",
+                );
                 return;
             }
             phase_changed.await;
         }
         drop(source);
     });
-    state.add_farewell(farewell);
+    state.add_farewell(Farewell {
+        pipeline: inner.id.clone(),
+        topic: topic.to_owned(),
+        task,
+    });
 }
 
 /// The per-window task: sleeps out the commit interval, closes admission, waits for the
@@ -3151,6 +3161,8 @@ mod tests {
     use tokio::time::sleep;
     use tokio::time::timeout;
 
+    #[cfg(feature = "testing")]
+    use super::capture::Log;
     use super::capture::capture;
     use super::letter::Turns;
     use super::*;
@@ -5081,6 +5093,137 @@ mod tests {
         sleep(Duration::from_secs(10)).await;
         assert_eq!(cluster.committed("dropped", "in", 0), Some(1));
         assert_eq!(cluster.published("out").len(), 1);
+    }
+
+    /// Every line that says a closed subscription's last offsets may be read again.
+    #[cfg(feature = "testing")]
+    fn unconfirmed(log: &Log) -> Vec<String> {
+        let mut lines = log.of("WARN");
+        lines.retain(|line| line.contains("not known to be committed"));
+        lines
+    }
+
+    /// Two subscriptions of one pipeline, each with a result in the open window. The second
+    /// never settles, so the window cannot commit what the first settled before it closed.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_says_which_last_offsets_were_not_committed_in_time() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish an input");
+        let pipeline = KafkaEosPublish::new("late")
+            .commit_interval(Duration::from_millis(100))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut closed = reading(&broker, "closed", "late").await;
+        let mut held = reading(&broker, "held", "late").await;
+        let settled = read(&mut closed, 1).await.remove(0);
+        let unsettled = read(&mut held, 1).await.remove(0);
+        for delivery in [&settled, &unsettled] {
+            publish_for(&pipeline, delivery.record_position())
+                .await
+                .expect("publish the result");
+        }
+        settled.ack().await.expect("settle");
+        drop(closed);
+        broker.shutdown().await.expect("shutdown");
+
+        let lines = unconfirmed(&log);
+        assert!(
+            matches!(&lines[..], [line]
+                if line.contains("pipeline=late") && line.contains("topic=in")),
+            "{lines:?}"
+        );
+    }
+
+    /// The subscription's own delivery is never settled: nobody waits for its last offsets, so
+    /// the farewell says so at once.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_left_to_the_window_is_said() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        let cluster = broker.state().in_process().expect("in process");
+        cluster.create_partitioned("in", 2);
+        let pipeline = KafkaEosPublish::new("left")
+            .commit_interval(Duration::from_millis(100))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        for partition in 0..2 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(
+                    OutgoingMessage::new("in", b"input"),
+                    Some(&KafkaOptions::default().partition(partition)),
+                )
+                .await
+                .expect("publish an input");
+        }
+        let mut subscriber = reading(&broker, "left", "left").await;
+        let mut deliveries = read(&mut subscriber, 2).await;
+        deliveries.sort_by_key(KafkaMessage::partition);
+        let [settled, unsettled] = <[_; 2]>::try_from(deliveries).expect("two");
+        for delivery in [&settled, &unsettled] {
+            publish_for(&pipeline, delivery.record_position())
+                .await
+                .expect("publish the result");
+        }
+        settled.ack().await.expect("settle");
+        drop(subscriber);
+        sleep(Duration::from_millis(10)).await;
+
+        let lines = unconfirmed(&log);
+        assert!(
+            matches!(&lines[..], [line]
+                if line.contains("pipeline=left") && line.contains("topic=in")),
+            "{lines:?}"
+        );
+        drop(unsettled);
+    }
+
+    /// The window commits what the closed subscription settled before the shutdown's limit.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_committed_in_time_says_nothing() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish an input");
+        let pipeline = KafkaEosPublish::new("timely")
+            .commit_interval(Duration::from_secs(10))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut subscriber = reading(&broker, "timely", "timely").await;
+        let delivery = read(&mut subscriber, 1).await.remove(0);
+        publish_for(&pipeline, delivery.record_position())
+            .await
+            .expect("publish the result");
+        delivery.ack().await.expect("settle");
+        drop(subscriber);
+        let cluster = broker.state().in_process().expect("in process").clone();
+        broker.shutdown().await.expect("shutdown");
+
+        assert_eq!(cluster.committed("timely", "in", 0), Some(1));
+        assert_eq!(log.of("WARN"), [""; 0]);
     }
 
     /// A window that holds a record behind the refused one could never commit: it aborts at

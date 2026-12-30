@@ -9,6 +9,8 @@
 // A plain build compiles the service; the tests that use it exist only in the test build.
 #![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
+use std::fmt::Display;
+
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -37,10 +39,18 @@ async fn bill(
     Ctx(partition): Ctx<Partition>,
     Out(lanes): Out<impl PartitionLanes>,
 ) -> HandlerOutcome {
-    let Ok(lane) = lanes.for_partition(partition).await else {
-        return HandlerOutcome::retry();
+    let failed = |step: &str, err: &dyn Display| {
+        tracing::warn!(subscription = "invoice-batches", invoice.id, error = %err, "{step}");
     };
-    if lane.begin_transaction().await.is_err() {
+    let lane = match lanes.for_partition(partition).await {
+        Ok(lane) => lane,
+        Err(err) => {
+            failed("no publisher for the partition", &err);
+            return HandlerOutcome::retry();
+        }
+    };
+    if let Err(err) = lane.begin_transaction().await {
+        failed("transaction not begun", &err);
         return HandlerOutcome::retry();
     }
     for &amount in &invoice.amounts {
@@ -48,12 +58,16 @@ async fn bill(
             invoice_id: invoice.id,
             amount,
         };
-        if lane.message(&entry).publish().await.is_err() {
-            lane.abort().await.ok();
+        if let Err(err) = lane.message(&entry).publish().await {
+            failed("invoice line not published", &err);
+            if let Err(err) = lane.abort().await {
+                failed("transaction not aborted", &err);
+            }
             return HandlerOutcome::retry();
         }
     }
-    if lane.commit().await.is_err() {
+    if let Err(err) = lane.commit().await {
+        failed("transaction not committed", &err);
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()

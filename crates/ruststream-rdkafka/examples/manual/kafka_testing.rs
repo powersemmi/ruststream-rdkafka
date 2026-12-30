@@ -7,6 +7,7 @@
 //! cargo test --example manual_kafka_testing --features testing
 //! ```
 
+use std::fmt::Display;
 use std::future::{Future, ready};
 use std::process::ExitCode;
 
@@ -107,8 +108,12 @@ where
         outs: &Outs<(Entry,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
+        let failed = |step: &str, err: &dyn Display| {
+            tracing::warn!(subscription = "refunds", order_id = order.order_id, error = %err, "{step}");
+        };
         let lines = outs.get(Lines);
-        if lines.begin_transaction().await.is_err() {
+        if let Err(err) = lines.begin_transaction().await {
+            failed("transaction not begun", &err);
             return Err(HandlerOutcome::retry());
         }
         for line in 0..order.lines {
@@ -116,17 +121,21 @@ where
                 order_id: order.order_id,
                 line,
             };
-            if lines.message(&entry).publish().await.is_err() {
-                lines.abort().await.ok();
+            if let Err(err) = lines.message(&entry).publish().await {
+                failed("refund line not published", &err);
+                if let Err(err) = lines.abort().await {
+                    failed("transaction not aborted", &err);
+                }
                 return Err(HandlerOutcome::retry());
             }
         }
-        let settled = if order.settle {
-            lines.commit().await
+        let (step, settled) = if order.settle {
+            ("transaction not committed", lines.commit().await)
         } else {
-            lines.abort().await
+            ("transaction not aborted", lines.abort().await)
         };
-        if settled.is_err() {
+        if let Err(err) = settled {
+            failed(step, &err);
             return Err(HandlerOutcome::retry());
         }
         Ok(())
