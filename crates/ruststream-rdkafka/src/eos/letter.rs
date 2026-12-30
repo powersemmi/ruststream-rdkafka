@@ -413,11 +413,11 @@ fn watch(letters: &Mutex<Letters>, id: u64, cx: &mut Context<'_>) -> Poll<()> {
 }
 
 /// Publishes a dead letter: once where the refusal is lasting, else up to three times. A try holds
-/// the letter's [`Turn`] from before it is queued until it is answered, alone where the refusal
-/// before it was one a whole batch can get. A pause holds nothing, and neither does a try no
-/// longer waited for. `queue` makes one try as far as the client's queue and yields the wait for
-/// the cluster's answer. `closed` resolves when the broker closes, and ends the pauses and the
-/// waits for a turn. Nothing else brings the record back, so a letter given up is reported lost.
+/// the letter's [`Turn`] from before it is queued until it is answered, alone once a try before it
+/// got a refusal a whole batch can get. A pause holds nothing, and neither does a try no longer
+/// waited for. `queue` makes one try as far as the client's queue and yields the wait for the
+/// cluster's answer. `closed` resolves when the broker closes, and ends the pauses and the waits
+/// for a turn. Nothing else brings the record back, so a letter given up is reported lost.
 ///
 /// The worker is held until then, and no later than the letter's deadline: the letters of one
 /// subscription hold it for at most half of `max.poll.interval.ms` between two hand-outs of its
@@ -492,7 +492,8 @@ where
             return Ok(());
         };
         let pause = if lasting(&error) { None } else { pauses.next() };
-        alone = refuses_a_batch(&error);
+        // For good: a later refusal of another kind leaves the last try as open to a neighbour.
+        alone |= refuses_a_batch(&error);
         let refusal = way.refusal.insert(error);
         let Some(pause) = pause else { break };
         let resume = Instant::now() + pause;
@@ -727,6 +728,25 @@ mod tests {
             assert!(left.is_ok(), "{code:?}");
             assert_eq!(tried, [Duration::ZERO, second], "{code:?}");
         }
+    }
+
+    /// The refusal in between says nothing of the batch, and the last try is the one the letter
+    /// cannot lose to a neighbour.
+    #[tokio::test(start_paused = true)]
+    async fn a_letter_refused_with_its_batch_stays_alone_after_another_refusal() {
+        let letter = letter();
+        let mut alone = Vec::new();
+        let left = send(&letter, "dead", pending(), &followed(), || {
+            alone.push(letter.turn.try_read().is_err());
+            queued(ready(match alone.len() {
+                1 => Err(refusal(RDKafkaErrorCode::InvalidRecord)),
+                2 => Err(refusal(RDKafkaErrorCode::RequestTimedOut)),
+                _ => Ok(()),
+            }))
+        })
+        .await;
+        assert!(left.is_ok());
+        assert_eq!(alone, [false, true, true]);
     }
 
     #[tokio::test(start_paused = true)]
