@@ -23,6 +23,7 @@ use futures::{Stream, StreamExt};
 use rdkafka::admin::AdminClient;
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer as _};
+use rdkafka::error::{KafkaError as ClientError, RDKafkaErrorCode};
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{
     App, AppInfo, ContextKind, Ctx, DefaultSlot, HandlerOutcome, Out, Outgoing as OutgoingRecord,
@@ -32,22 +33,22 @@ use ruststream::runtime::{
 use ruststream::subscriber;
 use ruststream::{
     AckError, BatchStream, Broker, ConnectedBroker, FromRef, HeaderMap, IncomingMessage, Outgoing,
-    OutgoingMessage, Positioned, PublishPolicy, Publisher, Seekable, Seeker, Serialized, Settle,
-    StartAt, Subscriber, TransactionalPublisher, nonzero,
+    OutgoingMessage, Positioned, PublishMessageError, PublishPolicy, Publisher, Seekable, Seeker,
+    Serialized, Settle, StartAt, Subscriber, TransactionalPublisher, nonzero,
 };
 use ruststream_rdkafka::context::{KafkaContext, keys};
 use ruststream_rdkafka::{
     Assignment, Commit, ConnectedKafkaBroker, EosPipeline, EosPublishSteps as _, EosReplies,
     KafkaBroker, KafkaEosPublish, KafkaError, KafkaMessage, KafkaOptions, KafkaPartitions,
-    KafkaPosition, KafkaPublish, KafkaTopic, KafkaTopics, LaneKey, PARTITION_KEY_HEADER,
-    PartitionLanes, RecordPosition, RoundRobin, StartOffset, ToSourceTopic,
+    KafkaPosition, KafkaPublish, KafkaTopic, KafkaTopics, KafkaTransactionalPublisher, LaneKey,
+    PARTITION_KEY_HEADER, PartitionLanes, RecordPosition, RoundRobin, StartOffset, ToSourceTopic,
 };
 use serde::Deserialize;
 use tokio::sync::Notify;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-use crate::live::{self, create_topic};
+use crate::live::{self, create_topic, create_topic_with};
 
 fn kafka_url() -> Option<String> {
     live::url("KAFKA_TEST_URL")
@@ -316,6 +317,166 @@ async fn the_record_size_limit_counts_framing_and_headers() {
             "a {payload}-byte payload with a 64-byte header: {sent:?}",
         );
     }
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// The topic limit the refused-record tests set, and a record over it.
+const REFUSING_LIMIT: (&str, &str) = ("max.message.bytes", "20000");
+static OVER_THE_LIMIT: [u8; 50_000] = [0; 50_000];
+
+/// The client's code behind a failed publish.
+fn publish_code(err: &KafkaError) -> Option<RDKafkaErrorCode> {
+    let KafkaError::Publish(source) = err else {
+        return None;
+    };
+    source
+        .downcast_ref::<ClientError>()
+        .and_then(ClientError::rdkafka_error_code)
+}
+
+async fn transactional_publisher(broker: &ConnectedKafkaBroker) -> KafkaTransactionalPublisher {
+    KafkaPublish::default()
+        .transactional_id(unique("refused-txn"))
+        .pair(broker)
+        .await
+        .expect("pair the transactional publisher")
+}
+
+/// Begins a transaction and publishes `payload` into it, answering as the publish did.
+async fn publish_in_new_transaction(
+    publisher: &KafkaTransactionalPublisher,
+    topic: &str,
+    payload: &[u8],
+) -> Result<(), KafkaError> {
+    publisher.begin_transaction().await.expect("begin");
+    publisher
+        .publish(OutgoingMessage::new(topic, payload), None)
+        .await
+        .map_err(PublishMessageError::into_error)
+}
+
+/// What a `read_committed` reader of `topic` sees, up to a marker written now.
+async fn committed_records(broker: &ConnectedKafkaBroker, topic: &str) -> Vec<Vec<u8>> {
+    publish(broker, topic, b"end").await;
+    let mut subscriber = broker
+        .subscribe_with(tracked(topic, &unique("refused-reader")))
+        .await
+        .expect("subscribe");
+    let mut stream = Box::pin(subscriber.stream());
+    let mut seen = Vec::new();
+    while seen.last().is_none_or(|last| last != b"end") {
+        let msg = next_message(&mut stream).await;
+        seen.push(msg.payload().to_vec());
+        msg.ack().await.expect("ack");
+    }
+    seen
+}
+
+/// A record the cluster refused costs the next transaction of the same publisher too, whether the
+/// service looks at the publish or only at the commit. The one after it goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_transaction_after_a_refused_record_fails_once() {
+    let Some(url) = kafka_url() else { return };
+    let topic = unique("refused-record");
+    create_topic_with(&url, &topic, 1, &[REFUSING_LIMIT]).await;
+    let broker = connected_broker(&url).await;
+
+    let publisher = transactional_publisher(&broker).await;
+    let refused = publish_in_new_transaction(&publisher, &topic, &OVER_THE_LIMIT)
+        .await
+        .expect_err("the topic refuses the record");
+    assert_eq!(
+        publish_code(&refused),
+        Some(RDKafkaErrorCode::MessageSizeTooLarge),
+        "{refused:?}",
+    );
+    publisher.abort().await.expect("abort the refused record");
+
+    let next = publish_in_new_transaction(&publisher, &topic, b"second")
+        .await
+        .expect_err("the next transaction fails once");
+    assert_eq!(
+        publish_code(&next),
+        Some(RDKafkaErrorCode::PurgeQueue),
+        "{next:?}",
+    );
+    publisher.abort().await.expect("abort the failed one");
+
+    publish_in_new_transaction(&publisher, &topic, b"third")
+        .await
+        .expect("publish of the one after");
+    publisher.commit().await.expect("commit of the one after");
+
+    // The same, with the commit sent before the publish's answer is looked at.
+    let publisher = transactional_publisher(&broker).await;
+    publish_in_new_transaction(&publisher, &topic, &OVER_THE_LIMIT)
+        .await
+        .expect_err("the topic refuses the record");
+    publisher.abort().await.expect("abort the refused record");
+
+    publisher.begin_transaction().await.expect("begin");
+    let (sent, committed) = futures::join!(
+        publisher.publish(OutgoingMessage::new(&topic, b"unlooked".as_slice()), None),
+        publisher.commit(),
+    );
+    sent.expect_err("the publish reports the failure");
+    let committed = committed.expect_err("the commit reports the failure too");
+    assert!(
+        committed.to_string().contains("skipped sequence numbers"),
+        "{committed:?}",
+    );
+
+    publish_in_new_transaction(&publisher, &topic, b"after")
+        .await
+        .expect("publish after the failed commit");
+    publisher
+        .commit()
+        .await
+        .expect("commit after the failed one");
+
+    assert_eq!(
+        committed_records(&broker, &topic).await,
+        [b"third".as_slice(), b"after", b"end"],
+    );
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// With `message.max.bytes` 100 bytes below the topic's limit the client refuses the record before
+/// it is sent, so the next transaction has nothing to fail for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_the_client_refuses_spares_the_next_transaction() {
+    let Some(url) = kafka_url() else { return };
+    let topic = unique("refused-by-client");
+    create_topic_with(&url, &topic, 1, &[REFUSING_LIMIT]).await;
+    let broker = KafkaBroker::new([url.clone()])
+        .producer_config("message.max.bytes", "19900")
+        .connect()
+        .await
+        .expect("connect");
+
+    let publisher = transactional_publisher(&broker).await;
+    let refused = publish_in_new_transaction(&publisher, &topic, &OVER_THE_LIMIT)
+        .await
+        .expect_err("the client refuses the record");
+    assert_eq!(
+        publish_code(&refused),
+        Some(RDKafkaErrorCode::MessageSizeTooLarge),
+        "{refused:?}",
+    );
+    publisher.abort().await.expect("abort the refused record");
+
+    publish_in_new_transaction(&publisher, &topic, b"next")
+        .await
+        .expect("publish of the next transaction");
+    publisher
+        .commit()
+        .await
+        .expect("commit of the next transaction");
+
+    assert_eq!(
+        committed_records(&broker, &topic).await,
+        [b"next".as_slice(), b"end"],
+    );
     broker.shutdown().await.expect("shutdown");
 }
 
