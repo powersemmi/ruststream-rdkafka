@@ -47,9 +47,11 @@ mod client;
 mod frame;
 mod name;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +60,7 @@ pub use client::{HttpRegistryClient, RegistryClient};
 pub use frame::RecordFrame;
 pub(crate) use frame::SchemaNames;
 
+use bytes::BufMut;
 use client::{Auth, HttpConfig};
 pub(crate) use name::serde_name;
 use ruststream::codec::{Codec, CodecError};
@@ -160,10 +163,25 @@ impl SubjectStrategy {
     /// The value subject for `topic` and `record` under this strategy.
     #[must_use]
     pub fn subject(self, topic: &str, record: &str) -> String {
+        let mut name = String::with_capacity(topic.len() + record.len() + "-value".len());
+        // Writing into a `String` cannot fail.
+        let _ = self.write_subject(&mut name, topic, record);
+        name
+    }
+
+    /// The naming rule itself, for a name written wherever the caller has room for it.
+    fn write_subject(self, out: &mut impl fmt::Write, topic: &str, record: &str) -> fmt::Result {
         match self {
-            Self::TopicName => format!("{topic}-value"),
-            Self::RecordName => record.to_owned(),
-            Self::TopicRecordName => format!("{topic}-{record}"),
+            Self::TopicName => {
+                out.write_str(topic)?;
+                out.write_str("-value")
+            }
+            Self::RecordName => out.write_str(record),
+            Self::TopicRecordName => {
+                out.write_str(topic)?;
+                out.write_char('-')?;
+                out.write_str(record)
+            }
         }
     }
 }
@@ -804,23 +822,27 @@ fn incoming_datum_to_json(
     }
 }
 
-/// Converts an outgoing plain-JSON payload to the wire datum for the subject's schema
+/// Appends to `frame` the wire datum of an outgoing plain-JSON payload, in the subject's schema
 /// flavor. The `avro` and `protobuf` features extend the match; without them those flavors
 /// error.
-fn outgoing_json_to_datum(
+fn write_datum(
     registry: &SchemaRegistry,
     schema: &RegisteredSchema,
     message: Option<&str>,
     payload: &[u8],
-) -> Result<Vec<u8>, KafkaError> {
+    frame: &mut BytesMut,
+) -> Result<(), KafkaError> {
     let _ = (registry, message);
     match schema.schema_type {
-        SchemaType::Json => Ok(payload.to_vec()),
+        SchemaType::Json => {
+            frame.extend_from_slice(payload);
+            Ok(())
+        }
         #[cfg(feature = "avro")]
-        SchemaType::Avro => crate::avro::json_to_avro(registry, schema, payload),
+        SchemaType::Avro => crate::avro::json_to_avro(registry, schema, payload, frame),
         #[cfg(feature = "protobuf")]
         SchemaType::Protobuf => {
-            crate::protobuf::json_to_protobuf(registry, schema, message, payload)
+            crate::protobuf::json_to_protobuf(registry, schema, message, payload, frame)
         }
         #[allow(unreachable_patterns)] // the disabled-format arms
         other => Err(KafkaError::InvalidOptions(format!(
@@ -1394,6 +1416,49 @@ impl<C: Codec> Codec for SchemaFramed<C> {
     }
 }
 
+/// The longest subject named without allocating: a topic name holds at most 249 bytes, so
+/// `{topic}-value` always fits.
+const SUBJECT_ON_STACK: usize = 255;
+
+/// A topic's subject: the pin that names it, or the strategy's name, on the stack while it fits.
+// The large variant is the point: boxing the name would allocate it on every publish.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Subject<'a> {
+    Pinned(&'a str),
+    Short(heapless::String<SUBJECT_ON_STACK>),
+    Long(String),
+}
+
+impl Deref for Subject<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Pinned(subject) => subject,
+            Self::Short(subject) => subject,
+            Self::Long(subject) => subject,
+        }
+    }
+}
+
+/// The largest publish whose storage a thread keeps, about the largest record a Kafka cluster
+/// takes unless it is told otherwise. One above it allocates each time, next to copying more
+/// than a megabyte.
+const FRAMES_KEPT: usize = 1024 * 1024;
+
+thread_local! {
+    /// The storage `SchemaFrame` writes its frames into. A publish only lends the layer its
+    /// payload, so a frame needs storage of the layer's own: each one is split off this buffer
+    /// and moved into the message, and the room comes back once the message is dropped. So
+    /// publishes one after another reuse it, while frames alive together take a new block
+    /// whenever the room left is too small.
+    ///
+    /// A publish whose payload or frame is over [`FRAMES_KEPT`] takes the storage with it. What a
+    /// thread keeps stays under four times that limit: `BytesMut` doubles a block that an Avro or
+    /// Protobuf encoder outgrows.
+    static FRAMES: RefCell<BytesMut> = RefCell::new(BytesMut::new());
+}
+
 /// The topic-to-subject half a publish-side framing layer needs: the naming strategy, the
 /// per-topic pins, and the memory of which subjects the registry does not hold.
 ///
@@ -1443,11 +1508,15 @@ impl SubjectMap {
     }
 
     /// The subject `topic` publishes under.
-    pub(crate) fn subject_for(&self, topic: &str) -> String {
-        self.pins
-            .get(topic)
-            .cloned()
-            .unwrap_or_else(|| self.strategy.subject(topic, ""))
+    pub(crate) fn subject_for(&self, topic: &str) -> Subject<'_> {
+        if let Some(pin) = self.pins.get(topic) {
+            return Subject::Pinned(pin);
+        }
+        let mut name = heapless::String::new();
+        if self.strategy.write_subject(&mut name, topic, "").is_ok() {
+            return Subject::Short(name);
+        }
+        Subject::Long(self.strategy.subject(topic, ""))
     }
 
     /// The schema `topic` publishes under, or `None` when the registry has no such subject.
@@ -1464,13 +1533,18 @@ impl SubjectMap {
         &self,
         topic: &str,
     ) -> Result<Option<Arc<RegisteredSchema>>, KafkaError> {
-        let subject = self.subject_for(topic);
-        if let Some(schema) = self.registry.cached_subject(&subject) {
-            return Ok(Some(schema));
-        }
-        if self.is_skipped(&subject) {
-            return Ok(None);
-        }
+        // Only the first question about a subject reaches the registry, so only that path owns
+        // the name; the answered ones end here, with the name still where it was written.
+        let subject = {
+            let subject = self.subject_for(topic);
+            if let Some(schema) = self.registry.cached_subject(&subject) {
+                return Ok(Some(schema));
+            }
+            if self.is_skipped(&subject) {
+                return Ok(None);
+            }
+            subject.to_owned()
+        };
         let Some(schema) = self.registry.latest(&subject).await? else {
             self.skip(topic, &subject);
             return Ok(None);
@@ -1612,19 +1686,30 @@ impl SchemaFrame {
         self
     }
 
-    /// Frames `out`'s payload in place when its topic's subject is registered.
+    /// Replaces `out`'s payload with its frame when the topic's subject is registered. On an
+    /// error `out` is untouched.
     async fn frame(&self, out: &mut Outgoing<'_>) -> Result<(), KafkaError> {
-        let topic = out.name().to_owned();
-        let Some(schema) = self.subjects.schema_for(&topic).await? else {
+        let Some(schema) = self.subjects.schema_for(out.name()).await? else {
             return Ok(());
         };
-        let message = self.messages.get(&topic).map(String::as_str);
-        let datum =
-            outgoing_json_to_datum(self.subjects.registry(), &schema, message, out.payload())?;
-        let framed = encode_envelope(schema.id, &datum);
-        let payload = out.payload_mut();
-        payload.clear();
-        payload.extend_from_slice(&framed);
+        let message = self.messages.get(out.name()).map(String::as_str);
+        let frame = FRAMES.with_borrow_mut(|frames| {
+            // A frame that failed half way, by an error or a panic, left its bytes behind.
+            frames.clear();
+            let payload = out.payload();
+            let room = ENVELOPE_LEN + payload.len();
+            frames.reserve(room);
+            write_envelope(frames, schema.id);
+            let written = write_datum(self.subjects.registry(), &schema, message, payload, frames);
+            // The room is taken for the payload, and the encoder may grow past it.
+            let oversized = room.max(frames.len()) > FRAMES_KEPT;
+            let frame = written.map(|()| frames.split());
+            if oversized {
+                *frames = BytesMut::new();
+            }
+            frame
+        })?;
+        out.set_payload(frame);
         Ok(())
     }
 }
@@ -1663,11 +1748,18 @@ pub fn parse_envelope(payload: &[u8]) -> Option<(u32, &[u8])> {
 /// Frames `datum` with the Confluent wire format for `schema_id`.
 #[must_use]
 pub fn encode_envelope(schema_id: u32, datum: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(1 + 4 + datum.len());
-    framed.push(WIRE_MAGIC);
-    framed.extend_from_slice(&schema_id.to_be_bytes());
+    let mut framed = Vec::with_capacity(ENVELOPE_LEN + datum.len());
+    write_envelope(&mut framed, schema_id);
     framed.extend_from_slice(datum);
     framed
+}
+
+/// The magic byte and the schema id.
+const ENVELOPE_LEN: usize = 1 + 4;
+
+fn write_envelope(out: &mut impl BufMut, schema_id: u32) {
+    out.put_u8(WIRE_MAGIC);
+    out.put_u32(schema_id);
 }
 
 #[cfg(test)]
@@ -1848,5 +1940,128 @@ mod tests {
             SubjectStrategy::TopicRecordName.subject("orders", "com.acme.Order"),
             "orders-com.acme.Order"
         );
+    }
+
+    /// A registry answering `subject` with one schema of `kind`.
+    async fn holding(subject: &str, kind: &str, schema: &str) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/subjects/{subject}/versions/latest")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 5,
+                "version": 1,
+                "schema": schema,
+                "schemaType": kind,
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A payload the subject's schema refuses leaves the message as it was and fails the
+    /// publish, and nothing of the attempt reaches the next frame on the thread.
+    #[cfg(any(feature = "avro", feature = "protobuf"))]
+    async fn refuses_and_frames_the_next(kind: &str, schema: &str, unfit: &str) {
+        let server = holding("orders-value", kind, schema).await;
+        let frame = SchemaFrame::new(SchemaRegistry::new(server.uri()));
+        let good = br#"{"id":1,"price":"a"}"#;
+        let mut first = Outgoing::new("orders", good.as_slice());
+        frame.frame(&mut first).await.expect("fits");
+
+        let mut refused = Outgoing::new("orders", unfit.as_bytes());
+        frame.frame(&mut refused).await.expect_err("does not fit");
+        assert_eq!(refused.payload(), unfit.as_bytes());
+
+        let mut next = Outgoing::new("orders", good.as_slice());
+        frame.frame(&mut next).await.expect("fits");
+        assert_eq!(next.payload(), first.payload());
+    }
+
+    #[cfg(feature = "avro")]
+    #[tokio::test]
+    async fn a_payload_unfit_for_the_avro_schema_is_left_alone() {
+        refuses_and_frames_the_next(
+            "AVRO",
+            r#"{"type":"record","name":"Order","fields":[
+                {"name":"id","type":"long"},{"name":"price","type":"string"}]}"#,
+            r#"{"id":"not-a-number","price":"a"}"#,
+        )
+        .await;
+    }
+
+    /// A decimal given as a string is measured only as it is written, after the fields before it.
+    #[cfg(feature = "avro")]
+    #[tokio::test]
+    async fn an_avro_encoder_failing_half_way_leaves_nothing_behind() {
+        let schema = r#"{"type":"record","name":"Order","fields":[
+            {"name":"id","type":"long"},
+            {"name":"price","type":{"type":"fixed","name":"Price","size":2,
+                "logicalType":"decimal","precision":4}}]}"#;
+        let unfit = r#"{"id":1,"price":"abc"}"#;
+        let registry = SchemaRegistry::new("http://unused");
+        let registered = RegisteredSchema::new(5, SchemaType::Avro, schema);
+        let mut written = BytesMut::new();
+        crate::avro::json_to_avro(&registry, &registered, unfit.as_bytes(), &mut written)
+            .expect_err("three bytes do not fit two");
+        assert!(!written.is_empty(), "the encoder had begun to write");
+
+        refuses_and_frames_the_next("AVRO", schema, unfit).await;
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[tokio::test]
+    async fn a_payload_unfit_for_the_protobuf_schema_is_left_alone() {
+        refuses_and_frames_the_next(
+            "PROTOBUF",
+            r#"syntax = "proto3"; message Order { int64 id = 1; string price = 2; }"#,
+            r#"{"id":1,"price":7}"#,
+        )
+        .await;
+    }
+
+    /// Kafka itself holds a topic name to 249 bytes, so the names beyond the room on the stack
+    /// are reachable only here.
+    #[tokio::test]
+    async fn a_topic_of_any_length_publishes_under_its_subject() {
+        for length in [249, 250, 300] {
+            let topic = "t".repeat(length);
+            let server = holding(&format!("{topic}-value"), "JSON", "{}").await;
+            let frame = SchemaFrame::new(SchemaRegistry::new(server.uri()));
+            let mut out = Outgoing::new(topic.as_str(), b"{}".as_slice());
+
+            frame.frame(&mut out).await.expect("frame");
+
+            assert_eq!(out.payload(), encode_envelope(5, b"{}"), "{length}");
+        }
+    }
+
+    #[cfg(feature = "avro")]
+    #[tokio::test]
+    async fn an_encoder_that_grows_past_the_limit_leaves_no_storage() {
+        // The default makes a datum far larger than the payload, so the room grows while the
+        // encoder writes, whether it ends well or fails.
+        let note = "n".repeat(FRAMES_KEPT);
+        let schema = format!(
+            r#"{{"type":"record","name":"Order","fields":[
+                {{"name":"id","type":"long"}},
+                {{"name":"note","type":"string","default":"{note}"}},
+                {{"name":"price","type":{{"type":"fixed","name":"Price","size":2,
+                    "logicalType":"decimal","precision":4}},"default":"ab"}}]}}"#
+        );
+        let server = holding("grown-value", "AVRO", &schema).await;
+        let frame = SchemaFrame::new(SchemaRegistry::new(server.uri()));
+        for (payload, fits) in [(r#"{"id":1}"#, true), (r#"{"id":1,"price":"abc"}"#, false)] {
+            let mut out = Outgoing::new("grown", payload.as_bytes());
+            let framed = frame.frame(&mut out).await;
+            drop(out);
+            assert_eq!(framed.is_ok(), fits, "{payload}: {framed:?}");
+
+            let kept = FRAMES.with_borrow(BytesMut::capacity);
+
+            assert!(kept < FRAMES_KEPT, "{payload}: {kept} bytes are kept");
+        }
     }
 }

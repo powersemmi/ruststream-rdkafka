@@ -2758,6 +2758,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
+ "heapless",
  "pin-project-lite",
  "proptest",
  "prost",

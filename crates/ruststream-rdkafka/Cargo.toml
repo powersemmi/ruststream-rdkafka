@@ -32,6 +32,7 @@ schema-registry = [
     "dep:serde_json",
     "dep:schemars",
     "dep:regex",
+    "dep:heapless",
 ]
 # Avro transcoding for the registry middleware: apache-avro's serde path plus the AvroSchema
 # derive for registering subjects from types.
@@ -91,6 +92,7 @@ prost = { workspace = true, optional = true }
 prost-reflect = { workspace = true, optional = true }
 protox = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
+heapless = { workspace = true, optional = true }
 ruststream-rdkafka-schema-macros = { workspace = true, optional = true }
 uuid = { version = "1", optional = true }
 chrono = { version = "0.4", optional = true, default-features = false }
