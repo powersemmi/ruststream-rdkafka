@@ -26,16 +26,18 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::iter;
 use std::sync::{Arc, Mutex};
 
+use bytes::BufMut;
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::{Outgoing, PublishLayer, PublishNext, PublishPipeline};
 use ruststream::{
-    OutgoingFor, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher,
+    BytesMut, OutgoingFor, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
+    PublishPolicy, Publisher,
 };
 
 use crate::broker::ConnectedKafkaBroker;
@@ -198,7 +200,7 @@ impl ProtobufFraming {
 
     /// The subject `topic` publishes under, for a diagnostic that has to name it.
     pub(crate) fn subject_for(&self, topic: &str) -> String {
-        self.subjects.subject_for(topic)
+        self.subjects.subject_for(topic).to_owned()
     }
 
     /// Frames `payload` for `topic`, or says why there was nothing to frame.
@@ -260,13 +262,14 @@ impl ProtobufFraming {
                     ))
                 })?,
         };
-        let indexes = message_indexes(&descriptor).ok_or_else(|| {
+        let mut indexes = BytesMut::new();
+        write_message_indexes(&descriptor, &mut indexes).ok_or_else(|| {
             KafkaError::InvalidOptions(format!(
                 "message {:?} is not declared by the registered schema file of topic {topic:?}",
                 descriptor.full_name(),
             ))
         })?;
-        let bytes: Arc<[u8]> = Arc::from(encode_indexes(&indexes));
+        let bytes: Arc<[u8]> = Arc::from(&indexes[..]);
         self.prefixes
             .lock()
             .expect("message-index prefix mutex poisoned")
@@ -751,7 +754,7 @@ pub(crate) fn protobuf_to_json(
     Ok(json.into_inner())
 }
 
-/// Serializes a JSON document as a framed Protobuf datum (indexes + message) against the
+/// Appends to `out` the Protobuf datum (indexes + message) of a JSON document, against the
 /// subject's registry schema; `message` picks the message within it (`None` = the first
 /// top-level one).
 pub(crate) fn json_to_protobuf(
@@ -759,7 +762,8 @@ pub(crate) fn json_to_protobuf(
     schema: &RegisteredSchema,
     message: Option<&str>,
     payload: &[u8],
-) -> Result<Vec<u8>, KafkaError> {
+    out: &mut BytesMut,
+) -> Result<(), KafkaError> {
     let pool = registry.parsed_proto(schema)?;
     let descriptor = match message {
         Some(name) => pool.get_message_by_name(name).ok_or_else(|| {
@@ -774,7 +778,7 @@ pub(crate) fn json_to_protobuf(
                 KafkaError::InvalidOptions("the subject's schema declares no messages".to_owned())
             })?,
     };
-    let indexes = message_indexes(&descriptor).ok_or_else(|| {
+    write_message_indexes(&descriptor, out).ok_or_else(|| {
         KafkaError::InvalidOptions(format!(
             "message {:?} is not declared by the registered schema file",
             descriptor.full_name(),
@@ -785,31 +789,12 @@ pub(crate) fn json_to_protobuf(
         serde_json::from_slice(payload).map_err(KafkaError::schema_registry)?;
     let dynamic =
         DynamicMessage::deserialize(descriptor, json).map_err(KafkaError::schema_registry)?;
-    let mut datum = encode_indexes(&indexes);
-    datum.extend_from_slice(&dynamic.encode_to_vec());
-    Ok(datum)
+    dynamic.encode(out).map_err(KafkaError::schema_registry)
 }
 
 /// The registry's own file (imports precede it in the compiled set).
 fn registry_file(pool: &DescriptorPool) -> Option<prost_reflect::FileDescriptor> {
     pool.files().last()
-}
-
-/// The message's index path within its file: `[i]` for the i-th top-level message, deeper
-/// entries for nested declarations.
-fn message_indexes(descriptor: &MessageDescriptor) -> Option<Vec<i32>> {
-    let mut path = Vec::new();
-    let mut current = descriptor.clone();
-    while let Some(parent) = current.parent_message() {
-        let index = parent.child_messages().position(|child| child == current)?;
-        path.push(i32::try_from(index).ok()?);
-        current = parent;
-    }
-    let file = current.parent_file();
-    let index = file.messages().position(|message| message == current)?;
-    path.push(i32::try_from(index).ok()?);
-    path.reverse();
-    Some(path)
 }
 
 /// Resolves the message a Confluent index path addresses, against the registry's own file.
@@ -826,18 +811,50 @@ fn message_by_indexes(pool: &DescriptorPool, indexes: &[i32]) -> Option<MessageD
     Some(message)
 }
 
-/// Encodes a message-index path the Confluent way: zigzag varints, with `[0]` compacted to a
-/// single zero byte.
-fn encode_indexes(indexes: &[i32]) -> Vec<u8> {
-    if indexes == [0] {
-        return vec![0];
+/// Appends `descriptor`'s index path within its file, the Confluent way: zigzag varints, the
+/// path's length first, then `i` for the i-th top-level message and deeper entries for nested
+/// declarations, with `[0]` compacted to a single zero byte. `None` when the file does not
+/// declare the message.
+fn write_message_indexes(descriptor: &MessageDescriptor, out: &mut BytesMut) -> Option<()> {
+    let depth = iter::successors(
+        descriptor.parent_message(),
+        MessageDescriptor::parent_message,
+    )
+    .count()
+        + 1;
+    if depth == 1 && message_index(descriptor)? == 0 {
+        out.put_u8(0);
+        return Some(());
     }
-    let mut out = Vec::with_capacity(1 + indexes.len());
-    write_zigzag(&mut out, i64::try_from(indexes.len()).unwrap_or(i64::MAX));
-    for index in indexes {
-        write_zigzag(&mut out, i64::from(*index));
+    write_zigzag(out, i64::try_from(depth).ok()?);
+    write_index_path(descriptor, out)
+}
+
+/// The entries of the path, outermost first.
+fn write_index_path(descriptor: &MessageDescriptor, out: &mut BytesMut) -> Option<()> {
+    if let Some(parent) = descriptor.parent_message() {
+        write_index_path(&parent, out)?;
     }
-    out
+    write_zigzag(out, message_index(descriptor)?);
+    Some(())
+}
+
+/// Where `descriptor` stands among the messages declared beside it.
+fn message_index(descriptor: &MessageDescriptor) -> Option<i64> {
+    let position = descriptor.parent_message().map_or_else(
+        || {
+            descriptor
+                .parent_file()
+                .messages()
+                .position(|message| message == *descriptor)
+        },
+        |parent| {
+            parent
+                .child_messages()
+                .position(|child| child == *descriptor)
+        },
+    )?;
+    i64::try_from(position).ok()
 }
 
 /// Steps over a Confluent message-index path, returning the message bytes after it.
@@ -872,17 +889,17 @@ fn decode_indexes(datum: &[u8]) -> Option<(Vec<i32>, &[u8])> {
     Some((indexes, rest))
 }
 
-fn write_zigzag(out: &mut Vec<u8>, value: i64) {
+fn write_zigzag(out: &mut impl BufMut, value: i64) {
     #[allow(clippy::cast_sign_loss)] // zigzag mapping is the point
     let mut encoded = ((value << 1) ^ (value >> 63)) as u64;
     loop {
         let byte = (encoded & 0x7f) as u8;
         encoded >>= 7;
         if encoded == 0 {
-            out.push(byte);
+            out.put_u8(byte);
             return;
         }
-        out.push(byte | 0x80);
+        out.put_u8(byte | 0x80);
     }
 }
 
@@ -963,7 +980,8 @@ message Order {
         let json = br#"{"id":42,"item":"anvil"}"#;
 
         // Order is the second top-level message: a real index path, not the compact zero.
-        let datum = json_to_protobuf(&registry, &schema, Some("acme.Order"), json).expect("encode");
+        let mut datum = BytesMut::new();
+        json_to_protobuf(&registry, &schema, Some("acme.Order"), json, &mut datum).expect("encode");
         assert_ne!(datum[0], 0, "a real index path must be encoded");
 
         let back = protobuf_to_json(&registry, &schema, &datum).expect("decode");
@@ -977,8 +995,15 @@ message Order {
         let (_server, registry, schema) = registry_with_orders(6).await;
         let json = br#"{"sku":"SKU-1","quantity":3}"#;
 
-        let datum =
-            json_to_protobuf(&registry, &schema, Some("acme.Order.Line"), json).expect("encode");
+        let mut datum = BytesMut::new();
+        json_to_protobuf(
+            &registry,
+            &schema,
+            Some("acme.Order.Line"),
+            json,
+            &mut datum,
+        )
+        .expect("encode");
         let back = protobuf_to_json(&registry, &schema, &datum).expect("decode");
         let value: serde_json::Value = serde_json::from_slice(&back).expect("json");
         assert_eq!(value["sku"], "SKU-1");
@@ -988,8 +1013,14 @@ message Order {
     #[tokio::test]
     async fn unknown_messages_error_clearly() {
         let (_server, registry, schema) = registry_with_orders(7).await;
-        let err = json_to_protobuf(&registry, &schema, Some("acme.Missing"), b"{}")
-            .expect_err("unknown message");
+        let err = json_to_protobuf(
+            &registry,
+            &schema,
+            Some("acme.Missing"),
+            b"{}",
+            &mut BytesMut::new(),
+        )
+        .expect_err("unknown message");
         assert!(err.to_string().contains("fully qualified"));
     }
 
@@ -1002,30 +1033,46 @@ message Order {
         assert!(err.to_string().contains("truncated"));
     }
 
-    #[test]
-    fn skipping_a_path_lands_where_decoding_it_does() {
-        for path in [vec![0], vec![1], vec![0, 2], vec![3, 1, 4]] {
-            let mut encoded = encode_indexes(&path);
-            encoded.extend_from_slice(b"message");
-            let (_, decoded_rest) = decode_indexes(&encoded).expect("decodes");
+    /// Index paths as they stand on the wire, with the messages they address.
+    const PATHS: [(&str, &[u8], &[i32]); 5] = [
+        ("A", &[0], &[0]),
+        ("A.Inner", &[4, 0, 0], &[0, 0]),
+        ("B", &[2, 2], &[1]),
+        ("B.C", &[4, 2, 0], &[1, 0]),
+        ("B.D", &[4, 2, 2], &[1, 1]),
+    ];
 
-            assert_eq!(skip_indexes(&encoded).expect("skips"), decoded_rest);
+    #[test]
+    fn index_paths_are_written_the_confluent_way() {
+        let registry = SchemaRegistry::new("http://unused");
+        let schema = RegisteredSchema::new(
+            1,
+            SchemaType::Protobuf,
+            r#"syntax = "proto3"; message A { message Inner {} }
+               message B { message C {} message D {} }"#,
+        );
+        let pool = registry.parsed_proto(&schema).expect("compiles");
+
+        for (name, wire, path) in PATHS {
+            let descriptor = pool.get_message_by_name(name).expect("declared");
+            let mut encoded = BytesMut::new();
+            write_message_indexes(&descriptor, &mut encoded).expect("in the file");
+
+            assert_eq!(&encoded[..], wire, "{name}");
+            let (decoded, rest) = decode_indexes(&encoded).expect("decodes");
+            assert_eq!(decoded, path, "{name}");
+            assert_eq!(rest, b"");
         }
     }
 
     #[test]
-    fn index_paths_roundtrip() {
-        for path in [vec![0], vec![1], vec![0, 2], vec![3, 1, 4]] {
-            let encoded = encode_indexes(&path);
-            let (decoded, rest) = decode_indexes(&encoded).expect("decodes");
-            assert_eq!(decoded, path);
-            assert_eq!(rest, b"");
+    fn skipping_a_path_lands_where_decoding_it_does() {
+        for (_, wire, _) in PATHS {
+            let encoded = [wire, b"message"].concat();
+            let (_, decoded_rest) = decode_indexes(&encoded).expect("decodes");
+
+            assert_eq!(skip_indexes(&encoded).expect("skips"), decoded_rest);
         }
-        assert_eq!(
-            encode_indexes(&[0]),
-            vec![0],
-            "the compact single-zero form"
-        );
     }
 
     #[test]
@@ -1060,7 +1107,7 @@ message Order {
             item: "anvil".to_owned(),
         };
         // The encode half is bare prost: no envelope, no index path, no id.
-        let mut buf = ruststream::BytesMut::new();
+        let mut buf = BytesMut::new();
         let written = order.wire_bytes(&mut buf).expect("encode");
         let bare = written.of(&buf).to_vec();
         assert_eq!(bare, order.encode_to_vec());
