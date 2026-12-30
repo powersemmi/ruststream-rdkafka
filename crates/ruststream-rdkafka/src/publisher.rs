@@ -1685,9 +1685,12 @@ impl TxInner {
 ///
 /// A commit or abort the cluster did not answer in time is remembered: the next call on the
 /// publisher resumes it before it does anything else. A scope that ends without `commit` or
-/// `abort` leaves its transaction open until someone aborts it. After a record the server refused
-/// for good, the next transaction to that partition may fail once more although the abort
-/// succeeded (librdkafka behaviour), and the one after it works.
+/// `abort` leaves its transaction open until someone aborts it.
+///
+/// After the cluster refused a record of a transaction, the next transaction to that partition may
+/// fail too: its publish and its commit return an error, and the one after it works. The service
+/// repeats it like any failed transaction. The producer's `message.max.bytes` at least 100 bytes
+/// below the topic's `max.message.bytes` keeps the size of a record from causing this.
 ///
 /// # Examples
 ///
