@@ -1206,8 +1206,16 @@ async fn two_partitions(
         .publish()
         .await;
     if let Err(refused) = &sent {
-        if format!("{refused:?}").contains("PurgeQueue") {
+        let refused = format!("{refused:?}");
+        if refused.contains("PurgeQueue") {
             ctx.state().purged.fetch_add(1, Ordering::Relaxed);
+        } else if refused.contains("MessageSizeTooLarge") {
+            let mut large = ctx
+                .state()
+                .too_large
+                .lock()
+                .expect("refusals mutex poisoned");
+            large.push(chunk.id);
         }
         return HandlerOutcome::retry();
     }
@@ -1216,17 +1224,46 @@ async fn two_partitions(
 
 /// One refusal leaves a gap in each output partition of the batches it refused. The client purges
 /// one publish for them, whose abort starts every partition anew, and no record pays for it.
+///
+/// Each partition has a produce request of its own, so the abort for the first refusal can purge
+/// the other record while it is queued. That leaves one gap, and the run says nothing: another
+/// one is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusals_over_two_partitions_purge_one_publish_after_them() {
     let Some(url) = live::url("KAFKA_TEST_URL") else {
         return;
     };
+    for _ in 0..5 {
+        let run = refuse_over_two_partitions(&url).await;
+        let mut refused = run
+            .too_large
+            .lock()
+            .expect("refusals mutex poisoned")
+            .clone();
+        refused.sort_unstable();
+        if refused != [1, 2] {
+            continue;
+        }
+        assert_eq!(run.purged.load(Ordering::Relaxed), 1, "one for both gaps");
+        let seen = run.seen.lock().expect("seen mutex poisoned").clone();
+        for (id, headers) in seen {
+            assert!(headers.iter().all(String::is_empty), "{id}: {headers:?}");
+        }
+        return;
+    }
+    panic!("no run had both records refused before the abort");
+}
+
+/// Runs [`two_partitions`] over two records until both have their output, and answers what the
+/// tries saw.
+#[allow(clippy::future_not_send)]
+async fn refuse_over_two_partitions(url: &str) -> Converter {
     let (input, output) = (unique("gap-in"), unique("gap-out"));
     let (group, pipeline) = (unique("gap-group"), unique("gap-pipeline"));
-    create_topic(&url, &input, 1).await;
-    create_topic_with(&url, &output, 2, &[("max.message.bytes", "20000")]).await;
+    create_topic(url, &input, 1).await;
+    create_topic_with(url, &output, 2, &[("max.message.bytes", "20000")]).await;
 
-    let broker = KafkaBroker::new([url.clone()])
+    let broker = KafkaBroker::new([url.to_owned()])
         .connect()
         .await
         .expect("connect");
@@ -1258,7 +1295,7 @@ async fn refusals_over_two_partitions_purge_one_publish_after_them() {
         output: output.clone(),
         ..Converter::default()
     };
-    let (seen, purged) = (Arc::clone(&converter.seen), Arc::clone(&converter.purged));
+    let run = converter.clone();
     let source = KafkaTopic::new(&input)
         .group(&group)
         .start(StartOffset::Earliest)
@@ -1267,7 +1304,7 @@ async fn refusals_over_two_partitions_purge_one_publish_after_them() {
     let app = RustStream::new(AppInfo::new("two-partitions", "0.0.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(converter))
         .with_broker(
-            KafkaBroker::new([url.clone()]).producer_config("linger.ms", "100"),
+            KafkaBroker::new([url.to_owned()]).producer_config("linger.ms", "100"),
             |b| {
                 b.include(two_partitions.map_source(|_| source).workers(nonzero!(2)))
                     .out(Conversions, publish)
@@ -1278,17 +1315,13 @@ async fn refusals_over_two_partitions_purge_one_publish_after_them() {
     let mut ids = Vec::new();
     let watch = async {
         read_outputs(&mut results, 2, &mut ids).await;
-        await_fully_committed(&url, &group, &input, 1).await;
+        await_fully_committed(url, &group, &input, 1).await;
     };
     App::run_until(app, watch).await.expect("run");
 
-    assert_eq!(purged.load(Ordering::Relaxed), 1, "one for both gaps");
-    let seen = seen.lock().expect("seen mutex poisoned").clone();
-    for (id, headers) in seen {
-        assert!(headers.iter().all(String::is_empty), "{id}: {headers:?}");
-    }
     drop(results);
     broker.shutdown().await.expect("shutdown");
+    run
 }
 
 /// Runs the capped handler over one record whose output the topic refuses and eight it takes,
