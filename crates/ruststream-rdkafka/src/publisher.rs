@@ -142,7 +142,8 @@ fn acknowledge(deadline: Instant, mut end: impl FnMut() -> Result<(), ClientErro
 ///     Out(journal): Out<impl Publisher<Options = KafkaOptions>, Journal>,
 /// ) -> HandlerOutcome {
 ///     let sent = journal.message(&Audit { id: order.id }).partition(0).publish().await;
-///     if sent.is_err() {
+///     if let Err(err) = sent {
+///         tracing::warn!(order.id, error = %err, "audit record not published");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -242,7 +243,8 @@ impl KafkaOptions {
 ///         .partition(0)
 ///         .publish()
 ///         .await;
-///     if sent.is_err() {
+///     if let Err(err) = sent {
+///         tracing::warn!(order.id, error = %err, "audit record not published");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -371,7 +373,8 @@ impl KafkaPublish {
     ///     order: &Refund,
     ///     Out(lines): Out<impl TransactionalPublisher, Lines>,
     /// ) -> HandlerOutcome {
-    ///     if lines.begin_transaction().await.is_err() {
+    ///     if let Err(err) = lines.begin_transaction().await {
+    ///         tracing::warn!(order.order_id, error = %err, "transaction not begun");
     ///         return HandlerOutcome::retry();
     ///     }
     ///     for line in 0..order.lines {
@@ -379,12 +382,16 @@ impl KafkaPublish {
     ///             order_id: order.order_id,
     ///             line,
     ///         };
-    ///         if lines.message(&entry).publish().await.is_err() {
-    ///             lines.abort().await.ok();
+    ///         if let Err(err) = lines.message(&entry).publish().await {
+    ///             tracing::warn!(order.order_id, error = %err, "refund line not published");
+    ///             if let Err(err) = lines.abort().await {
+    ///                 tracing::warn!(order.order_id, error = %err, "transaction not aborted");
+    ///             }
     ///             return HandlerOutcome::retry();
     ///         }
     ///     }
-    ///     if lines.commit().await.is_err() {
+    ///     if let Err(err) = lines.commit().await {
+    ///         tracing::warn!(order.order_id, error = %err, "transaction not committed");
     ///         return HandlerOutcome::retry();
     ///     }
     ///     HandlerOutcome::ack()
@@ -812,7 +819,8 @@ pub(crate) fn produce_in_process(
 ///     order: &Refund,
 ///     Out(lines): Out<impl TransactionalPublisher, Lines>,
 /// ) -> HandlerOutcome {
-///     if lines.begin_transaction().await.is_err() {
+///     if let Err(err) = lines.begin_transaction().await {
+///         tracing::warn!(order.order_id, error = %err, "transaction not begun");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     for line in 0..order.lines {
@@ -820,12 +828,16 @@ pub(crate) fn produce_in_process(
 ///             order_id: order.order_id,
 ///             line,
 ///         };
-///         if lines.message(&entry).publish().await.is_err() {
-///             lines.abort().await.ok();
+///         if let Err(err) = lines.message(&entry).publish().await {
+///             tracing::warn!(order.order_id, error = %err, "refund line not published");
+///             if let Err(err) = lines.abort().await {
+///                 tracing::warn!(order.order_id, error = %err, "transaction not aborted");
+///             }
 ///             return HandlerOutcome::retry();
 ///         }
 ///     }
-///     if lines.commit().await.is_err() {
+///     if let Err(err) = lines.commit().await {
+///         tracing::warn!(order.order_id, error = %err, "transaction not committed");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -921,20 +933,29 @@ impl KafkaTransactionalPublish {
     /// #     Ctx(partition): Ctx<Partition>,
     /// #     Out(lanes): Out<impl PartitionLanes>,
     /// # ) -> HandlerOutcome {
-    /// #     let Ok(lane) = lanes.for_partition(partition).await else {
-    /// #         return HandlerOutcome::retry();
+    /// #     let lane = match lanes.for_partition(partition).await {
+    /// #         Ok(lane) => lane,
+    /// #         Err(err) => {
+    /// #             tracing::warn!(invoice.id, error = %err, "no lane for the partition");
+    /// #             return HandlerOutcome::retry();
+    /// #         }
     /// #     };
-    /// #     if lane.begin_transaction().await.is_err() {
+    /// #     if let Err(err) = lane.begin_transaction().await {
+    /// #         tracing::warn!(invoice.id, error = %err, "transaction not begun");
     /// #         return HandlerOutcome::retry();
     /// #     }
     /// #     for line in 0..invoice.lines {
     /// #         let entry = InvoiceLine { invoice_id: invoice.id, line };
-    /// #         if lane.message(&entry).publish().await.is_err() {
-    /// #             lane.abort().await.ok();
+    /// #         if let Err(err) = lane.message(&entry).publish().await {
+    /// #             tracing::warn!(invoice.id, error = %err, "invoice line not published");
+    /// #             if let Err(err) = lane.abort().await {
+    /// #                 tracing::warn!(invoice.id, error = %err, "transaction not aborted");
+    /// #             }
     /// #             return HandlerOutcome::retry();
     /// #         }
     /// #     }
-    /// #     if lane.commit().await.is_err() {
+    /// #     if let Err(err) = lane.commit().await {
+    /// #         tracing::warn!(invoice.id, error = %err, "transaction not committed");
     /// #         return HandlerOutcome::retry();
     /// #     }
     /// #     HandlerOutcome::ack()
@@ -1725,7 +1746,8 @@ impl TxInner {
 ///     order: &Refund,
 ///     Out(lines): Out<impl TransactionalPublisher, Lines>,
 /// ) -> HandlerOutcome {
-///     if lines.begin_transaction().await.is_err() {
+///     if let Err(err) = lines.begin_transaction().await {
+///         tracing::warn!(order.order_id, error = %err, "transaction not begun");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     for line in 0..order.lines {
@@ -1733,12 +1755,16 @@ impl TxInner {
 ///             order_id: order.order_id,
 ///             line,
 ///         };
-///         if lines.message(&entry).publish().await.is_err() {
-///             lines.abort().await.ok();
+///         if let Err(err) = lines.message(&entry).publish().await {
+///             tracing::warn!(order.order_id, error = %err, "refund line not published");
+///             if let Err(err) = lines.abort().await {
+///                 tracing::warn!(order.order_id, error = %err, "transaction not aborted");
+///             }
 ///             return HandlerOutcome::retry();
 ///         }
 ///     }
-///     if lines.commit().await.is_err() {
+///     if let Err(err) = lines.commit().await {
+///         tracing::warn!(order.order_id, error = %err, "transaction not committed");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
@@ -2414,20 +2440,29 @@ impl TransactionalPublisher for KafkaTransactionalPublisher {
 /// #     Ctx(partition): Ctx<Partition>,
 /// #     Out(lanes): Out<impl PartitionLanes>,
 /// # ) -> HandlerOutcome {
-/// #     let Ok(lane) = lanes.for_partition(partition).await else {
-/// #         return HandlerOutcome::retry();
+/// #     let lane = match lanes.for_partition(partition).await {
+/// #         Ok(lane) => lane,
+/// #         Err(err) => {
+/// #             tracing::warn!(invoice.id, error = %err, "no lane for the partition");
+/// #             return HandlerOutcome::retry();
+/// #         }
 /// #     };
-/// #     if lane.begin_transaction().await.is_err() {
+/// #     if let Err(err) = lane.begin_transaction().await {
+/// #         tracing::warn!(invoice.id, error = %err, "transaction not begun");
 /// #         return HandlerOutcome::retry();
 /// #     }
 /// #     for line in 0..invoice.lines {
 /// #         let entry = InvoiceLine { invoice_id: invoice.id, line };
-/// #         if lane.message(&entry).publish().await.is_err() {
-/// #             lane.abort().await.ok();
+/// #         if let Err(err) = lane.message(&entry).publish().await {
+/// #             tracing::warn!(invoice.id, error = %err, "invoice line not published");
+/// #             if let Err(err) = lane.abort().await {
+/// #                 tracing::warn!(invoice.id, error = %err, "transaction not aborted");
+/// #             }
 /// #             return HandlerOutcome::retry();
 /// #         }
 /// #     }
-/// #     if lane.commit().await.is_err() {
+/// #     if let Err(err) = lane.commit().await {
+/// #         tracing::warn!(invoice.id, error = %err, "transaction not committed");
 /// #         return HandlerOutcome::retry();
 /// #     }
 /// #     HandlerOutcome::ack()
@@ -2615,20 +2650,29 @@ impl TransactionalPartitions {
 ///     Ctx(partition): Ctx<Partition>,
 ///     Out(lanes): Out<impl PartitionLanes>,
 /// ) -> HandlerOutcome {
-///     let Ok(lane) = lanes.for_partition(partition).await else {
-///         return HandlerOutcome::retry();
+///     let lane = match lanes.for_partition(partition).await {
+///         Ok(lane) => lane,
+///         Err(err) => {
+///             tracing::warn!(invoice.id, error = %err, "no lane for the partition");
+///             return HandlerOutcome::retry();
+///         }
 ///     };
-///     if lane.begin_transaction().await.is_err() {
+///     if let Err(err) = lane.begin_transaction().await {
+///         tracing::warn!(invoice.id, error = %err, "transaction not begun");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     for line in 0..invoice.lines {
 ///         let entry = InvoiceLine { invoice_id: invoice.id, line };
-///         if lane.message(&entry).publish().await.is_err() {
-///             lane.abort().await.ok();
+///         if let Err(err) = lane.message(&entry).publish().await {
+///             tracing::warn!(invoice.id, error = %err, "invoice line not published");
+///             if let Err(err) = lane.abort().await {
+///                 tracing::warn!(invoice.id, error = %err, "transaction not aborted");
+///             }
 ///             return HandlerOutcome::retry();
 ///         }
 ///     }
-///     if lane.commit().await.is_err() {
+///     if let Err(err) = lane.commit().await {
+///         tracing::warn!(invoice.id, error = %err, "transaction not committed");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()

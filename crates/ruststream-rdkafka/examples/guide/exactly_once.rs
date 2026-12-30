@@ -6,6 +6,8 @@
 //! cargo run --example guide_exactly_once --features testing,ruststream/logging -- run
 //! ```
 
+use std::fmt::Display;
+
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +46,11 @@ async fn ship(
     order: &Order,
     Out(shipments): Out<impl TransactionalPublisher, Shipments>,
 ) -> HandlerOutcome {
-    if shipments.begin_transaction().await.is_err() {
+    let failed = |step: &str, err: &dyn Display| {
+        tracing::warn!(subscription = "paid-orders", order.id, error = %err, "{step}");
+    };
+    if let Err(err) = shipments.begin_transaction().await {
+        failed("transaction not begun", &err);
         return HandlerOutcome::retry();
     }
     for item in &order.items {
@@ -52,7 +58,10 @@ async fn ship(
             tracing::warn!(order.id, sku = %item.sku, "order with an empty line dropped");
             return match shipments.abort().await {
                 Ok(()) => HandlerOutcome::drop(),
-                Err(_) => HandlerOutcome::retry(),
+                Err(err) => {
+                    failed("transaction not aborted", &err);
+                    HandlerOutcome::retry()
+                }
             };
         }
         let line = ShipmentLine {
@@ -60,12 +69,16 @@ async fn ship(
             sku: item.sku.clone(),
             quantity: item.quantity,
         };
-        if shipments.message(&line).publish().await.is_err() {
-            shipments.abort().await.ok();
+        if let Err(err) = shipments.message(&line).publish().await {
+            failed("shipment line not published", &err);
+            if let Err(err) = shipments.abort().await {
+                failed("transaction not aborted", &err);
+            }
             return HandlerOutcome::retry();
         }
     }
-    if shipments.commit().await.is_err() {
+    if let Err(err) = shipments.commit().await {
+        failed("transaction not committed", &err);
         return HandlerOutcome::retry();
     }
     tracing::info!(order.id, lines = order.items.len(), "order shipped");
@@ -92,10 +105,18 @@ async fn invoice(
     Ctx(partition): Ctx<Partition>,
     Out(lanes): Out<impl PartitionLanes>,
 ) -> HandlerOutcome {
-    let Ok(items) = lanes.for_partition(partition).await else {
-        return HandlerOutcome::retry();
+    let failed = |step: &str, err: &dyn Display| {
+        tracing::warn!(subscription = "billable-orders", order.id, error = %err, "{step}");
     };
-    if items.begin_transaction().await.is_err() {
+    let items = match lanes.for_partition(partition).await {
+        Ok(items) => items,
+        Err(err) => {
+            failed("no publisher for the partition", &err);
+            return HandlerOutcome::retry();
+        }
+    };
+    if let Err(err) = items.begin_transaction().await {
+        failed("transaction not begun", &err);
         return HandlerOutcome::retry();
     }
     for item in &order.items {
@@ -104,12 +125,16 @@ async fn invoice(
             sku: item.sku.clone(),
             quantity: item.quantity,
         };
-        if items.message(&line).publish().await.is_err() {
-            items.abort().await.ok();
+        if let Err(err) = items.message(&line).publish().await {
+            failed("invoice line not published", &err);
+            if let Err(err) = items.abort().await {
+                failed("transaction not aborted", &err);
+            }
             return HandlerOutcome::retry();
         }
     }
-    if items.commit().await.is_err() {
+    if let Err(err) = items.commit().await {
+        failed("transaction not committed", &err);
         return HandlerOutcome::retry();
     }
     tracing::info!(order.id, partition, "order invoiced");

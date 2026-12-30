@@ -8,6 +8,8 @@
 // A plain build compiles the service; the tests that use it exist only in the test build.
 #![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
+use std::fmt::Display;
+
 use ruststream::schemars::{self, JsonSchema};
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::prelude::*;
@@ -41,11 +43,19 @@ where
         outs: &Outs<(L,)>,
         ctx: &mut Context<'_, KafkaContext>,
     ) -> Result<(), HandlerOutcome> {
-        let partition = ctx.context(Partition);
-        let Ok(lane) = outs.get(DefaultSlot).for_partition(partition).await else {
-            return Err(HandlerOutcome::retry());
+        let failed = |step: &str, err: &dyn Display| {
+            tracing::warn!(subscription = "invoice-batches", invoice.id, error = %err, "{step}");
         };
-        if lane.begin_transaction().await.is_err() {
+        let partition = ctx.context(Partition);
+        let lane = match outs.get(DefaultSlot).for_partition(partition).await {
+            Ok(lane) => lane,
+            Err(err) => {
+                failed("no publisher for the partition", &err);
+                return Err(HandlerOutcome::retry());
+            }
+        };
+        if let Err(err) = lane.begin_transaction().await {
+            failed("transaction not begun", &err);
             return Err(HandlerOutcome::retry());
         }
         for &amount in &invoice.amounts {
@@ -53,12 +63,16 @@ where
                 invoice_id: invoice.id,
                 amount,
             };
-            if lane.message(&entry).publish().await.is_err() {
-                lane.abort().await.ok();
+            if let Err(err) = lane.message(&entry).publish().await {
+                failed("invoice line not published", &err);
+                if let Err(err) = lane.abort().await {
+                    failed("transaction not aborted", &err);
+                }
                 return Err(HandlerOutcome::retry());
             }
         }
-        if lane.commit().await.is_err() {
+        if let Err(err) = lane.commit().await {
+            failed("transaction not committed", &err);
             return Err(HandlerOutcome::retry());
         }
         Ok(())
