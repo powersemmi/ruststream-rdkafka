@@ -2351,61 +2351,13 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
     else {
         return;
     };
-    if !source.tracker.has_uncommitted() {
+    if !source.tracker.close_uncommitted() {
         return;
     }
     let pipeline = Arc::clone(&inner);
     let closing = topic.to_owned();
     let task = state.runtime().spawn(async move {
-        // A window that commits takes these positions along, and another publish may take the
-        // pipeline each time it is free.
-        while source.tracker.has_uncommitted() {
-            let phase_changed = pipeline.phase_changed.notified();
-            match commit_idle(&pipeline).await {
-                Ok(true) if pipeline.publisher.state().refused_unsourced() => {
-                    if source.tracker.has_uncommitted() {
-                        say_unconfirmed(
-                            &pipeline.id,
-                            &closing,
-                            &"after a record that named no source, nothing is committed without \
-                              a publish",
-                        );
-                    }
-                    break;
-                }
-                // A delivery that settled while the commit was under way is not in it.
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(err) => {
-                    warn!(
-                        target: "ruststream_rdkafka",
-                        pipeline = %pipeline.id,
-                        topic = %closing,
-                        error = %err,
-                        "the last offsets of a closing subscription are not committed",
-                    );
-                    break;
-                }
-            }
-            let stuck = {
-                let mut window = pipeline.window.lock().expect("window mutex poisoned");
-                if window.phase != Phase::Idle {
-                    window.hurried = true;
-                }
-                window.waits_for(&source.tracker)
-            };
-            pipeline.interrupted.notify_one();
-            // A window waiting for a delivery nobody will settle now is left to its deadline.
-            if stuck {
-                say_unconfirmed(
-                    &pipeline.id,
-                    &closing,
-                    &"its window waits for a delivery that will not be settled",
-                );
-                return;
-            }
-            phase_changed.await;
-        }
+        commit_last(&pipeline, &source, &closing).await;
         drop(source);
     });
     state.add_farewell(Farewell {
@@ -2413,6 +2365,73 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
         topic: topic.to_owned(),
         task,
     });
+}
+
+/// Commits what `source`, a closed subscription of `topic`, has settled, or says why it is not
+/// known to be committed.
+async fn commit_last(pipeline: &PipelineInner, source: &LiveSource, topic: &str) {
+    // A window that commits takes these positions along, and another publish may take the
+    // pipeline each time it is free.
+    loop {
+        if !source.tracker.has_uncommitted() {
+            // Taken back is not committed, and the consumer that would read it again is gone.
+            if source.tracker.has_abandoned() {
+                say_unconfirmed(
+                    &pipeline.id,
+                    topic,
+                    &"its window was aborted, or its partition moved, before they were \
+                      committed",
+                );
+            }
+            break;
+        }
+        let phase_changed = pipeline.phase_changed.notified();
+        match commit_idle(pipeline).await {
+            Ok(true)
+                if pipeline.publisher.state().refused_unsourced()
+                    && source.tracker.has_uncommitted() =>
+            {
+                say_unconfirmed(
+                    &pipeline.id,
+                    topic,
+                    &"after a record that named no source, nothing is committed without a \
+                      publish",
+                );
+                break;
+            }
+            // A delivery that settled while the commit was under way is not in it.
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(err) => {
+                warn!(
+                    target: "ruststream_rdkafka",
+                    pipeline = %pipeline.id,
+                    topic = %topic,
+                    error = %err,
+                    "the last offsets of a closing subscription are not committed",
+                );
+                break;
+            }
+        }
+        let stuck = {
+            let mut window = pipeline.window.lock().expect("window mutex poisoned");
+            if window.phase != Phase::Idle {
+                window.hurried = true;
+            }
+            window.waits_for(&source.tracker)
+        };
+        pipeline.interrupted.notify_one();
+        // A window waiting for a delivery nobody will settle now is left to its deadline.
+        if stuck {
+            say_unconfirmed(
+                &pipeline.id,
+                topic,
+                &"its window waits for a delivery that will not be settled",
+            );
+            return;
+        }
+        phase_changed.await;
+    }
 }
 
 /// The per-window task: sleeps out the commit interval, closes admission, waits for the
@@ -5175,6 +5194,51 @@ mod tests {
         assert!(
             matches!(&lines[..], [line]
                 if line.contains("pipeline=late") && line.contains("topic=in")),
+            "{lines:?}"
+        );
+    }
+
+    /// The window that holds what the closed subscription settled aborts for a delivery of another
+    /// one: the consumer that would read the record again is gone, and shutdown says so.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_whose_window_aborts_is_said() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish an input");
+        let pipeline = KafkaEosPublish::new("aborted")
+            .commit_interval(Duration::from_secs(10))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut closed = reading(&broker, "closed", "aborted").await;
+        let mut retried = reading(&broker, "retried", "aborted").await;
+        let settled = read(&mut closed, 1).await.remove(0);
+        let failing = read(&mut retried, 1).await.remove(0);
+        for delivery in [&settled, &failing] {
+            publish_for(&pipeline, delivery.record_position())
+                .await
+                .expect("publish the result");
+        }
+        settled.ack().await.expect("settle");
+        drop(closed);
+        sleep(Duration::from_millis(10)).await;
+        failing.nack(true).await.expect("retry");
+        let cluster = broker.state().in_process().expect("in process").clone();
+        broker.shutdown().await.expect("shutdown");
+
+        assert_eq!(cluster.committed("closed", "in", 0), None);
+        let lines = unconfirmed(&log);
+        assert!(
+            matches!(&lines[..], [line]
+                if line.contains("pipeline=aborted") && line.contains("topic=in")),
             "{lines:?}"
         );
     }
