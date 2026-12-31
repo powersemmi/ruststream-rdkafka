@@ -5198,11 +5198,10 @@ mod tests {
         );
     }
 
-    /// The window that holds what the closed subscription settled aborts for a delivery of another
-    /// one: the consumer that would read the record again is gone, and shutdown says so.
+    /// The lines of a shutdown after which a subscription is closed whose settled record was in a
+    /// window that aborted for a delivery of another one, before it closed or after.
     #[cfg(feature = "testing")]
-    #[tokio::test(start_paused = true)]
-    async fn a_farewell_whose_window_aborts_is_said() {
+    async fn said_of_an_aborted_window(aborts_first: bool) -> Vec<String> {
         let (log, _guard) = capture();
         let broker = KafkaBroker::new(["localhost:9092"])
             .connect_in_process()
@@ -5228,19 +5227,35 @@ mod tests {
                 .expect("publish the result");
         }
         settled.ack().await.expect("settle");
-        drop(closed);
-        sleep(Duration::from_millis(10)).await;
-        failing.nack(true).await.expect("retry");
+        if aborts_first {
+            failing.nack(true).await.expect("retry");
+            sleep(Duration::from_millis(10)).await;
+            drop(closed);
+        } else {
+            drop(closed);
+            sleep(Duration::from_millis(10)).await;
+            failing.nack(true).await.expect("retry");
+        }
         let cluster = broker.state().in_process().expect("in process").clone();
         broker.shutdown().await.expect("shutdown");
 
         assert_eq!(cluster.committed("closed", "in", 0), None);
-        let lines = unconfirmed(&log);
-        assert!(
-            matches!(&lines[..], [line]
-                if line.contains("pipeline=aborted") && line.contains("topic=in")),
-            "{lines:?}"
-        );
+        unconfirmed(&log)
+    }
+
+    /// The consumer that would read the record again is gone, and shutdown says so, whichever of
+    /// the abort and the close came first.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_whose_window_aborts_is_said() {
+        for aborts_first in [false, true] {
+            let lines = said_of_an_aborted_window(aborts_first).await;
+            assert!(
+                matches!(&lines[..], [line]
+                    if line.contains("pipeline=aborted") && line.contains("topic=in")),
+                "aborts first: {aborts_first}, {lines:?}"
+            );
+        }
     }
 
     /// The subscription's own delivery is never settled: nobody waits for its last offsets, so
