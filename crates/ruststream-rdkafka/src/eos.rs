@@ -2362,12 +2362,24 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
         while source.tracker.has_uncommitted() {
             let phase_changed = pipeline.phase_changed.notified();
             match commit_idle(&pipeline).await {
-                Ok(true) => break,
+                Ok(true) => {
+                    // The pipeline is free and still took nothing along.
+                    if source.tracker.has_uncommitted() {
+                        say_unconfirmed(
+                            &pipeline.id,
+                            &closing,
+                            &"after a record that named no source, nothing is committed without \
+                              a publish",
+                        );
+                    }
+                    break;
+                }
                 Ok(false) => {}
                 Err(err) => {
                     warn!(
                         target: "ruststream_rdkafka",
                         pipeline = %pipeline.id,
+                        topic = %closing,
                         error = %err,
                         "the last offsets of a closing subscription are not committed",
                     );
@@ -5246,6 +5258,72 @@ mod tests {
 
         assert_eq!(cluster.committed("timely", "in", 0), Some(1));
         assert_eq!(log.of("WARN"), [""; 0]);
+    }
+
+    /// The one line that shutdown leaves about a subscription of `in` that settled a record and
+    /// closed, on a pipeline that `spoil` keeps from committing.
+    #[cfg(feature = "testing")]
+    async fn said_of_a_spoiled_farewell(id: &str, spoil: impl AsyncFnOnce(&EosPipeline)) -> String {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        broker
+            .publisher(KafkaPublish::default())
+            .publish(OutgoingMessage::new("in", b"input"), None)
+            .await
+            .expect("publish an input");
+        let pipeline = KafkaEosPublish::new(id)
+            .commit_interval(Duration::from_secs(10))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut subscriber = reading(&broker, id, id).await;
+        let delivery = read(&mut subscriber, 1).await.remove(0);
+        spoil(&pipeline).await;
+        delivery.ack().await.expect("settle");
+        drop(subscriber);
+        let cluster = broker.state().in_process().expect("in process").clone();
+        broker.shutdown().await.expect("shutdown");
+
+        assert_eq!(cluster.committed(id, "in", 0), None);
+        let mut lines = log.of("WARN");
+        lines.retain(|line| line.contains("the last offsets of a closing subscription"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines.remove(0)
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_whose_commit_fails_names_the_topic() {
+        let line = said_of_a_spoiled_farewell("failing", async |pipeline| {
+            *pipeline.inner.answer.lock().expect("answer") = Some(model::Answer::failed());
+        })
+        .await;
+        assert!(
+            line.contains("pipeline=failing")
+                && line.contains("topic=in")
+                && line.contains("the commit failed"),
+            "{line}"
+        );
+    }
+
+    /// After a record that named no source, the pipeline commits nothing without a publish.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_held_back_by_an_unsourced_record_is_said() {
+        let line = said_of_a_spoiled_farewell("unsourced", async |pipeline| {
+            pipeline
+                .publish(OutgoingMessage::new("out", b"output"), None)
+                .await
+                .expect_err("names no source");
+        })
+        .await;
+        assert!(
+            line.contains("pipeline=unsourced") && line.contains("topic=in"),
+            "{line}"
+        );
     }
 
     /// A window that holds a record behind the refused one could never commit: it aborts at
