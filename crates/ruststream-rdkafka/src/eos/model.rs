@@ -61,6 +61,16 @@ pub(super) struct Answer {
     done: bool,
 }
 
+impl Answer {
+    /// A commit that fails at once.
+    pub(super) fn failed() -> Self {
+        Self {
+            given: oneshot::channel().1,
+            done: false,
+        }
+    }
+}
+
 /// What [`super::commit_answered`] answers instead of asking, where an answer is kept.
 pub(super) async fn kept_answer(inner: &PipelineInner) -> Option<Result<(), KafkaError>> {
     let kept = inner.answer.lock().expect("answer mutex poisoned").take()?;
