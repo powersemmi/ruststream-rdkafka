@@ -187,6 +187,8 @@ struct Assigned {
     last: Option<(Str, i32, usize)>,
     /// When the first wait for a dead letter began, since the stream last handed a delivery out.
     letter_wait: Option<Instant>,
+    /// Whether the subscription closes: what is taken back from now on, nobody here reads again.
+    closing: bool,
 }
 
 /// The records one batch has of one partition, by the lowest and highest offset.
@@ -499,7 +501,7 @@ struct PartitionState {
     /// waiting to settle or to commit. `None` before the first delivery.
     resume: Option<i64>,
     /// The highest settled position this partition was taken back from with no commit covering it.
-    /// `None` once a commit does.
+    /// `None` once a commit does, and after a seek or a revoke of a subscription that stays open.
     abandoned: Option<i64>,
     /// The offset the stream has yet to move the partition back to, after an aborted window.
     /// Records pulled until it does belong to the position the rewind replaced.
@@ -1183,8 +1185,12 @@ impl CommitTracker {
             .lock()
             .expect("commit tracker mutex poisoned");
         let index = partitions.slot(topic, partition);
+        let closing = partitions.closing;
         let state = &mut partitions.states[index];
         state.supersede();
+        if !closing {
+            state.abandoned = None;
+        }
         state.attempts.clear();
         state.refused.clear();
         state.given_up.clear();
@@ -1760,24 +1766,23 @@ impl CommitTracker {
             .any(PartitionState::is_uncommitted)
     }
 
-    /// As [`has_uncommitted`](Self::has_uncommitted), for a subscription that closes: from here
-    /// on [`has_abandoned`](Self::has_abandoned) tells of what it still had to commit.
+    /// Marks the subscription as closing, answering whether it leaves a settled position that no
+    /// commit has covered: one still to commit, or one an aborted window has taken back and its
+    /// replay has not brought to a commit.
     pub(crate) fn close_uncommitted(&self) -> bool {
         let mut partitions = self
             .partitions
             .lock()
             .expect("commit tracker mutex poisoned");
-        let mut uncommitted = false;
-        for state in &mut partitions.states {
-            state.abandoned = None;
-            uncommitted |= state.is_uncommitted();
-        }
-        drop(partitions);
-        uncommitted
+        partitions.closing = true;
+        partitions
+            .states
+            .iter()
+            .any(|state| state.is_uncommitted() || state.abandoned.is_some())
     }
 
-    /// Whether a partition was taken back, by an aborted window, a seek or a revoke, from a
-    /// settled position that no commit has covered.
+    /// Whether a partition was taken back from a settled position that no commit has covered: by
+    /// an aborted window, or, once the subscription closes, by a seek or a revoke.
     pub(crate) fn has_abandoned(&self) -> bool {
         self.partitions
             .lock()
@@ -2356,6 +2361,32 @@ mod tests {
         tracker.committed(&tracker.settled()[0]);
         tracker.reposition(&topic(), 0);
         assert!(!tracker.has_abandoned(), "all of it was committed");
+    }
+
+    /// The replay of an aborted window may be cut short by the close; where a live subscription
+    /// seeks or loses the partition, somebody reads on from the new position.
+    #[test]
+    fn a_rewound_position_stays_abandoned_until_its_replay_commits_or_the_partition_moves() {
+        let abandoned = || {
+            let tracker = CommitTracker::default();
+            let pulled = tracker.delivered(&topic(), 0, 4);
+            settle_in(&tracker, 4, pulled);
+            tracker.rewind(&topic(), 0).expect("delivered");
+            assert!(tracker.has_abandoned());
+            tracker
+        };
+        assert!(abandoned().close_uncommitted());
+
+        let replayed = abandoned();
+        seek_back(&replayed);
+        let pulled = replayed.delivered(&topic(), 0, 4);
+        settle_in(&replayed, 4, pulled);
+        replayed.committed(&replayed.settled()[0]);
+        assert!(!replayed.close_uncommitted());
+
+        let moved = abandoned();
+        moved.reposition(&topic(), 0);
+        assert!(!moved.close_uncommitted());
     }
 
     #[test]
