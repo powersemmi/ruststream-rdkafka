@@ -498,6 +498,9 @@ struct PartitionState {
     /// position a pipeline committed, or at the first record delivered. Nothing below it is
     /// waiting to settle or to commit. `None` before the first delivery.
     resume: Option<i64>,
+    /// The highest settled position this partition was taken back from with no commit covering it.
+    /// `None` once a commit does.
+    abandoned: Option<i64>,
     /// The offset the stream has yet to move the partition back to, after an aborted window.
     /// Records pulled until it does belong to the position the rewind replaced.
     rewind: Option<i64>,
@@ -542,6 +545,7 @@ impl PartitionState {
             stored: None,
             generation: 0,
             resume: None,
+            abandoned: None,
             rewind: None,
             moved: false,
             retried: Vec::new(),
@@ -557,6 +561,9 @@ impl PartitionState {
 
     /// Opens a fresh generation, forgetting every offset of the one before it.
     fn supersede(&mut self) {
+        if self.is_uncommitted() {
+            self.abandoned = self.abandoned.max(self.stored);
+        }
         self.generation += 1;
         self.outstanding.clear();
         self.retried.clear();
@@ -567,6 +574,12 @@ impl PartitionState {
         self.stored = None;
         self.rewind = None;
         self.lost = None;
+    }
+
+    /// Whether the settled position is past the last one committed.
+    fn is_uncommitted(&self) -> bool {
+        self.stored
+            .is_some_and(|stored| self.resume.is_none_or(|resume| stored >= resume))
     }
 
     /// Whether the record at `offset` was given up.
@@ -1517,6 +1530,9 @@ impl CommitTracker {
                 }
             }
         }
+        if state.abandoned.is_some_and(|offset| offset < settled.next) {
+            state.abandoned = None;
+        }
         if state.generation == settled.slot.generation {
             // A rejection outlives the commit that covers it: its letter follows the settle,
             // and that commit may come in between.
@@ -1741,11 +1757,34 @@ impl CommitTracker {
             .expect("commit tracker mutex poisoned")
             .states
             .iter()
-            .any(|state| {
-                state
-                    .stored
-                    .is_some_and(|stored| state.resume.is_none_or(|resume| stored >= resume))
-            })
+            .any(PartitionState::is_uncommitted)
+    }
+
+    /// As [`has_uncommitted`](Self::has_uncommitted), for a subscription that closes: from here
+    /// on [`has_abandoned`](Self::has_abandoned) tells of what it still had to commit.
+    pub(crate) fn close_uncommitted(&self) -> bool {
+        let mut partitions = self
+            .partitions
+            .lock()
+            .expect("commit tracker mutex poisoned");
+        let mut uncommitted = false;
+        for state in &mut partitions.states {
+            state.abandoned = None;
+            uncommitted |= state.is_uncommitted();
+        }
+        drop(partitions);
+        uncommitted
+    }
+
+    /// Whether a partition was taken back, by an aborted window, a seek or a revoke, from a
+    /// settled position that no commit has covered.
+    pub(crate) fn has_abandoned(&self) -> bool {
+        self.partitions
+            .lock()
+            .expect("commit tracker mutex poisoned")
+            .states
+            .iter()
+            .any(|state| state.abandoned.is_some())
     }
 
     /// A waiter for the next stored-position advance. Create it BEFORE checking the awaited
@@ -2295,6 +2334,28 @@ mod tests {
         let replayed = tracker.delivered(&topic(), 0, 4);
         assert_eq!(tracker.read_position(replayed), replay);
         assert_eq!(settle_in(&tracker, 4, replayed), Some(4));
+    }
+
+    #[test]
+    fn a_position_taken_back_is_abandoned_until_a_commit_covers_it() {
+        let tracker = CommitTracker::default();
+        let pulled = tracker.delivered(&topic(), 0, 4);
+        settle_in(&tracker, 4, pulled);
+        assert!(tracker.close_uncommitted());
+        assert!(!tracker.has_abandoned(), "still there to commit");
+        let taken = tracker.settled();
+        tracker.reposition(&topic(), 0);
+        assert!(!tracker.has_uncommitted() && tracker.has_abandoned());
+
+        // The commit was under way when the partition moved.
+        tracker.committed(&taken[0]);
+        assert!(!tracker.has_abandoned());
+
+        let pulled = tracker.delivered(&topic(), 0, 5);
+        settle_in(&tracker, 5, pulled);
+        tracker.committed(&tracker.settled()[0]);
+        tracker.reposition(&topic(), 0);
+        assert!(!tracker.has_abandoned(), "all of it was committed");
     }
 
     #[test]
