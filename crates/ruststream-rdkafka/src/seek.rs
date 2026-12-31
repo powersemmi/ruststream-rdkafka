@@ -180,7 +180,8 @@ impl KafkaPosition {
 /// ) -> HandlerOutcome {
 ///     tracing::info!(payment.id, partition = position.partition(), offset = position.offset());
 ///     let entry = Entry { payment_id: payment.id };
-///     if ledger.message(&entry).source(position).publish().await.is_err() {
+///     if let Err(err) = ledger.message(&entry).source(position).publish().await {
+///         tracing::warn!(payment.id, error = %err, "ledger entry not published");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()

@@ -2362,8 +2362,7 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
         while source.tracker.has_uncommitted() {
             let phase_changed = pipeline.phase_changed.notified();
             match commit_idle(&pipeline).await {
-                Ok(true) => {
-                    // The pipeline is free and still took nothing along.
+                Ok(true) if pipeline.publisher.state().refused_unsourced() => {
                     if source.tracker.has_uncommitted() {
                         say_unconfirmed(
                             &pipeline.id,
@@ -2374,6 +2373,8 @@ pub(crate) fn farewell(tracker: &CommitTracker, commit: &Commit, topic: &str) {
                     }
                     break;
                 }
+                // A delivery that settled while the commit was under way is not in it.
+                Ok(true) => continue,
                 Ok(false) => {}
                 Err(err) => {
                     warn!(
@@ -5324,6 +5325,46 @@ mod tests {
             line.contains("pipeline=unsourced") && line.contains("topic=in"),
             "{line}"
         );
+    }
+
+    /// A delivery that outlives its subscription may settle while the farewell's commit waits for
+    /// its answer: the farewell commits that one too.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_farewell_commits_what_settles_during_its_commit() {
+        let (log, _guard) = capture();
+        let broker = KafkaBroker::new(["localhost:9092"])
+            .connect_in_process()
+            .await
+            .expect("connect in process");
+        for _ in 0..2 {
+            broker
+                .publisher(KafkaPublish::default())
+                .publish(OutgoingMessage::new("in", b"input"), None)
+                .await
+                .expect("publish an input");
+        }
+        let pipeline = KafkaEosPublish::new("during")
+            .commit_interval(Duration::from_secs(10))
+            .pair(&broker)
+            .await
+            .expect("pair");
+        let mut subscriber = reading(&broker, "during", "during").await;
+        let [first, second] = <[_; 2]>::try_from(read(&mut subscriber, 2).await).expect("two");
+        first.ack().await.expect("settle");
+        let (answer, given) = model::Answer::kept();
+        *pipeline.inner.answer.lock().expect("answer") = Some(answer);
+        drop(subscriber);
+        while pipeline.inner.answer.lock().expect("answer").is_some() {
+            yield_now().await;
+        }
+        second.ack().await.expect("settle");
+        given.send(()).expect("the commit waits");
+        let cluster = broker.state().in_process().expect("in process").clone();
+        broker.shutdown().await.expect("shutdown");
+
+        assert_eq!(log.of("WARN"), [""; 0]);
+        assert_eq!(cluster.committed("during", "in", 0), Some(2));
     }
 
     /// A window that holds a record behind the refused one could never commit: it aborts at
