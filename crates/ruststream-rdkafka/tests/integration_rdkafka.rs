@@ -465,7 +465,10 @@ async fn a_record_the_client_refuses_spares_the_next_transaction() {
     );
     publisher.abort().await.expect("abort the refused record");
 
-    publish_in_new_transaction(&publisher, &topic, b"next")
+    // The largest record the client takes, less its 36 bytes of framing: the topic takes it too,
+    // so no size is left for the cluster to refuse.
+    let largest = &OVER_THE_LIMIT[..19_900 - 36];
+    publish_in_new_transaction(&publisher, &topic, largest)
         .await
         .expect("publish of the next transaction");
     publisher
@@ -473,10 +476,7 @@ async fn a_record_the_client_refuses_spares_the_next_transaction() {
         .await
         .expect("commit of the next transaction");
 
-    assert_eq!(
-        committed_records(&broker, &topic).await,
-        [b"next".as_slice(), b"end"],
-    );
+    assert_eq!(committed_records(&broker, &topic).await, [largest, b"end"]);
     broker.shutdown().await.expect("shutdown");
 }
 
