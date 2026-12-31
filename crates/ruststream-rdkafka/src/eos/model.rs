@@ -69,6 +69,12 @@ impl Answer {
             done: false,
         }
     }
+
+    /// A commit that goes through and is answered once the sender says so.
+    pub(super) fn kept() -> (Self, oneshot::Sender<()>) {
+        let (sender, given) = oneshot::channel();
+        (Self { given, done: true }, sender)
+    }
 }
 
 /// What [`super::commit_answered`] answers instead of asking, where an answer is kept.

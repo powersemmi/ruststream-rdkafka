@@ -209,7 +209,8 @@ impl BuildContext<KafkaMessage> for KafkaContext {
 ///         .source(position)
 ///         .publish()
 ///         .await;
-///     if sent.is_err() {
+///     if let Err(err) = sent {
+///         tracing::warn!(orders = ?invoice.orders, error = %err, "invoice not published");
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()
