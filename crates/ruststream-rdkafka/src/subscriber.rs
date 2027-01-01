@@ -557,6 +557,8 @@ impl Subscriber for KafkaSubscriber {
     type Message = KafkaMessage;
     type Error = KafkaError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     /// Streams deliveries as they arrive; the stream yields an error item when the consumer
     /// fails (it does not end on its own - drop the subscriber to leave the group).
     ///
@@ -1181,6 +1183,7 @@ mod in_process {
 
 #[cfg(test)]
 mod tests {
+    use ruststream::FromFramework;
     use std::cell::Cell;
     #[cfg(feature = "testing")]
     use std::{future::poll_fn, pin::pin};
@@ -1245,7 +1248,11 @@ mod tests {
         for _ in 0..3 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -1315,7 +1322,11 @@ mod tests {
             .expect("pair a publisher");
         for payload in [b"0", b"1", b"2"] {
             publisher
-                .publish(OutgoingMessage::new("waiting", payload), None)
+                .send(
+                    OutgoingMessage::new("waiting", payload),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish");
         }
@@ -1370,7 +1381,11 @@ mod tests {
         for _ in 0..12 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -1416,7 +1431,11 @@ mod tests {
         for _ in 0..KEPT_BLOCKS + 8 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }

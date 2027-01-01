@@ -8,6 +8,7 @@
 //! KAFKA_TEST_URL=127.0.0.1:9092 cargo test --test suite live_eos_killed:: -- --test-threads=1
 //! ```
 
+use ruststream::FromFramework;
 use std::convert::Infallible;
 use std::env;
 use std::num::NonZeroUsize;
@@ -386,7 +387,11 @@ async fn a_subscription_does_not_fence_its_pipelines_producer() {
         .expect("publisher");
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new(&output, b"one".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&output, b"one".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     let subscriber = connected

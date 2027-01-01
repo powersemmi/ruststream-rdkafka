@@ -20,6 +20,7 @@
 //! KAFKA_TEST_URL=127.0.0.1:9092 cargo test --test suite live_publish_cost:: -- --test-threads=1
 //! ```
 
+use ruststream::FromFramework;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -87,7 +88,7 @@ where
 {
     let warm = OutgoingMessage::new(topic, BODY).with_headers(headers());
     publisher
-        .publish(warm, options)
+        .send(warm, options, FromFramework::__VALUE)
         .await
         .map_err(|err| err.to_string())
         .expect("the cluster accepts the warm-up");
@@ -95,7 +96,7 @@ where
     let msg = OutgoingMessage::new(topic, BODY).with_headers(headers());
     let before = allocations();
     publisher
-        .publish(msg, options)
+        .send(msg, options, FromFramework::__VALUE)
         .await
         .map_err(|err| err.to_string())
         .expect("the cluster accepts the publish");
@@ -127,7 +128,11 @@ async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
         .await
         .expect("pair the plain publisher");
     plain
-        .publish(OutgoingMessage::new(&input, BODY), None)
+        .send(
+            OutgoingMessage::new(&input, BODY),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("seed the input");
 
@@ -257,7 +262,11 @@ async fn a_publish_without_wire_headers_costs_what_the_raw_client_costs() {
 
     let ours = natively_spent(async || {
         publisher
-            .publish(OutgoingMessage::new(&topic, BODY), None)
+            .send(
+                OutgoingMessage::new(&topic, BODY),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .map_err(|err| err.to_string())
             .expect("the cluster accepts the publish");

@@ -15,6 +15,7 @@
 
 #![cfg(feature = "avro")]
 
+use ruststream::FromFramework;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,7 +148,11 @@ async fn seed(kafka: &str, topic: &str, payload: &[u8]) {
         .expect("connect seed");
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(topic, payload), None)
+        .send(
+            OutgoingMessage::new(topic, payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("seed");
     broker.shutdown().await.expect("seed shutdown");

@@ -4,6 +4,7 @@
 //! `retry()` is played too: the record is requeued below the cap, and at it rejected and copied to
 //! a dead letter. `KAFKA_EOS_MODEL_CASES` asks for a longer run.
 
+use ruststream::FromFramework;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -427,7 +428,10 @@ async fn retry(
         cluster.published(DEAD).len()
     };
     let before = letters();
-    let sent = pipelines.dead.publish(copy, None).await;
+    let sent = pipelines
+        .dead
+        .send(copy, None, FromFramework::__VALUE)
+        .await;
     let left = letters() > before;
     let line = match &sent {
         Ok(()) if left => format!("{} dead letter: sent", name(input)),
@@ -654,9 +658,10 @@ async fn handle(
     let publish = async |pipeline: &EosPipeline, destination: &str| {
         let options = EosOptions::default().source(position.clone());
         pipeline
-            .publish(
+            .send(
                 OutgoingMessage::new(destination, payload.as_bytes()),
                 Some(&options),
+                FromFramework::__VALUE,
             )
             .await
             .map(drop)
@@ -786,9 +791,10 @@ impl World {
                 for offset in 0..RECORDS {
                     let payload = name((at, partition, offset));
                     producer
-                        .publish(
+                        .send(
                             OutgoingMessage::new(topic, payload.as_bytes()),
                             Some(&KafkaOptions::default().partition(partition)),
+                            FromFramework::__VALUE,
                         )
                         .await
                         .expect("publish an input");

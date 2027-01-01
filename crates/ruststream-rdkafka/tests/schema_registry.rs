@@ -5,6 +5,7 @@
 
 #![cfg(feature = "schema-registry")]
 
+use ruststream::FromFramework;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -517,9 +518,10 @@ async fn live_json_frame_and_transcode_end_to_end() {
         .expect("connect seed");
     seed_broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(&trigger, format!(r#"{{"id":{marker}}}"#).as_bytes()),
             None,
+            FromFramework::__VALUE,
         )
         .await
         .expect("seed trigger");

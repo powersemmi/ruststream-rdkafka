@@ -1605,6 +1605,7 @@ impl ConnectedKafkaBroker {
 
 #[cfg(test)]
 mod tests {
+    use ruststream::FromFramework;
     use std::error::Error as StdError;
     use std::iter::successors;
 
@@ -1719,9 +1720,10 @@ mod tests {
 
         let publisher = broker.publisher(KafkaPublish::default());
         publisher
-            .publish(
+            .send(
                 OutgoingMessage::new("ruststream-lazy-producer", b"one".as_slice()),
                 None,
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish");

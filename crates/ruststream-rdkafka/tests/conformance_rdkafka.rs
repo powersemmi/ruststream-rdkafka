@@ -7,6 +7,7 @@
 // The suites take higher-ranked closures that method paths cannot satisfy.
 #![allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
 
+use ruststream::FromFramework;
 use std::time::Duration;
 
 use ruststream::conformance::harness::InProcessBroker;
@@ -312,7 +313,11 @@ async fn warm_up_group_coordinator(url: &str) {
         .expect("warm-up subscribe");
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(&scratch, b"warm-up"), None)
+        .send(
+            OutgoingMessage::new(&scratch, b"warm-up"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("warm-up publish");
     let mut stream = Box::pin(subscriber.stream());

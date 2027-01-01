@@ -4,6 +4,7 @@
 //! The scenarios about a held position run against a real Kafka too, from
 //! `live_subscription_start`.
 
+use ruststream::FromFramework;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -64,7 +65,11 @@ async fn publish(broker: &ConnectedKafkaBroker, topic: &str, count: u32) {
     let publisher = broker.publisher(KafkaPublish::default());
     for n in 0..count {
         publisher
-            .publish(OutgoingMessage::new(topic, n.to_string().as_bytes()), None)
+            .send(
+                OutgoingMessage::new(topic, n.to_string().as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish");
     }

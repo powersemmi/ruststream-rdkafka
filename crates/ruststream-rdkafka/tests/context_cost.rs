@@ -10,6 +10,7 @@
 
 #![cfg(feature = "testing")]
 
+use ruststream::FromFramework;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -43,9 +44,10 @@ async fn context() -> KafkaContext {
     headers.insert(Str::from_static(PARTITION_KEY_HEADER), "order-1");
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new("orders", b"{\"id\":1}").with_headers(headers),
             None,
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish");

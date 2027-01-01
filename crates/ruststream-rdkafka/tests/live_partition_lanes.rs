@@ -7,6 +7,7 @@
 
 #![cfg(feature = "testing")]
 
+use ruststream::FromFramework;
 use std::fmt::{Debug, Display};
 use std::process;
 use std::time::{Duration, Instant};
@@ -87,7 +88,11 @@ async fn bill(
     let output = format!("lanes-out-{}", process::id());
     let payload = id.to_string();
     let published = lane
-        .publish(OutgoingMessage::new(&output, payload.as_bytes()), None)
+        .send(
+            OutgoingMessage::new(&output, payload.as_bytes()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .map_err(PublishMessageError::into_error);
     if answer(id, partition, "publish", published).is_err() {

@@ -9,6 +9,7 @@
 //! The stand's coordinator looks for transactions past their time once a minute, so a test that
 //! waits for it to abort one takes about that long.
 
+use ruststream::FromFramework;
 use std::convert::Infallible;
 use std::future::pending;
 use std::mem;
@@ -78,7 +79,11 @@ fn read_until(
 async fn record(publisher: &KafkaTransactionalPublisher, topic: &str, id: u64) {
     let payload = serde_json::to_vec(&Chunk { id }).expect("encode");
     publisher
-        .publish(OutgoingMessage::new(topic, &payload), None)
+        .send(
+            OutgoingMessage::new(topic, &payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
 }

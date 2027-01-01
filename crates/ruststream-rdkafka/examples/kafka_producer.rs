@@ -12,14 +12,22 @@
 //! cargo run --example kafka_producer
 //! ```
 
+use std::error::Error;
+
 use ruststream::{Broker, ConnectedBroker};
 use ruststream_rdkafka::KafkaPublish;
 
 // --8<-- [start:producer]
-use ruststream::{HeaderMap, OutgoingMessage, PublishMessageError, Publisher};
+use ruststream::runtime::{PublishError, PublishExt};
+use ruststream::{HeaderMap, Outgoing, Serialized};
 use ruststream_rdkafka::{
-    KafkaBroker, KafkaError, KafkaOptions, KafkaPublisher, PARTITION_KEY_HEADER,
+    KafkaBroker, KafkaError, KafkaPublishSteps, KafkaPublisher, PARTITION_KEY_HEADER,
 };
+
+// An order that is already the bytes of its record.
+#[derive(Serialized, Outgoing)]
+#[outgoing(name = "orders")]
+struct Order(Vec<u8>);
 
 // The partition-key header becomes the record's native key on publish, so Kafka itself routes
 // every message for one tenant to one partition (and therefore to one consumer, in order).
@@ -27,43 +35,38 @@ async fn publish_keyed(
     publisher: &KafkaPublisher,
     id: u64,
     tenant: &str,
-) -> Result<(), KafkaError> {
+) -> Result<(), PublishError<KafkaError>> {
     let mut headers = HeaderMap::new();
     headers.insert(PARTITION_KEY_HEADER, tenant.to_owned());
     let payload = format!(r#"{{"id":{id},"tenant":"{tenant}"}}"#);
     publisher
-        .publish(
-            OutgoingMessage::new("orders", payload.as_bytes()).with_headers(headers),
-            None,
-        )
+        .message(&Order(payload.into_bytes()))
+        .with_headers(headers)
+        .publish()
         .await
-        .map_err(PublishMessageError::into_error)
 }
 // --8<-- [end:producer]
 
 // --8<-- [start:partition]
 // The partition is a per-record setting, so it travels as one: the publisher targets that
 // partition explicitly, winning over the partitioner and the record key. The partition must
-// exist, or the publish fails. On a publish builder the same setting is the `.partition(..)`
-// step.
+// exist, or the publish fails.
 async fn publish_pinned(
     publisher: &KafkaPublisher,
     id: u64,
     partition: i32,
-) -> Result<(), KafkaError> {
+) -> Result<(), PublishError<KafkaError>> {
     let payload = format!(r#"{{"id":{id},"tenant":"pinned"}}"#);
     publisher
-        .publish(
-            OutgoingMessage::new("orders", payload.as_bytes()),
-            Some(&KafkaOptions::default().partition(partition)),
-        )
+        .message(&Order(payload.into_bytes()))
+        .partition(partition)
+        .publish()
         .await
-        .map_err(PublishMessageError::into_error)
 }
 // --8<-- [end:partition]
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<(), KafkaError> {
+async fn main() -> Result<(), Box<dyn Error>> {
     // `new` is pure configuration; `connect` does the I/O and yields the connected form, the
     // only place a live publisher comes from.
     let connected = KafkaBroker::new(["localhost:9092"]).connect().await?;

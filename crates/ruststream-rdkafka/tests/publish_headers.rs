@@ -6,6 +6,7 @@
 //! because content equality and addresses cannot tell a hand-over from a copy.
 #![cfg(all(feature = "protobuf", feature = "testing"))]
 
+use ruststream::FromFramework;
 use ruststream::testing::InProcess as _;
 use ruststream::{HeaderMap, OutgoingMessage, PublishPolicy, Publisher};
 use ruststream_rdkafka::{KafkaBroker, KafkaFramedPublish, KafkaPublish, SchemaRegistry};
@@ -59,7 +60,11 @@ async fn registry() -> (MockServer, SchemaRegistry) {
 /// the topic's own log entry already resolved by a warm-up publish before the count.
 async fn spent<P: Publisher>(publisher: &P, topic: &str, headers: HeaderMap) -> usize {
     publisher
-        .publish(OutgoingMessage::new(topic, BARE), None)
+        .send(
+            OutgoingMessage::new(topic, BARE),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .map_err(|err| err.to_string())
         .expect("the in-process mode accepts the warm-up");
@@ -67,7 +72,7 @@ async fn spent<P: Publisher>(publisher: &P, topic: &str, headers: HeaderMap) -> 
     let msg = OutgoingMessage::new(topic, BARE).with_headers(headers);
     let before = allocations();
     publisher
-        .publish(msg, None)
+        .send(msg, None, FromFramework::__VALUE)
         .await
         .map_err(|err| err.to_string())
         .expect("the in-process mode accepts the publish");

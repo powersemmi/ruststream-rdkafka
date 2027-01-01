@@ -4,6 +4,7 @@
 //!
 //! Every test is a no-op unless `KAFKA_TEST_URL` points at a cluster (see `just test-brokers`).
 
+use ruststream::FromFramework;
 use std::collections::HashSet;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,9 +64,10 @@ async fn connected(url: &str) -> ConnectedKafkaBroker {
 async fn publish_to(broker: &ConnectedKafkaBroker, topic: &str, partition: i32, payload: &str) {
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(topic, payload.as_bytes()),
             Some(&KafkaOptions::default().partition(partition)),
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish");

@@ -11,6 +11,7 @@
 //! across subscriber restarts, the commit modes, start offsets, native-key partitioning over
 //! topics with several partitions, and transactions.
 
+use ruststream::FromFramework;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -125,7 +126,11 @@ where
 async fn publish(broker: &ConnectedKafkaBroker, topic: &str, payload: &[u8]) {
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(topic, payload), None)
+        .send(
+            OutgoingMessage::new(topic, payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
 }
@@ -147,9 +152,10 @@ async fn round_trip_with_headers_and_key() {
     headers.insert(PARTITION_KEY_HEADER, "order-1");
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(&topic, b"{}").with_headers(headers),
             None,
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish");
@@ -306,9 +312,10 @@ async fn the_record_size_limit_counts_framing_and_headers() {
     for (payload, accepted) in [(fits, true), (fits + 1, false)] {
         let body = vec![0u8; payload];
         let sent = publisher
-            .publish(
+            .send(
                 OutgoingMessage::new(&topic, body.as_slice()).with_headers(headers.clone()),
                 None,
+                FromFramework::__VALUE,
             )
             .await;
         assert_eq!(
@@ -350,7 +357,11 @@ async fn publish_in_new_transaction(
 ) -> Result<(), KafkaError> {
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new(topic, payload), None)
+        .send(
+            OutgoingMessage::new(topic, payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .map_err(PublishMessageError::into_error)
 }
@@ -416,7 +427,11 @@ async fn the_transaction_after_a_refused_record_fails_once() {
 
     publisher.begin_transaction().await.expect("begin");
     let (sent, committed) = futures::join!(
-        publisher.publish(OutgoingMessage::new(&topic, b"unlooked".as_slice()), None),
+        publisher.send(
+            OutgoingMessage::new(&topic, b"unlooked".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ),
         publisher.commit(),
     );
     sent.expect_err("the publish reports the failure");
@@ -609,9 +624,10 @@ async fn shared_key_lands_on_one_partition() {
         headers.insert(PARTITION_KEY_HEADER, "same-key");
         broker
             .publisher(KafkaPublish::default())
-            .publish(
+            .send(
                 OutgoingMessage::new(&topic, format!("k{i}").as_bytes()).with_headers(headers),
                 None,
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish");
@@ -1064,13 +1080,14 @@ async fn keyed_worker_lanes_preserve_per_key_order() {
             headers.insert(PARTITION_KEY_HEADER, key.clone());
             broker
                 .publisher(KafkaPublish::default())
-                .publish(
+                .send(
                     OutgoingMessage::new(
                         "e2e-keyed-lanes",
                         format!(r#"{{"key":"{key}","seq":{seq}}}"#).as_bytes(),
                     )
                     .with_headers(headers),
                     None,
+                    FromFramework::__VALUE,
                 )
                 .await
                 .expect("publish");
@@ -1162,13 +1179,14 @@ async fn partition_lanes_preserve_partition_order_across_keys() {
         headers.insert(PARTITION_KEY_HEADER, key.clone());
         broker
             .publisher(KafkaPublish::default())
-            .publish(
+            .send(
                 OutgoingMessage::new(
                     "e2e-partition-lanes",
                     format!(r#"{{"key":"{key}","seq":{seq}}}"#).as_bytes(),
                 )
                 .with_headers(headers),
                 None,
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish");
@@ -1244,12 +1262,20 @@ async fn partition_scoped_transactions_run_independently() {
 
     // Another partition's publisher owns its own id and transacts independently.
     p1.begin_transaction().await.expect("begin p1");
-    p0.publish(OutgoingMessage::new(&topic, b"from-p0".as_slice()), None)
-        .await
-        .expect("publish p0");
-    p1.publish(OutgoingMessage::new(&topic, b"from-p1".as_slice()), None)
-        .await
-        .expect("publish p1");
+    p0.send(
+        OutgoingMessage::new(&topic, b"from-p0".as_slice()),
+        None,
+        FromFramework::__VALUE,
+    )
+    .await
+    .expect("publish p0");
+    p1.send(
+        OutgoingMessage::new(&topic, b"from-p1".as_slice()),
+        None,
+        FromFramework::__VALUE,
+    )
+    .await
+    .expect("publish p1");
 
     // Commit in the reverse order of the begins: the transactions do not entangle.
     p1.commit().await.expect("commit p1");
@@ -1456,9 +1482,10 @@ async fn the_partition_setting_places_the_record() {
 
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(&topic, b"placed".as_slice()),
             Some(&KafkaOptions::default().partition(1)),
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish placed");
@@ -1470,9 +1497,10 @@ async fn the_partition_setting_places_the_record() {
 
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(&topic, b"other".as_slice()),
             Some(&KafkaOptions::default().partition(0)),
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish other");
@@ -1497,9 +1525,10 @@ async fn manual_assignment_consumes_only_the_assigned_partition() {
     for (payload, partition) in [(b"p0".as_slice(), 0), (b"p1", 1)] {
         broker
             .publisher(KafkaPublish::default())
-            .publish(
+            .send(
                 OutgoingMessage::new(&topic, payload),
                 Some(&KafkaOptions::default().partition(partition)),
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish pinned");
@@ -1664,9 +1693,10 @@ async fn manual_assignment_composes_with_partition_lanes() {
             let payload = format!(r#"{{"partition":{partition},"seq":{seq}}}"#);
             broker
                 .publisher(KafkaPublish::default())
-                .publish(
+                .send(
                     OutgoingMessage::new(&topic, payload.as_bytes()),
                     Some(&KafkaOptions::default().partition(partition)),
+                    FromFramework::__VALUE,
                 )
                 .await
                 .expect("publish");
@@ -2108,7 +2138,11 @@ async fn ctx_extractors_inject_delivery_fields() {
         let payload = format!(r#"{{"partition":0,"seq":{seq}}}"#);
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new(&topic, payload.as_bytes()), None)
+            .send(
+                OutgoingMessage::new(&topic, payload.as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish");
     }
@@ -2168,7 +2202,11 @@ async fn forward_through_lane<L: PartitionLanes>(
     publisher.begin_transaction().await?;
     let payload = format!(r#"{{"partition":{},"seq":{}}}"#, order.partition, order.seq);
     if let Err(err) = publisher
-        .publish(OutgoingMessage::new(topic, payload.as_bytes()), None)
+        .send(
+            OutgoingMessage::new(topic, payload.as_bytes()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
     {
         publisher.abort().await.ok();
@@ -2210,7 +2248,11 @@ async fn a_lanes_slot_publishes_through_its_partition_transaction() {
         let payload = format!(r#"{{"partition":0,"seq":{seq}}}"#);
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new(&input, payload.as_bytes()), None)
+            .send(
+                OutgoingMessage::new(&input, payload.as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish input");
     }
@@ -2287,7 +2329,11 @@ async fn eos_publishing_handler_replies_ride_the_window() {
         let payload = format!(r#"{{"partition":0,"seq":{seq}}}"#);
         producer
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new(&input, payload.as_bytes()), None)
+            .send(
+                OutgoingMessage::new(&input, payload.as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish input");
     }
@@ -3063,7 +3109,11 @@ async fn a_transaction_is_invisible_until_it_commits_and_an_abort_discards_it() 
 
     // With nothing open the handle publishes like a plain one.
     publisher
-        .publish(OutgoingMessage::new(&topic, b"plain".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&topic, b"plain".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("plain publish");
     let msg = next_message(&mut stream).await;
@@ -3073,7 +3123,11 @@ async fn a_transaction_is_invisible_until_it_commits_and_an_abort_discards_it() 
     // Open: the record is on the partition, and the reader must still not see it.
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new(&topic, b"committed".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&topic, b"committed".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish inside the transaction");
     assert!(
@@ -3098,12 +3152,20 @@ async fn a_transaction_is_invisible_until_it_commits_and_an_abort_discards_it() 
         .await
         .expect("begin the aborted window");
     publisher
-        .publish(OutgoingMessage::new(&topic, b"aborted".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&topic, b"aborted".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish into the aborted window");
     publisher.abort().await.expect("abort");
     publisher
-        .publish(OutgoingMessage::new(&topic, b"after".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&topic, b"after".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish after the abort");
     let msg = next_message(&mut stream).await;
@@ -3397,7 +3459,11 @@ async fn a_transactional_publisher_errors_after_the_connection_closes() {
     // compiler cannot hold: every surface of it must say so rather than succeed against a dead
     // connection.
     let sent = publisher
-        .publish(OutgoingMessage::new(&topic, b"after".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&topic, b"after".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect_err("a publish after shutdown must fail")
         .into_error();
@@ -3462,8 +3528,16 @@ async fn queue_timeout_turns_the_wait_for_local_queue_space_into_an_error() {
     let bounded =
         broker.publisher(KafkaPublish::default().queue_timeout(Duration::from_millis(250)));
     let (first, second) = tokio::join!(
-        bounded.publish(OutgoingMessage::new(&topic, b"held".as_slice()), None),
-        bounded.publish(OutgoingMessage::new(&topic, b"refused".as_slice()), None),
+        bounded.send(
+            OutgoingMessage::new(&topic, b"held".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ),
+        bounded.send(
+            OutgoingMessage::new(&topic, b"refused".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ),
     );
     assert_eq!(
         usize::from(first.is_err()) + usize::from(second.is_err()),
@@ -3483,8 +3557,16 @@ async fn queue_timeout_turns_the_wait_for_local_queue_space_into_an_error() {
     // Without the bound the wait is the natural back-pressure: both records go out.
     let patient = broker.publisher(KafkaPublish::default());
     let (first, second) = tokio::join!(
-        patient.publish(OutgoingMessage::new(&topic, b"one".as_slice()), None),
-        patient.publish(OutgoingMessage::new(&topic, b"two".as_slice()), None),
+        patient.send(
+            OutgoingMessage::new(&topic, b"one".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ),
+        patient.send(
+            OutgoingMessage::new(&topic, b"two".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ),
     );
     first.expect("an unbounded publish waits for space");
     second.expect("an unbounded publish waits for space");

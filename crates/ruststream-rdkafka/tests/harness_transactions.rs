@@ -3,6 +3,7 @@
 
 #![cfg(feature = "testing")]
 
+use ruststream::FromFramework;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -174,7 +175,11 @@ async fn bill_lane(
     }
     let payload = format!(r#"{{"order_id":{}}}"#, order.id);
     if publisher
-        .publish(OutgoingMessage::new("lane-items", payload.as_bytes()), None)
+        .send(
+            OutgoingMessage::new("lane-items", payload.as_bytes()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .is_err()
     {
@@ -232,7 +237,11 @@ async fn bill_in_lane(
     }
     let payload = format!(r#"{{"order_id":{}}}"#, order.id);
     if publisher
-        .publish(OutgoingMessage::new("lane-items", payload.as_bytes()), None)
+        .send(
+            OutgoingMessage::new("lane-items", payload.as_bytes()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .is_err()
     {

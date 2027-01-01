@@ -41,7 +41,8 @@ use ruststream::runtime::{
     BatchPublishTransform, ForReply, Outgoing, PublishContext, PublishTransform, Reads,
 };
 use ruststream::{
-    Lend, OutgoingMessage, PairError, PublishPolicy, Publisher, Str, TransactionalPublisher as _,
+    FromFramework, Lend, OutgoingMessage, PairError, PublishPolicy, Publisher, Str,
+    TransactionalPublisher as _,
 };
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -3118,10 +3119,11 @@ impl Publisher for EosPipeline {
     ///
     /// Panics when the internal window mutex is poisoned, which requires a prior panic
     /// inside the pipeline (an invariant violation, not an operational failure).
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> KafkaOutcome<'msg> {
         // A run-time check because the core hands a publisher its settings as an option every
         // publish may leave empty: a reply is published with whatever the mount site's transforms
@@ -3239,9 +3241,10 @@ mod tests {
 
         let (subscriber, source) = subscribed_position(&broker, "paired-twice").await;
         first
-            .publish(
+            .send(
                 OutgoingMessage::new("paired-out", b"output"),
                 Some(&EosOptions::default().source(source)),
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish into a window");
@@ -3292,9 +3295,10 @@ mod tests {
         let (_subscriber, source) = subscribed_position(&broker, "dropped-opening").await;
         publisher.begin_transaction().await.expect("begin");
         publisher
-            .publish(
+            .send(
                 OutgoingMessage::new("dropped-opening", b"x".as_slice()),
                 None,
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish");
@@ -3344,7 +3348,11 @@ mod tests {
             .expect("subscribe");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let delivery = pin!(subscriber.stream())
@@ -3359,7 +3367,11 @@ mod tests {
             .expect("the delivery names its source");
         let options = EosOptions::default().source(source);
         pipeline
-            .publish(OutgoingMessage::new("out", b"output"), Some(&options))
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                Some(&options),
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish into the window");
         delivery.ack().await.expect("settle");
@@ -3412,7 +3424,11 @@ mod tests {
             .expect("subscribe");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let delivery = pin!(subscriber.stream())
@@ -3427,7 +3443,11 @@ mod tests {
             .expect("the delivery names its source");
         let options = EosOptions::default().source(source);
         pipeline
-            .publish(OutgoingMessage::new("out", b"output"), Some(&options))
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                Some(&options),
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish into the window");
 
@@ -3451,7 +3471,11 @@ mod tests {
     ) -> (KafkaSubscriber, RecordPosition) {
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(broker, pipeline, pipeline).await;
@@ -3486,7 +3510,11 @@ mod tests {
             .expect("connect in process");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(&broker, "warned", "warned").await;
@@ -3513,9 +3541,10 @@ mod tests {
             .expect("pair");
         copies.begin().await.expect("begin");
         copies
-            .publish(
+            .send(
                 OutgoingMessage::new("dead", b"input").with_headers(headers),
                 None,
+                FromFramework::__VALUE,
             )
             .await
             .expect("joins the transaction");
@@ -3545,9 +3574,10 @@ mod tests {
             tracker.declare_cap(NonZeroU32::new(1));
             let too_large = vec![0; 2_000_000];
             let refused = pipeline
-                .publish(
+                .send(
                     OutgoingMessage::new("out", &too_large),
                     Some(&EosOptions::default().source(delivery.record_position())),
+                    FromFramework::__VALUE,
                 )
                 .await;
             assert!(refused.is_err(), "the cluster takes no record this large");
@@ -3590,9 +3620,10 @@ mod tests {
         tracker.declare_cap(NonZeroU32::new(1));
         let too_large = vec![0; 2_000_000];
         let refused = pipeline
-            .publish(
+            .send(
                 OutgoingMessage::new("out", &too_large),
                 Some(&EosOptions::default().source(delivery.record_position())),
+                FromFramework::__VALUE,
             )
             .await;
         assert!(refused.is_err(), "the cluster takes no record this large");
@@ -3625,7 +3656,11 @@ mod tests {
     ) -> (KafkaSubscriber, KafkaMessage) {
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(broker, id, id).await;
@@ -3684,7 +3719,11 @@ mod tests {
         let (_subscriber, source) = subscribed_position(&broker, "held-opening").await;
         publisher.begin_transaction().await.expect("begin");
         publisher
-            .publish(OutgoingMessage::new("held-opening", b"x".as_slice()), None)
+            .send(
+                OutgoingMessage::new("held-opening", b"x".as_slice()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish");
         // The abort goes unanswered, so the next begin has it to settle first and takes a while.
@@ -3748,7 +3787,11 @@ mod tests {
         let mut slow = reading(&broker, "slow", "grouped").await;
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut fast = pin!(fast.stream());
@@ -3762,9 +3805,10 @@ mod tests {
                 .and_then(decode_source)
                 .expect("the delivery names its source");
             pipeline
-                .publish(
+                .send(
                     OutgoingMessage::new("out", b"output"),
                     Some(&EosOptions::default().source(source)),
+                    FromFramework::__VALUE,
                 )
                 .await
                 .expect("publish into the window");
@@ -3810,7 +3854,11 @@ mod tests {
         for payload in [b"first", b"other"] {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", payload), None)
+                .send(
+                    OutgoingMessage::new("in", payload),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -3863,7 +3911,11 @@ mod tests {
         let send = async |topic: &'static str| {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new(topic, b"input"), None)
+                .send(
+                    OutgoingMessage::new(topic, b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         };
@@ -3941,7 +3993,11 @@ mod tests {
         for topic in ["in", "other"] {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new(topic, b"input"), None)
+                .send(
+                    OutgoingMessage::new(topic, b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -3997,9 +4053,10 @@ mod tests {
     #[cfg(feature = "testing")]
     async fn publish_for(pipeline: &EosPipeline, source: RecordPosition) -> Result<(), String> {
         let sent = pipeline
-            .publish(
+            .send(
                 OutgoingMessage::new("out", b"output"),
                 Some(&EosOptions::default().source(source)),
+                FromFramework::__VALUE,
             )
             .await;
         // The whole chain, as a handler's log prints it.
@@ -4100,7 +4157,11 @@ mod tests {
         for topic in ["in", "other"] {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new(topic, b"input"), None)
+                .send(
+                    OutgoingMessage::new(topic, b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -4165,7 +4226,11 @@ mod tests {
         let mut subscriber = reading(&broker, "crossed", "own").await;
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let delivery = pin!(subscriber.stream())
@@ -4179,12 +4244,20 @@ mod tests {
             .and_then(decode_source)
             .expect("the delivery names its source");
         let options = EosOptions::default().source(source);
-        own.publish(OutgoingMessage::new("own-out", b"output"), Some(&options))
-            .await
-            .expect("publish into its own pipeline");
+        own.send(
+            OutgoingMessage::new("own-out", b"output"),
+            Some(&options),
+            FromFramework::__VALUE,
+        )
+        .await
+        .expect("publish into its own pipeline");
 
         let refused = other
-            .publish(OutgoingMessage::new("other-out", b"output"), Some(&options))
+            .send(
+                OutgoingMessage::new("other-out", b"output"),
+                Some(&options),
+                FromFramework::__VALUE,
+            )
             .await
             .map(drop)
             .map_err(|err| err.to_string());
@@ -4220,7 +4293,11 @@ mod tests {
             .expect("pair");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(&broker, "owned", "owner").await;
@@ -4246,7 +4323,11 @@ mod tests {
             .expect("pair");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(&broker, "late", "late").await;
@@ -4282,7 +4363,11 @@ mod tests {
             .expect("pair");
 
         let refused = pipeline
-            .publish(OutgoingMessage::new("out", b"output"), None)
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .map(drop)
             .expect_err("it names no source");
@@ -4334,16 +4419,21 @@ mod tests {
         let mut second = reading(&broker, "second", "by-hand").await;
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let _first = pin!(first.stream()).next().await.expect("a delivery");
         let _second = pin!(second.stream()).next().await.expect("a delivery");
 
         let refused = pipeline
-            .publish(
+            .send(
                 OutgoingMessage::new("out", b"output"),
                 Some(&EosOptions::default().source(RecordPosition::new("in", 0, 0))),
+                FromFramework::__VALUE,
             )
             .await
             .map(drop)
@@ -4389,7 +4479,11 @@ mod tests {
                 for topic in records {
                     broker
                         .publisher(KafkaPublish::default())
-                        .publish(OutgoingMessage::new(topic, b"input"), None)
+                        .send(
+                            OutgoingMessage::new(topic, b"input"),
+                            None,
+                            FromFramework::__VALUE,
+                        )
                         .await
                         .expect("publish the input");
                 }
@@ -4730,7 +4824,11 @@ mod tests {
         for topic in ["in", "in", "in", "other"] {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new(topic, b"input"), None)
+                .send(
+                    OutgoingMessage::new(topic, b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -4866,7 +4964,11 @@ mod tests {
             };
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
             let delivery = read(&mut subscriber, 1).await.pop().expect("one");
@@ -4892,7 +4994,11 @@ mod tests {
         for record in 0..40 {
             let name = format!("out-{record}");
             owner
-                .publish(OutgoingMessage::new(name.as_str(), b"output"), None)
+                .send(
+                    OutgoingMessage::new(name.as_str(), b"output"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect_err("no source");
         }
@@ -4982,7 +5088,11 @@ mod tests {
         for _ in 0..2 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -5030,7 +5140,11 @@ mod tests {
             let (broker, owner, foreign, _subscriber, deliveries) = two_pipelines().await;
             let refusing = if by_owner { &owner } else { &foreign };
             refusing
-                .publish(OutgoingMessage::new("out", b"output"), None)
+                .send(
+                    OutgoingMessage::new("out", b"output"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect_err("no source");
             for delivery in deliveries {
@@ -5050,7 +5164,11 @@ mod tests {
     async fn a_refused_source_less_record_stops_a_commit_before_its_transaction() {
         let (_broker, pipeline, _subscriber, delivery) = one_delivery("unbegun").await;
         pipeline
-            .publish(OutgoingMessage::new("out", b"output"), None)
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect_err("no source");
         delivery.ack().await.expect("settle");
@@ -5068,7 +5186,11 @@ mod tests {
         pipeline.inner.publisher.begin().await.expect("begin");
         leave_a_commit_unanswered(&pipeline);
         pipeline
-            .publish(OutgoingMessage::new("out", b"output"), None)
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect_err("no source");
         delivery.ack().await.expect("settle");
@@ -5127,9 +5249,10 @@ mod tests {
         for partition in 0..2 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(
+                .send(
                     OutgoingMessage::new("in", b"input"),
                     Some(&KafkaOptions::default().partition(partition)),
+                    FromFramework::__VALUE,
                 )
                 .await
                 .expect("publish an input");
@@ -5169,7 +5292,11 @@ mod tests {
             .expect("connect in process");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish an input");
         let pipeline = KafkaEosPublish::new("late")
@@ -5209,7 +5336,11 @@ mod tests {
             .expect("connect in process");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish an input");
         let pipeline = KafkaEosPublish::new("aborted")
@@ -5278,9 +5409,10 @@ mod tests {
         for partition in 0..2 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(
+                .send(
                     OutgoingMessage::new("in", b"input"),
                     Some(&KafkaOptions::default().partition(partition)),
+                    FromFramework::__VALUE,
                 )
                 .await
                 .expect("publish an input");
@@ -5318,7 +5450,11 @@ mod tests {
             .expect("connect in process");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish an input");
         let pipeline = KafkaEosPublish::new("timely")
@@ -5351,7 +5487,11 @@ mod tests {
             .expect("connect in process");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish an input");
         let pipeline = KafkaEosPublish::new(id)
@@ -5395,7 +5535,11 @@ mod tests {
     async fn a_farewell_held_back_by_an_unsourced_record_is_said() {
         let line = said_of_a_spoiled_farewell("unsourced", async |pipeline| {
             pipeline
-                .publish(OutgoingMessage::new("out", b"output"), None)
+                .send(
+                    OutgoingMessage::new("out", b"output"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect_err("names no source");
         })
@@ -5419,7 +5563,11 @@ mod tests {
         for _ in 0..2 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish an input");
         }
@@ -5511,7 +5659,11 @@ mod tests {
             let send = async |topic: &'static str| {
                 broker
                     .publisher(KafkaPublish::default())
-                    .publish(OutgoingMessage::new(topic, b"input"), None)
+                    .send(
+                        OutgoingMessage::new(topic, b"input"),
+                        None,
+                        FromFramework::__VALUE,
+                    )
                     .await
                     .expect("publish the input");
             };
@@ -5592,7 +5744,11 @@ mod tests {
             .expect("pair");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(&broker, "lost", id).await;
@@ -5901,7 +6057,11 @@ mod tests {
         let (broker, pipeline, mut subscriber, first) = one_delivery("behind").await;
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let second = read(&mut subscriber, 1).await.pop().expect("one");
@@ -5929,7 +6089,11 @@ mod tests {
         let (broker, pipeline, mut subscriber, first) = one_delivery("over").await;
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let second = read(&mut subscriber, 1).await.pop().expect("one");
@@ -6019,7 +6183,11 @@ mod tests {
         for payload in [b"0", b"1"] {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", payload), None)
+                .send(
+                    OutgoingMessage::new("in", payload),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -6031,7 +6199,11 @@ mod tests {
         let (of_poisoned, of_innocent) = (options(&poisoned), options(&innocent));
         // Opens the window, so that the next publish is queued on its first poll.
         pipeline
-            .publish(OutgoingMessage::new("out", b"output"), Some(&of_innocent))
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                Some(&of_innocent),
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish into a window");
         // The record waits in the producer's queue while the cluster is slow to tell of its
@@ -6039,12 +6211,19 @@ mod tests {
         cluster
             .broker_round_trip_time(1, Duration::from_secs(1))
             .expect("delay");
-        let mut in_flight =
-            pin!(pipeline.publish(OutgoingMessage::new("late", b"output"), Some(&of_innocent)));
+        let mut in_flight = pin!(pipeline.send(
+            OutgoingMessage::new("late", b"output"),
+            Some(&of_innocent),
+            FromFramework::__VALUE
+        ));
         assert!(poll!(in_flight.as_mut()).is_pending(), "in flight");
         let too_large = vec![0; 2_000_000];
         pipeline
-            .publish(OutgoingMessage::new("out", &too_large), Some(&of_poisoned))
+            .send(
+                OutgoingMessage::new("out", &too_large),
+                Some(&of_poisoned),
+                FromFramework::__VALUE,
+            )
             .await
             .expect_err("larger than the producer takes");
         let purged = in_flight.await.expect_err("purged with the transaction");
@@ -6093,7 +6272,11 @@ mod tests {
         for _ in 0..=NEIGHBOURS {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -6106,7 +6289,11 @@ mod tests {
         for topic in ["out", "late"] {
             let options = EosOptions::default().source(deliveries[0].record_position());
             pipeline
-                .publish(OutgoingMessage::new(topic, b"output"), Some(&options))
+                .send(
+                    OutgoingMessage::new(topic, b"output"),
+                    Some(&options),
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish into a window");
         }
@@ -6121,7 +6308,11 @@ mod tests {
                 let topic = if index == 0 { "out" } else { "late" };
                 let options = EosOptions::default().source(delivery.record_position());
                 let sent = pipeline
-                    .publish(OutgoingMessage::new(topic, b"output"), Some(&options))
+                    .send(
+                        OutgoingMessage::new(topic, b"output"),
+                        Some(&options),
+                        FromFramework::__VALUE,
+                    )
                     .await;
                 let error = sent.expect_err("the transaction is gone").into_error();
                 assert_eq!(ends_with_the_transaction(&error), index != 0, "{error:?}");
@@ -6180,19 +6371,31 @@ mod tests {
                 .expect("pair");
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
             let mut subscriber = reading(&broker, "taken-over", "taken-over").await;
             let delivery = delivery_of(&mut subscriber).await;
             let options = EosOptions::default().source(delivery.record_position());
             pipeline
-                .publish(OutgoingMessage::new("out", b"output"), Some(&options))
+                .send(
+                    OutgoingMessage::new("out", b"output"),
+                    Some(&options),
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish into a window");
             cluster.request_errors(request, &[answer]);
             pipeline
-                .publish(OutgoingMessage::new(to, b"output"), Some(&options))
+                .send(
+                    OutgoingMessage::new(to, b"output"),
+                    Some(&options),
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect_err("the producer is fenced");
             delivery.nack(true).await.expect("retry");
@@ -6267,7 +6470,11 @@ mod tests {
         for _ in 0..2 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -6277,7 +6484,11 @@ mod tests {
         let to = |delivery: &KafkaMessage| EosOptions::default().source(delivery.record_position());
         // Opens the window, and has the client know the topic.
         pipeline
-            .publish(OutgoingMessage::new("out", b"output"), Some(&to(&left)))
+            .send(
+                OutgoingMessage::new("out", b"output"),
+                Some(&to(&left)),
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish into a window");
         cluster.request_errors(
@@ -6286,12 +6497,20 @@ mod tests {
         );
         let abandoned = timeout(
             Duration::ZERO,
-            pipeline.publish(OutgoingMessage::new("out", b"left"), Some(&to(&left))),
+            pipeline.send(
+                OutgoingMessage::new("out", b"left"),
+                Some(&to(&left)),
+                FromFramework::__VALUE,
+            ),
         )
         .await;
         assert!(abandoned.is_err(), "the publish was answered at once");
         pipeline
-            .publish(OutgoingMessage::new("out", b"beside"), Some(&to(&beside)))
+            .send(
+                OutgoingMessage::new("out", b"beside"),
+                Some(&to(&beside)),
+                FromFramework::__VALUE,
+            )
             .await
             .expect_err("the batch is refused");
         beside.nack(true).await.expect("retry");
@@ -6325,7 +6544,11 @@ mod tests {
             .expect("pair");
         broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new("in", b"input"), None)
+            .send(
+                OutgoingMessage::new("in", b"input"),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish the input");
         let mut subscriber = reading(&broker, "abandons", "abandons").await;
@@ -6339,7 +6562,11 @@ mod tests {
             );
             let abandoned = timeout(
                 Duration::ZERO,
-                pipeline.publish(OutgoingMessage::new("out", b"output"), Some(&options)),
+                pipeline.send(
+                    OutgoingMessage::new("out", b"output"),
+                    Some(&options),
+                    FromFramework::__VALUE,
+                ),
             )
             .await;
             assert!(abandoned.is_err(), "the publish was answered at once");
@@ -6364,7 +6591,11 @@ mod tests {
         for _ in 0..records {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -6384,9 +6615,10 @@ mod tests {
     async fn sent_for(pipeline: &EosPipeline, destination: &str, source: RecordPosition) -> bool {
         let options = EosOptions::default().source(source);
         pipeline
-            .publish(
+            .send(
                 OutgoingMessage::new(destination, destination.as_bytes()),
                 Some(&options),
+                FromFramework::__VALUE,
             )
             .await
             .is_ok()

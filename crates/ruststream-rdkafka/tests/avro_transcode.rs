@@ -4,6 +4,7 @@
 
 #![cfg(feature = "avro")]
 
+use ruststream::FromFramework;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,7 +129,11 @@ async fn live_avro_middleware_end_to_end() {
         let json = format!(r#"{{"id":{},"item":"item-{n}"}}"#, base + n);
         seed_broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new(&trigger, json.as_bytes()), None)
+            .send(
+                OutgoingMessage::new(&trigger, json.as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("seed trigger");
     }

@@ -5,6 +5,7 @@
 // A test holds its turn at the client's log to its end, past the last line it reads.
 #![allow(clippy::significant_drop_tightening)]
 
+use ruststream::FromFramework;
 use std::fmt::Debug;
 use std::pin::{Pin, pin};
 use std::time::{Duration, Instant};
@@ -175,7 +176,11 @@ async fn publisher(
 
 async fn publish(publisher: &KafkaTransactionalPublisher) -> Result<(), KafkaError> {
     publisher
-        .publish(OutgoingMessage::new(TOPIC, b"record".as_slice()), None)
+        .send(
+            OutgoingMessage::new(TOPIC, b"record".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .map_err(ruststream::PublishMessageError::into_error)
 }
@@ -591,10 +596,10 @@ async fn a_full_queue_is_waited_for() {
     let publisher = waiting_publisher(&broker, "waited", Duration::from_secs(10)).await;
     publisher.begin_transaction().await.expect("begin");
 
-    let mut first = pin!(publisher.publish(record(b"first"), None));
+    let mut first = pin!(publisher.send(record(b"first"), None, FromFramework::__VALUE));
     assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
     publisher
-        .publish(record(b"second"), None)
+        .send(record(b"second"), None, FromFramework::__VALUE)
         .await
         .expect("queued after the first one left");
 
@@ -610,11 +615,11 @@ async fn a_queue_full_past_the_queue_timeout_refuses_the_record() {
     let publisher = waiting_publisher(&broker, "full", Duration::from_millis(300)).await;
     publisher.begin_transaction().await.expect("begin");
 
-    let mut first = pin!(publisher.publish(record(b"first"), None));
+    let mut first = pin!(publisher.send(record(b"first"), None, FromFramework::__VALUE));
     assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
     let asked = Instant::now();
     let refused = publisher
-        .publish(record(b"second"), None)
+        .send(record(b"second"), None, FromFramework::__VALUE)
         .await
         .expect_err("no room");
     assert!(
@@ -634,9 +639,9 @@ async fn a_record_waiting_for_room_does_not_join_the_next_transaction() {
     let broker = with_one_record_queue(&cluster, "5000").await;
     let publisher = waiting_publisher(&broker, "ended", Duration::from_secs(10)).await;
     publisher.begin_transaction().await.expect("begin");
-    let mut first = pin!(publisher.publish(record(b"first"), None));
+    let mut first = pin!(publisher.send(record(b"first"), None, FromFramework::__VALUE));
     assert!(timeout(Duration::ZERO, first.as_mut()).await.is_err());
-    let mut waiting = pin!(publisher.publish(record(b"waiting"), None));
+    let mut waiting = pin!(publisher.send(record(b"waiting"), None, FromFramework::__VALUE));
     assert!(timeout(Duration::ZERO, waiting.as_mut()).await.is_err());
 
     publisher.abort().await.expect("abort");

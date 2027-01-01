@@ -3,6 +3,7 @@
 
 #![cfg(feature = "schema-registry")]
 
+use ruststream::FromFramework;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher};
@@ -46,7 +47,11 @@ async fn live_a_pattern_checks_the_topics_the_cluster_holds_when_it_opens() {
         .expect("connect");
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(&topic, b"created".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&topic, b"created".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("the first publish creates the topic");
 

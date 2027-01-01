@@ -226,6 +226,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     mod in_process {
+        use ruststream::FromFramework;
         use std::future::poll_fn;
         use std::pin::pin;
 
@@ -254,7 +255,11 @@ mod tests {
                 .pair(broker)
                 .await
                 .expect("pair a publisher")
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
             let mut subscriber = KafkaTopic::new("in")
