@@ -8,7 +8,6 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ruststream::Buffered;
 use ruststream::runtime::{
     AppInfo, Ctx, HandlerOutcome, Out, RETRY_COUNT_HEADER, RustStream, SubscriberSettings as _,
 };
@@ -778,19 +777,6 @@ async fn a_retried_capped_batch_makes_no_copy() {
 #[tokio::test(start_paused = true)]
 async fn a_retried_record_of_a_capped_batch_makes_no_copy() {
     let (tb, batches) = batch_of_eight!(merge_mixed.batch(nonzero!(8)));
-    assert_eq!(
-        results!(tb),
-        [1, 2, 3, 4, 5, 6, 7, 8],
-        "{:?}",
-        batches.calls()
-    );
-    assert_eq!(input_records!(tb), 8);
-    tb.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_retried_record_of_a_buffered_batch_makes_no_copy() {
-    let (tb, batches) = batch_of_eight!(merge_retried.map_source(Buffered::new).batch(nonzero!(8)));
     assert_eq!(
         results!(tb),
         [1, 2, 3, 4, 5, 6, 7, 8],

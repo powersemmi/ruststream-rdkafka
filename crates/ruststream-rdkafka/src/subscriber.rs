@@ -557,6 +557,8 @@ impl Subscriber for KafkaSubscriber {
     type Message = KafkaMessage;
     type Error = KafkaError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     /// Streams deliveries as they arrive; the stream yields an error item when the consumer
     /// fails (it does not end on its own - drop the subscriber to leave the group).
     ///
