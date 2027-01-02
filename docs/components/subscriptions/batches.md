@@ -19,8 +19,7 @@ The runtime lends the subscription one slot that every batch fills, so a batch a
 One outcome settles every record of the batch.
 Under [`Commit::Transactional`](api:ruststream_rdkafka::Commit), a result published from a batch, naming it with `.source(position)` where the handler takes `Ctx(position): Ctx<BatchPosition>`, commits together with the offsets of the whole batch, and an aborted window delivers the whole batch again.
 In such a subscription a position built by hand with `RecordPosition::new` is refused.
-`Buffered` assembles a batch from single deliveries and does not give exactly-once for the batch: a refused publish can leave some of its records without a result.
-Take `.batch(n)` for that.
+The subscription delivers batches itself, so the handler is mounted with `.batch(n)`, and `Buffered` over it does not build.
 A failed publish is the whole batch's, so `drop()` for any of its records then gives that record up; answer `retry()` for the ones that are to come back.
 The [replies of a batch](../transactions/exactly-once/eos-replies.md#replies-of-a-batch) reach the cap together.
 With several workers such batches can hold the pipeline's shared window until it aborts, and its records are then delivered again.
