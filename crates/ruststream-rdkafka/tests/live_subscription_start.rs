@@ -17,7 +17,8 @@ use ruststream::runtime::{AppInfo, HandlerOutcome, RustStream, SubscriberSetting
 #[cfg(feature = "testing")]
 use ruststream::testing::TestApp;
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
+    Broker, ConnectedBroker, FromFramework, IncomingMessage, OutgoingMessage, Publisher, Settle,
+    Subscriber,
 };
 #[cfg(feature = "testing")]
 use ruststream::{Outgoing, subscriber};
@@ -63,9 +64,10 @@ async fn connected(url: &str) -> ConnectedKafkaBroker {
 async fn publish_to(broker: &ConnectedKafkaBroker, topic: &str, partition: i32, payload: &str) {
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(topic, payload.as_bytes()),
             Some(&KafkaOptions::default().partition(partition)),
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish");

@@ -14,8 +14,8 @@ use rdkafka::producer::DefaultProducerContext;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use ruststream::runtime::{App, AppInfo, HandlerOutcome, RustStream, SubscriberSettings as _};
 use ruststream::{
-    Broker, ConnectedBroker, OutgoingMessage, Publisher, Seekable as _, Seeker as _, Subscriber,
-    subscriber,
+    Broker, ConnectedBroker, FromFramework, OutgoingMessage, Publisher, Seekable as _, Seeker as _,
+    Subscriber, subscriber,
 };
 use ruststream_rdkafka::{
     Commit, ConnectedKafkaBroker, KafkaBroker, KafkaPosition, KafkaPublish, KafkaTopic,
@@ -64,7 +64,11 @@ async fn publish(broker: &ConnectedKafkaBroker, topic: &str, count: u32) {
     let publisher = broker.publisher(KafkaPublish::default());
     for n in 0..count {
         publisher
-            .publish(OutgoingMessage::new(topic, n.to_string().as_bytes()), None)
+            .send(
+                OutgoingMessage::new(topic, n.to_string().as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish");
     }

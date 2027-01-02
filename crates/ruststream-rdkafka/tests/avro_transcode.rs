@@ -12,7 +12,8 @@ use ruststream::runtime::{
     App, AppInfo, HandlerOutcome, Reply, RustStream, State, SubscriberSettings as _,
 };
 use ruststream::{
-    Broker, ConnectedBroker, FromRef, Outgoing, OutgoingMessage, Publisher, subscriber,
+    Broker, ConnectedBroker, FromFramework, FromRef, Outgoing, OutgoingMessage, Publisher,
+    subscriber,
 };
 use ruststream_rdkafka::{
     KafkaBroker, KafkaPublish, KafkaTopic, SchemaFrame, SchemaRegistry, SchemaType, StartOffset,
@@ -128,7 +129,11 @@ async fn live_avro_middleware_end_to_end() {
         let json = format!(r#"{{"id":{},"item":"item-{n}"}}"#, base + n);
         seed_broker
             .publisher(KafkaPublish::default())
-            .publish(OutgoingMessage::new(&trigger, json.as_bytes()), None)
+            .send(
+                OutgoingMessage::new(&trigger, json.as_bytes()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("seed trigger");
     }

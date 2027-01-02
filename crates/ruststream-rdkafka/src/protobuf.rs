@@ -36,8 +36,8 @@ use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::{Outgoing, PublishLayer, PublishNext, PublishPipeline};
 use ruststream::{
-    BytesMut, OutgoingFor, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
-    PublishPolicy, Publisher,
+    BytesMut, FromFramework, OutgoingFor, OutgoingMessage, PairError, PublishMessageError,
+    PublishOutcome, PublishPolicy, Publisher,
 };
 
 use crate::broker::ConnectedKafkaBroker;
@@ -662,11 +662,12 @@ impl<P: Publisher<Error = KafkaError> + Send + Sync> Publisher for KafkaFramedPu
     ///
     /// # Cancel safety
     ///
-    /// Not cancel safe, for the same reason [`KafkaPublisher::publish`] is not.
-    async fn publish<'msg>(
+    /// Not cancel safe, for the same reason [`KafkaPublisher::send`](Publisher::send) is not.
+    async fn send<'msg>(
         &self,
         msg: OutgoingFor<'msg, Self::Payload>,
         options: Option<&Self::Options>,
+        by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Self::Payload> {
         let framing = match self.framing.frame(msg.name(), msg.payload()).await {
             Ok(framing) => framing,
@@ -674,7 +675,7 @@ impl<P: Publisher<Error = KafkaError> + Send + Sync> Publisher for KafkaFramedPu
         };
         let framed = match framing {
             Framing::Framed(framed) => framed,
-            Framing::AlreadyFramed => return self.inner.publish(msg, options).await,
+            Framing::AlreadyFramed => return self.inner.send(msg, options, by).await,
             Framing::NoSubject => {
                 let error = KafkaError::SchemaRegistry(
                     format!(
@@ -706,7 +707,7 @@ impl<P: Publisher<Error = KafkaError> + Send + Sync> Publisher for KafkaFramedPu
         // refused record goes back as it was handed over, unframed.
         let (topic, payload, headers) = msg.into_parts();
         let framed = OutgoingMessage::new(topic, &framed).with_headers(headers);
-        match self.inner.publish(framed, options).await {
+        match self.inner.send(framed, options, by).await {
             Ok(()) => Ok(()),
             Err(failed) => {
                 let (error, unsent) = failed.into_parts();

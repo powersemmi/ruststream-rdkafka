@@ -25,9 +25,9 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 use ruststream::{
-    BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, IncomingMessage as _,
-    OutgoingMessage, PublishPolicy as _, Publisher as _, RetryDeclaration, Seekable as _,
-    Seeker as _, Settle as _, Str, Subscriber as _, SubscriptionSource as _,
+    BatchStream as _, BatchSubscriber as _, BuildBatchContext as _, FromFramework,
+    IncomingMessage as _, OutgoingMessage, PublishPolicy as _, Publisher as _, RetryDeclaration,
+    Seekable as _, Seeker as _, Settle as _, Str, Subscriber as _, SubscriptionSource as _,
     TransactionalPublisher as _, nonzero, runtime::RETRY_COUNT_HEADER, testing::InProcess as _,
 };
 use tokio::{
@@ -427,7 +427,10 @@ async fn retry(
         cluster.published(DEAD).len()
     };
     let before = letters();
-    let sent = pipelines.dead.publish(copy, None).await;
+    let sent = pipelines
+        .dead
+        .send(copy, None, FromFramework::__VALUE)
+        .await;
     let left = letters() > before;
     let line = match &sent {
         Ok(()) if left => format!("{} dead letter: sent", name(input)),
@@ -654,9 +657,10 @@ async fn handle(
     let publish = async |pipeline: &EosPipeline, destination: &str| {
         let options = EosOptions::default().source(position.clone());
         pipeline
-            .publish(
+            .send(
                 OutgoingMessage::new(destination, payload.as_bytes()),
                 Some(&options),
+                FromFramework::__VALUE,
             )
             .await
             .map(drop)
@@ -786,9 +790,10 @@ impl World {
                 for offset in 0..RECORDS {
                     let payload = name((at, partition, offset));
                     producer
-                        .publish(
+                        .send(
                             OutgoingMessage::new(topic, payload.as_bytes()),
                             Some(&KafkaOptions::default().partition(partition)),
+                            FromFramework::__VALUE,
                         )
                         .await
                         .expect("publish an input");

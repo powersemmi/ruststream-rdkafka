@@ -232,8 +232,8 @@ mod tests {
         use futures::{FutureExt as _, Stream as _};
         use ruststream::testing::InProcess as _;
         use ruststream::{
-            ConnectedBroker as _, PublishPolicy as _, Publisher as _, Settle as _, Subscriber as _,
-            SubscriptionSource as _,
+            ConnectedBroker as _, FromFramework, PublishPolicy as _, Publisher as _, Settle as _,
+            Subscriber as _, SubscriptionSource as _,
         };
 
         use super::*;
@@ -254,7 +254,11 @@ mod tests {
                 .pair(broker)
                 .await
                 .expect("pair a publisher")
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
             let mut subscriber = KafkaTopic::new("in")

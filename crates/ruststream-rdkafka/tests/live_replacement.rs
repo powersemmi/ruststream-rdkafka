@@ -25,7 +25,9 @@ use ruststream::TransactionalPublisher as _;
 use ruststream::runtime::{
     App, AppInfo, Ctx, HandlerOutcome, Out, RustStream, SubscriberSettings as _,
 };
-use ruststream::{Broker as _, ConnectedBroker as _, OutgoingMessage, Publisher, subscriber};
+use ruststream::{
+    Broker as _, ConnectedBroker as _, FromFramework, OutgoingMessage, Publisher, subscriber,
+};
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::Position;
 use ruststream_rdkafka::{
@@ -78,7 +80,11 @@ fn read_until(
 async fn record(publisher: &KafkaTransactionalPublisher, topic: &str, id: u64) {
     let payload = serde_json::to_vec(&Chunk { id }).expect("encode");
     publisher
-        .publish(OutgoingMessage::new(topic, &payload), None)
+        .send(
+            OutgoingMessage::new(topic, &payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
 }

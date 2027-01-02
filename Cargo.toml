@@ -27,7 +27,7 @@ ruststream-rdkafka = { path = "crates/ruststream-rdkafka", version = "0.8.1" }
 ruststream-rdkafka-schema-macros = { path = "crates/ruststream-rdkafka-schema-macros", version = "0.8.1" }
 
 # The client runs on tokio, so every build names the core's tokio runner.
-ruststream = { version = "0.8", default-features = false, features = ["tokio"] }
+ruststream = { version = "0.8.3", default-features = false, features = ["tokio"] }
 
 # A subject's name on the stack, so naming one costs no allocation; the range the core uses.
 heapless = { version = "0.9", default-features = false }

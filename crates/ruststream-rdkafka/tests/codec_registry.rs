@@ -23,7 +23,9 @@ use apache_avro::AvroSchema;
 use ruststream::codec::{Codec, JsonCodec};
 use ruststream::prelude::*;
 use ruststream::runtime::{App, AppInfo, RustStream};
-use ruststream::{Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Settle, Subscriber};
+use ruststream::{
+    Broker, ConnectedBroker, FromFramework, IncomingMessage, OutgoingMessage, Settle, Subscriber,
+};
 use ruststream_rdkafka::avro::AvroCodec;
 use ruststream_rdkafka::{
     ConnectedKafkaBroker, KafkaBroker, KafkaPublish, KafkaTopic, MissingSubject, SchemaFramed,
@@ -147,7 +149,11 @@ async fn seed(kafka: &str, topic: &str, payload: &[u8]) {
         .expect("connect seed");
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(topic, payload), None)
+        .send(
+            OutgoingMessage::new(topic, payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("seed");
     broker.shutdown().await.expect("seed shutdown");

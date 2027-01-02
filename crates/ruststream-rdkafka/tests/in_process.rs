@@ -15,10 +15,10 @@ use futures::{FutureExt as _, Stream, StreamExt};
 use ruststream::runtime::PublishExt as _;
 use ruststream::testing::{InProcess as _, TestableBroker as _};
 use ruststream::{
-    AckError, BuildContext as _, ConnectedBroker as _, HeaderMap, IncomingMessage, Outgoing,
-    OutgoingMessage, Partitioned, PublishPolicy as _, Publisher, RawMessage, Seekable as _,
-    Seeker as _, Serialized, Settle, Subscribe as _, Subscriber, SubscriptionSource as _,
-    TransactionalPublisher,
+    AckError, BuildContext as _, ConnectedBroker as _, FromFramework, HeaderMap, IncomingMessage,
+    Outgoing, OutgoingMessage, Partitioned, PublishPolicy as _, Publisher, RawMessage,
+    Seekable as _, Seeker as _, Serialized, Settle, Subscribe as _, Subscriber,
+    SubscriptionSource as _, TransactionalPublisher,
 };
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::{
@@ -44,7 +44,11 @@ async fn connected() -> ConnectedKafkaBroker {
 async fn publish(broker: &ConnectedKafkaBroker, topic: &str, payload: &[u8]) {
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(topic, payload), None)
+        .send(
+            OutgoingMessage::new(topic, payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
 }
@@ -98,13 +102,17 @@ async fn what_the_cluster_refuses_is_refused() {
     let publisher = broker.publisher(KafkaPublish::default());
 
     let empty = publisher
-        .publish(OutgoingMessage::new("", b"x"), None)
+        .send(OutgoingMessage::new("", b"x"), None, FromFramework::__VALUE)
         .await
         .expect_err("an empty topic name")
         .into_error();
     assert!(matches!(empty, KafkaError::Publish(_)), "{empty}");
     let illegal = publisher
-        .publish(OutgoingMessage::new("orders eu", b"x"), None)
+        .send(
+            OutgoingMessage::new("orders eu", b"x"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect_err("a topic name Kafka does not accept")
         .into_error();
@@ -112,9 +120,10 @@ async fn what_the_cluster_refuses_is_refused() {
 
     // A topic comes into being with the broker's one default partition.
     let missing = publisher
-        .publish(
+        .send(
             OutgoingMessage::new("orders", b"x"),
             Some(&KafkaOptions::default().partition(1)),
+            FromFramework::__VALUE,
         )
         .await
         .expect_err("a partition the topic does not have");
@@ -125,7 +134,11 @@ async fn what_the_cluster_refuses_is_refused() {
 
     let big = vec![0u8; 1_000_001];
     let oversized = publisher
-        .publish(OutgoingMessage::new("orders", &big), None)
+        .send(
+            OutgoingMessage::new("orders", &big),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect_err("a record over message.max.bytes");
     assert!(oversized.to_string().contains("too large"), "{oversized}");
@@ -151,7 +164,11 @@ async fn the_producer_settings_come_from_the_production_broker() {
         .expect("connect in process");
     let refused = broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new("orders", &[0u8; 1_001]), None)
+        .send(
+            OutgoingMessage::new("orders", &[0u8; 1_001]),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect_err("over the configured limit");
     assert!(refused.to_string().contains("too large"), "{refused}");
@@ -724,9 +741,10 @@ async fn publish_keyed_pair(broker: &ConnectedKafkaBroker, topic: &str) {
     headers.insert(PARTITION_KEY_HEADER, "k-1");
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(topic, b"{}").with_headers(headers),
             None,
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish");
@@ -877,14 +895,22 @@ async fn a_committed_reader_sees_a_transaction_at_its_commit_and_never_after_an_
 
     // With nothing open the record goes out through the plain producer.
     publisher
-        .publish(OutgoingMessage::new("txn-out", b"plain"), None)
+        .send(
+            OutgoingMessage::new("txn-out", b"plain"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     assert_eq!(drain(&mut stream).await, payloads(&["plain"]));
 
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new("txn-out", b"aborted"), None)
+        .send(
+            OutgoingMessage::new("txn-out", b"aborted"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     publisher.abort().await.expect("abort");
@@ -896,11 +922,19 @@ async fn a_committed_reader_sees_a_transaction_at_its_commit_and_never_after_an_
 
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new("txn-out", b"one"), None)
+        .send(
+            OutgoingMessage::new("txn-out", b"one"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     publisher
-        .publish(OutgoingMessage::new("txn-out", b"two"), None)
+        .send(
+            OutgoingMessage::new("txn-out", b"two"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     assert_eq!(
@@ -933,7 +967,11 @@ async fn an_uncommitted_reader_reads_a_transaction_as_it_is_written() {
         .expect("transactional publisher");
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new("dirty", b"pending"), None)
+        .send(
+            OutgoingMessage::new("dirty", b"pending"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     assert_eq!(
@@ -952,7 +990,11 @@ async fn a_second_pairing_of_one_transactional_id_fences_the_first() {
         .expect("transactional publisher");
     older.begin_transaction().await.expect("begin");
     older
-        .publish(OutgoingMessage::new("zombie-out", b"zombie"), None)
+        .send(
+            OutgoingMessage::new("zombie-out", b"zombie"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
 
@@ -972,7 +1014,11 @@ async fn a_second_pairing_of_one_transactional_id_fences_the_first() {
 
     newer.begin_transaction().await.expect("begin");
     newer
-        .publish(OutgoingMessage::new("zombie-out", b"live"), None)
+        .send(
+            OutgoingMessage::new("zombie-out", b"live"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     newer.commit().await.expect("commit");
@@ -993,7 +1039,11 @@ async fn a_publish_after_a_failed_begin_is_refused() {
     older.begin_transaction().await.expect_err("fenced");
 
     let refused = older
-        .publish(OutgoingMessage::new("failed-begin-out", b"stray"), None)
+        .send(
+            OutgoingMessage::new("failed-begin-out", b"stray"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect_err("a record the caller meant for a transaction")
         .into_error();
@@ -1036,7 +1086,11 @@ async fn transaction_misuse_errors_instead_of_silently_succeeding() {
         "{busy}",
     );
     publisher
-        .publish(OutgoingMessage::new("txn-misuse-out", b"kept"), None)
+        .send(
+            OutgoingMessage::new("txn-misuse-out", b"kept"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     publisher.commit().await.expect("commit");
@@ -1069,12 +1123,20 @@ async fn partition_lanes_hand_out_independent_transactions() {
     );
 
     p1.begin_transaction().await.expect("begin p1");
-    p0.publish(OutgoingMessage::new("lane-out", b"p0"), None)
-        .await
-        .expect("publish p0");
-    p1.publish(OutgoingMessage::new("lane-out", b"p1"), None)
-        .await
-        .expect("publish p1");
+    p0.send(
+        OutgoingMessage::new("lane-out", b"p0"),
+        None,
+        FromFramework::__VALUE,
+    )
+    .await
+    .expect("publish p0");
+    p1.send(
+        OutgoingMessage::new("lane-out", b"p1"),
+        None,
+        FromFramework::__VALUE,
+    )
+    .await
+    .expect("publish p1");
     p0.commit().await.expect("commit p0");
     p1.abort().await.expect("abort p1");
     let landed: Vec<Vec<u8>> = broker
@@ -1105,7 +1167,11 @@ async fn handles_aliasing_a_shut_down_connection_error() {
     assert_eq!(closed.unflushed_records(), 0);
 
     let err = publisher
-        .publish(OutgoingMessage::new("orders", b"after"), None)
+        .send(
+            OutgoingMessage::new("orders", b"after"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect_err("publishing after shutdown")
         .into_error();

@@ -917,13 +917,13 @@ async fn reply_never_taken(dead_letter: bool) {
 }
 
 /// Runs the capped handler over `chunks` on one partition with `workers` and a dead letter, under
-/// `max_attempts(cap)` where one is given, until one output and one dead letter are committed; then
-/// asserts which record each is, and that no input was left behind.
+/// `max_attempts(cap)`, until one output and one dead letter are committed; then asserts which record
+/// each is, and that no input was left behind.
 #[allow(clippy::future_not_send)]
 async fn convert_dead_lettered(
     url: &str,
     workers: NonZeroUsize,
-    cap: Option<NonZeroU32>,
+    cap: NonZeroU32,
     chunks: [Chunk; 2],
     (result, letter): (u64, u64),
 ) {
@@ -977,14 +977,11 @@ async fn convert_dead_lettered(
     let app = RustStream::new(AppInfo::new("dead-lettered", "0.0.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(converter))
         .with_broker(KafkaBroker::new([url.to_owned()]), |b| {
-            let mounted = b
-                .include(capped.map_source(|_| source).workers(workers))
+            b.include(capped.map_source(|_| source).workers(workers))
                 .out(Conversions, publish)
-                .dead_letter(dead_letter);
-            match cap {
-                Some(cap) => mounted.max_attempts(cap).build(),
-                None => mounted.build(),
-            }
+                .dead_letter(dead_letter)
+                .max_attempts(cap)
+                .build()
         });
 
     let (mut ids, mut dead_ids) = (Vec::new(), Vec::new());
@@ -1010,28 +1007,28 @@ async fn convert_dead_lettered(
 }
 
 /// Record 2's publish is refused while record 1 is at work, so record 1's is then refused for the
-/// aborted window: record 1 has its result and no dead letter, under a cap of one as without one.
+/// aborted window: record 1 has its result and no dead letter under a cap of one. A lone dead
+/// letter is one attempt in the core, and `harness_eos_attempts`
+/// `a_dead_letter_without_a_cap_takes_the_first_retry` holds that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_neighbours_abort_sends_no_dead_letter() {
     let Some(url) = live::url("KAFKA_TEST_URL") else {
         return;
     };
-    for cap in [Some(nonzero!(1u32)), None] {
-        let chunks = [
-            Chunk {
-                id: 1,
-                work_ms: 1_000,
-                ..Chunk::default()
-            },
-            Chunk {
-                id: 2,
-                work_ms: 200,
-                unpublishable: true,
-                ..Chunk::default()
-            },
-        ];
-        convert_dead_lettered(&url, nonzero!(4), cap, chunks, (1, 2)).await;
-    }
+    let chunks = [
+        Chunk {
+            id: 1,
+            work_ms: 1_000,
+            ..Chunk::default()
+        },
+        Chunk {
+            id: 2,
+            work_ms: 200,
+            unpublishable: true,
+            ..Chunk::default()
+        },
+    ];
+    convert_dead_lettered(&url, nonzero!(4), nonzero!(1u32), chunks, (1, 2)).await;
 }
 
 /// A record whose own publish is refused every time leaves once, as a dead letter, and the group's
@@ -1053,7 +1050,7 @@ async fn an_own_failure_at_the_cap_sends_one_dead_letter() {
                 ..Chunk::default()
             },
         ];
-        convert_dead_lettered(&url, workers, Some(nonzero!(3u32)), chunks, (2, 1)).await;
+        convert_dead_lettered(&url, workers, nonzero!(3u32), chunks, (2, 1)).await;
     }
 }
 

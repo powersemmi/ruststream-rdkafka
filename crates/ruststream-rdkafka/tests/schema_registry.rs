@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use ruststream::runtime::{App, AppInfo, Reply, RustStream, SubscriberSettings as _};
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, Outgoing, OutgoingMessage, Publisher, Settle,
-    Subscriber, subscriber,
+    Broker, ConnectedBroker, FromFramework, IncomingMessage, Outgoing, OutgoingMessage, Publisher,
+    Settle, Subscriber, subscriber,
 };
 use ruststream_rdkafka::schema_registry::{JsonSchema, parse_envelope};
 use ruststream_rdkafka::{
@@ -517,9 +517,10 @@ async fn live_json_frame_and_transcode_end_to_end() {
         .expect("connect seed");
     seed_broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new(&trigger, format!(r#"{{"id":{marker}}}"#).as_bytes()),
             None,
+            FromFramework::__VALUE,
         )
         .await
         .expect("seed trigger");

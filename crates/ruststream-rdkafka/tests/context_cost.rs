@@ -16,8 +16,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use ruststream::testing::InProcess as _;
 use ruststream::{
-    BuildContext as _, ContextField as _, Field as _, HeaderMap, OutgoingMessage, Publisher, Str,
-    Subscribe as _, Subscriber,
+    BuildContext as _, ContextField as _, Field as _, FromFramework, HeaderMap, OutgoingMessage,
+    Publisher, Str, Subscribe as _, Subscriber,
 };
 use ruststream_rdkafka::context::KafkaContext;
 use ruststream_rdkafka::context::keys::{Key, Position, Topic};
@@ -43,9 +43,10 @@ async fn context() -> KafkaContext {
     headers.insert(Str::from_static(PARTITION_KEY_HEADER), "order-1");
     broker
         .publisher(KafkaPublish::default())
-        .publish(
+        .send(
             OutgoingMessage::new("orders", b"{\"id\":1}").with_headers(headers),
             None,
+            FromFramework::__VALUE,
         )
         .await
         .expect("publish");
