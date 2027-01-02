@@ -1611,7 +1611,7 @@ mod tests {
     use rdkafka::error::KafkaError as ClientError;
     use rdkafka::mocking::MockCluster;
     use rdkafka::types::{RDKafkaApiKey, RDKafkaErrorCode, RDKafkaRespErr};
-    use ruststream::{OutgoingMessage, Publisher as _};
+    use ruststream::{FromFramework, OutgoingMessage, Publisher as _};
 
     use super::*;
     #[cfg(feature = "testing")]
@@ -1719,9 +1719,10 @@ mod tests {
 
         let publisher = broker.publisher(KafkaPublish::default());
         publisher
-            .publish(
+            .send(
                 OutgoingMessage::new("ruststream-lazy-producer", b"one".as_slice()),
                 None,
+                FromFramework::__VALUE,
             )
             .await
             .expect("publish");

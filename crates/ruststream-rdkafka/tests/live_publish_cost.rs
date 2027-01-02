@@ -30,7 +30,9 @@ use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use rdkafka::util::Timeout;
-use ruststream::{Broker, HeaderMap, OutgoingMessage, PublishPolicy, Publisher, Str, Subscriber};
+use ruststream::{
+    Broker, FromFramework, HeaderMap, OutgoingMessage, PublishPolicy, Publisher, Str, Subscriber,
+};
 use ruststream_rdkafka::{
     Commit, EosOptions, KafkaBroker, KafkaEosPublish, KafkaPublish, KafkaTopic,
     PARTITION_KEY_HEADER, RecordPosition, StartOffset,
@@ -87,7 +89,7 @@ where
 {
     let warm = OutgoingMessage::new(topic, BODY).with_headers(headers());
     publisher
-        .publish(warm, options)
+        .send(warm, options, FromFramework::__VALUE)
         .await
         .map_err(|err| err.to_string())
         .expect("the cluster accepts the warm-up");
@@ -95,7 +97,7 @@ where
     let msg = OutgoingMessage::new(topic, BODY).with_headers(headers());
     let before = allocations();
     publisher
-        .publish(msg, options)
+        .send(msg, options, FromFramework::__VALUE)
         .await
         .map_err(|err| err.to_string())
         .expect("the cluster accepts the publish");
@@ -127,7 +129,11 @@ async fn an_exactly_once_reply_costs_nothing_for_its_headers() {
         .await
         .expect("pair the plain publisher");
     plain
-        .publish(OutgoingMessage::new(&input, BODY), None)
+        .send(
+            OutgoingMessage::new(&input, BODY),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("seed the input");
 
@@ -257,7 +263,11 @@ async fn a_publish_without_wire_headers_costs_what_the_raw_client_costs() {
 
     let ours = natively_spent(async || {
         publisher
-            .publish(OutgoingMessage::new(&topic, BODY), None)
+            .send(
+                OutgoingMessage::new(&topic, BODY),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .map_err(|err| err.to_string())
             .expect("the cluster accepts the publish");

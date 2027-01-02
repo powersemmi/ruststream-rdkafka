@@ -17,7 +17,6 @@ use rdkafka::consumer::{BaseConsumer, Consumer as _};
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::{ClientConfig, Message as _};
 use ruststream::testing::TestApp;
-use ruststream::{OutgoingMessage, PublishMessageError};
 use ruststream_rdkafka::PARTITION_KEY_HEADER;
 use ruststream_rdkafka::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -55,6 +54,10 @@ struct Order {
     id: u64,
 }
 
+/// The id of a billed order, the record of the output topic.
+#[derive(Debug, Serialize, Outgoing)]
+struct Billed(u64);
+
 /// Prints what a step of a lane's transaction answered, for the run's log.
 fn answer<T, E>(order: u64, partition: i32, step: &str, result: Result<T, E>) -> Result<T, E>
 where
@@ -85,11 +88,7 @@ async fn bill(
     }
     // The record goes to the output topic, which the test names after the input one.
     let output = format!("lanes-out-{}", process::id());
-    let payload = id.to_string();
-    let published = lane
-        .publish(OutgoingMessage::new(&output, payload.as_bytes()), None)
-        .await
-        .map_err(PublishMessageError::into_error);
+    let published = lane.message(&Billed(id)).to(output).publish().await;
     if answer(id, partition, "publish", published).is_err() {
         let _ = answer(id, partition, "abort", lane.abort().await);
         return HandlerOutcome::retry();

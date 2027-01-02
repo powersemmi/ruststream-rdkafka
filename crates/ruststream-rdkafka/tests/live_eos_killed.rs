@@ -22,7 +22,8 @@ use rdkafka::producer::{BaseProducer, Producer as _};
 use rdkafka::{ClientConfig, Message as _, Offset, TopicPartitionList};
 use ruststream::runtime::{App, AppInfo, RustStream, SubscriberSettings as _};
 use ruststream::{
-    Broker as _, ConnectedBroker as _, OutgoingMessage, Publisher as _, TransactionalPublisher as _,
+    Broker as _, ConnectedBroker as _, FromFramework, OutgoingMessage, Publisher as _,
+    TransactionalPublisher as _,
 };
 use ruststream_rdkafka::{
     Commit, KafkaBroker, KafkaEosPublish, KafkaPublish as Publish, KafkaTopic, StartOffset,
@@ -386,7 +387,11 @@ async fn a_subscription_does_not_fence_its_pipelines_producer() {
         .expect("publisher");
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new(&output, b"one".as_slice()), None)
+        .send(
+            OutgoingMessage::new(&output, b"one".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
     let subscriber = connected

@@ -30,8 +30,8 @@ use rdkafka::util::Timeout;
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::{OutPipeline, PublishBuilder, PublishSink, Slot};
 use ruststream::{
-    DefaultPublish, Lend, OutgoingMessage, PairError, PublishMessageError, PublishOutcome,
-    PublishPolicy, Publisher, TransactionalPublisher,
+    DefaultPublish, FromFramework, Lend, OutgoingMessage, PairError, PublishMessageError,
+    PublishOutcome, PublishPolicy, Publisher, TransactionalPublisher,
 };
 use tokio::sync::OnceCell;
 use tokio::task;
@@ -721,10 +721,11 @@ impl Publisher for KafkaPublisher {
     /// # Cancel safety
     ///
     /// Not cancel safe: dropping the future may leave the record in flight, delivered or not.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> KafkaOutcome<'msg> {
         send_plain(&self.state, self.queue_timeout, msg, options).await
     }
@@ -2310,10 +2311,11 @@ impl Publisher for KafkaTransactionalPublisher {
     /// # Cancel safety
     ///
     /// Not cancel safe: dropping the future may leave the record in flight, delivered or not.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> KafkaOutcome<'msg> {
         if let Err(error) = self.inner.state.ensure_open(msg.name()) {
             return refused(error, msg);
@@ -2768,7 +2770,11 @@ mod tests {
         publisher.begin().await.expect("begin");
         // Without a record the client ends its transaction without asking anyone.
         publisher
-            .publish(OutgoingMessage::new("records", b"one".as_slice()), None)
+            .send(
+                OutgoingMessage::new("records", b"one".as_slice()),
+                None,
+                FromFramework::__VALUE,
+            )
             .await
             .expect("publish");
         cluster.request_errors(
@@ -2870,9 +2876,13 @@ mod tests {
 
         let lane = lanes.for_partition(0).await.expect("the lane starts");
         lane.begin_transaction().await.expect("begin");
-        lane.publish(OutgoingMessage::new("records", b"x".as_slice()), None)
-            .await
-            .expect("publish");
+        lane.send(
+            OutgoingMessage::new("records", b"x".as_slice()),
+            None,
+            FromFramework::__VALUE,
+        )
+        .await
+        .expect("publish");
         lane.commit().await.expect("commit");
         assert_eq!(current_id(&lane), "abandoned-p0");
         broker.shutdown().await.expect("shutdown");
@@ -3016,8 +3026,11 @@ mod tests {
             .await
             .expect("publisher");
         publisher.begin().await.expect("begin");
-        let mut publish =
-            pin!(publisher.publish(OutgoingMessage::new("records", b"one".as_slice()), None,));
+        let mut publish = pin!(publisher.send(
+            OutgoingMessage::new("records", b"one".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ));
         assert!(timeout(Duration::ZERO, publish.as_mut()).await.is_err());
 
         let dead = publisher.inner.transaction().producer.clone();
@@ -3111,8 +3124,11 @@ mod tests {
             RDKafkaApiKey::Produce,
             &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT; 200],
         );
-        let mut queued =
-            pin!(publisher.publish(OutgoingMessage::new("tenth", b"one".as_slice()), None));
+        let mut queued = pin!(publisher.send(
+            OutgoingMessage::new("tenth", b"one".as_slice()),
+            None,
+            FromFramework::__VALUE
+        ));
         assert!(timeout(Duration::ZERO, queued.as_mut()).await.is_err());
         let TxProducer::Kafka(producer) = publisher.inner.current().producer.clone() else {
             panic!("a librdkafka producer");

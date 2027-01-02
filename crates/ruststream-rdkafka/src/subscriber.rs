@@ -1189,7 +1189,8 @@ mod tests {
     use ruststream::testing::InProcess as _;
     #[cfg(feature = "testing")]
     use ruststream::{
-        OutgoingMessage, PublishPolicy as _, Publisher as _, Settle as _, SubscriptionSource as _,
+        FromFramework, OutgoingMessage, PublishPolicy as _, Publisher as _, Settle as _,
+        SubscriptionSource as _,
     };
 
     use super::*;
@@ -1245,7 +1246,11 @@ mod tests {
         for _ in 0..3 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -1315,7 +1320,11 @@ mod tests {
             .expect("pair a publisher");
         for payload in [b"0", b"1", b"2"] {
             publisher
-                .publish(OutgoingMessage::new("waiting", payload), None)
+                .send(
+                    OutgoingMessage::new("waiting", payload),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish");
         }
@@ -1370,7 +1379,11 @@ mod tests {
         for _ in 0..12 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }
@@ -1416,7 +1429,11 @@ mod tests {
         for _ in 0..KEPT_BLOCKS + 8 {
             broker
                 .publisher(KafkaPublish::default())
-                .publish(OutgoingMessage::new("in", b"input"), None)
+                .send(
+                    OutgoingMessage::new("in", b"input"),
+                    None,
+                    FromFramework::__VALUE,
+                )
                 .await
                 .expect("publish the input");
         }

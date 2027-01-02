@@ -12,13 +12,12 @@ use std::time::Duration;
 use futures::future::join_all;
 use ruststream::nonzero;
 use ruststream::runtime::{
-    AppInfo, Ctx, DefaultSlot, HandlerOutcome, Out, RustStream, SubscriberSettings as _,
+    AppInfo, Ctx, DefaultSlot, HandlerOutcome, Out, PublishExt as _, RustStream,
+    SubscriberSettings as _,
 };
 use ruststream::subscriber;
 use ruststream::testing::TestApp;
-use ruststream::{
-    OutSlot, Outgoing, OutgoingMessage, Publisher, Seeker as _, TransactionalPublisher,
-};
+use ruststream::{OutSlot, Outgoing, Publisher, Seeker as _, TransactionalPublisher};
 use ruststream_rdkafka::context::keys::{Partition, Position, SeekHandle};
 use ruststream_rdkafka::context::{KafkaBatchContext, KafkaContext};
 use ruststream_rdkafka::{
@@ -172,9 +171,11 @@ async fn bill_lane(
     if publisher.begin_transaction().await.is_err() {
         return HandlerOutcome::retry();
     }
-    let payload = format!(r#"{{"order_id":{}}}"#, order.id);
+    let item = PlanItem { order_id: order.id };
     if publisher
-        .publish(OutgoingMessage::new("lane-items", payload.as_bytes()), None)
+        .message(&item)
+        .to("lane-items")
+        .publish()
         .await
         .is_err()
     {
@@ -230,9 +231,11 @@ async fn bill_in_lane(
     if publisher.begin_transaction().await.is_err() {
         return HandlerOutcome::retry();
     }
-    let payload = format!(r#"{{"order_id":{}}}"#, order.id);
+    let item = PlanItem { order_id: order.id };
     if publisher
-        .publish(OutgoingMessage::new("lane-items", payload.as_bytes()), None)
+        .message(&item)
+        .to("lane-items")
+        .publish()
         .await
         .is_err()
     {

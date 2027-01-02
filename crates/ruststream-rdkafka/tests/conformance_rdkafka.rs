@@ -18,7 +18,7 @@ use ruststream::conformance::{
     capabilities, harness, in_process, lifecycle, message_shape, retry, settlement,
 };
 use ruststream::testing::Backlog;
-use ruststream::{Bytes, HeaderMap, Name, Settle};
+use ruststream::{Bytes, FromFramework, HeaderMap, Name, Settle};
 use ruststream_rdkafka::{
     Commit, KafkaBroker, KafkaMessage, KafkaOptions, KafkaPosition, KafkaPublish, KafkaTopic,
     LaneKey, PARTITION_KEY_HEADER, StartOffset,
@@ -312,7 +312,11 @@ async fn warm_up_group_coordinator(url: &str) {
         .expect("warm-up subscribe");
     broker
         .publisher(KafkaPublish::default())
-        .publish(OutgoingMessage::new(&scratch, b"warm-up"), None)
+        .send(
+            OutgoingMessage::new(&scratch, b"warm-up"),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("warm-up publish");
     let mut stream = Box::pin(subscriber.stream());
