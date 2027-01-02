@@ -115,8 +115,13 @@ async fn take_charge(charge: &Charge, State(gateway): State<Arc<Gateway>>) -> Ha
 
 #[ruststream::app]
 fn app() -> impl App<State = AppState> {
+    service(AppState::default())
+}
+
+/// The service over `state`, which a test fills with its own.
+fn service(state: AppState) -> impl App<State = AppState> {
     RustStream::new(AppInfo::new("billing", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(AppState::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(state))
         .with_broker(KafkaBroker::new(["localhost:9092"]), |b| {
             b.include(book).include(count_view).include(take_charge)
         })
@@ -130,7 +135,7 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_rdkafka::prelude::*;
 
-    use super::{AppState, Charge, Invoice, PageView, app};
+    use super::{AppState, Charge, Invoice, PageView, app, service};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_invoice_without_an_amount_is_dropped_and_not_redelivered()
@@ -156,7 +161,7 @@ mod tests {
     {
         let state = AppState::default();
         state.dashboard.offline.store(true, Ordering::Relaxed);
-        let tb = TestApp::with_state(app(), |_| state.clone()).await?;
+        let tb = TestApp::start(service(state.clone())).await?;
         tb.broker::<KafkaBroker>()
             .message(&PageView {
                 path: "/pricing".to_owned(),
@@ -177,7 +182,7 @@ mod tests {
     async fn a_charge_turned_away_comes_back_and_is_taken() -> Result<(), Box<dyn Error>> {
         let state = AppState::default();
         state.gateway.busy_for.store(1, Ordering::Relaxed);
-        let tb = TestApp::with_state(app(), |_| state.clone()).await?;
+        let tb = TestApp::start(service(state.clone())).await?;
         tb.broker::<KafkaBroker>()
             .message(&Charge { id: 7 })
             .publish()

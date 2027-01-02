@@ -139,9 +139,14 @@ fn ledgers() -> KafkaTopicPattern {
 
 // --8<-- [start:app]
 fn app() -> impl App<State = AppState> {
+    service(AppState::default())
+}
+
+/// The service over `state`, which a test fills with its own.
+fn service(state: AppState) -> impl App<State = AppState> {
     let broker = KafkaBroker::new(["localhost:9092"]);
     RustStream::new(AppInfo::new("orders", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(AppState::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(state))
         .with_broker(broker, |b| {
             // A copy goes back to the topic its delivery arrived on.
             b.include(
@@ -181,13 +186,13 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_rdkafka::prelude::*;
 
-    use super::{AppState, Entry, Order, app};
+    use super::{AppState, Entry, Order, service};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retry_copy_returns_to_the_topic_its_order_came_from() -> Result<(), Box<dyn Error>> {
         let state = AppState::default();
         state.warehouse.busy.calls.store(1, Ordering::Relaxed);
-        let tb = TestApp::with_state(app(), |_| state.clone()).await?;
+        let tb = TestApp::start(service(state.clone())).await?;
         tb.broker::<KafkaBroker>()
             .message(&Order { id: 4 })
             .to("orders-us")
@@ -217,7 +222,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let state = AppState::default();
         state.ledger.busy.calls.store(u32::MAX, Ordering::Relaxed);
-        let tb = TestApp::with_state(app(), |_| state.clone()).await?;
+        let tb = TestApp::start(service(state.clone())).await?;
         let entry = Entry {
             order_id: 9,
             amount_cents: 2_500,

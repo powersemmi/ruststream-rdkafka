@@ -137,12 +137,17 @@ async fn reconcile(lines: &[StatementLine]) -> Vec<HandlerOutcome> {
 // --8<-- [start:app]
 #[ruststream::app]
 fn app() -> impl App<State = Clients> {
+    service(Clients::default())
+}
+
+/// The service over `clients`, which a test fills with its own.
+fn service(clients: Clients) -> impl App<State = Clients> {
     let broker = KafkaBroker::new(["localhost:9092"])
         .default_group("payouts")
         .producer_config("enable.idempotence", "true")
         .flush_timeout(Duration::from_secs(10));
     RustStream::new(AppInfo::new("payouts", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(broker, |b| {
             b.include(pay_out)
                 .out_reply(Publish::default().queue_timeout(Duration::from_secs(5)))
@@ -161,7 +166,7 @@ mod tests {
     use ruststream_rdkafka::prelude::*;
     use serde::Serialize;
 
-    use super::{Bank, Clients, Counters, PageView, Paid, Payout, Remote, app};
+    use super::{Bank, Clients, Counters, PageView, Paid, Payout, Remote, app, service};
 
     #[derive(Serialize, Outgoing)]
     #[outgoing(name = "payouts")]
@@ -189,7 +194,7 @@ mod tests {
             bank: Arc::new(Bank(Remote::down_for(1))),
             ..Clients::default()
         };
-        let tb = TestApp::with_state(app(), |_| clients).await?;
+        let tb = TestApp::start(service(clients)).await?;
 
         tb.broker::<KafkaBroker>()
             .message(&Requested {
@@ -220,7 +225,7 @@ mod tests {
             counters: Arc::new(Counters(Remote::down_for(1))),
             ..Clients::default()
         };
-        let tb = TestApp::with_state(app(), |_| clients).await?;
+        let tb = TestApp::start(service(clients)).await?;
 
         tb.broker::<KafkaBroker>()
             .message(&Viewed {
