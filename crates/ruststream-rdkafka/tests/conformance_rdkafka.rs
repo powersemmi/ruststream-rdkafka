@@ -18,7 +18,7 @@ use ruststream::conformance::{
     capabilities, harness, in_process, lifecycle, message_shape, retry, settlement,
 };
 use ruststream::testing::Backlog;
-use ruststream::{Bytes, FromFramework, HeaderMap, Name, Settle};
+use ruststream::{Bytes, FromFramework, HeaderMap, Name, Settle, nonzero};
 use ruststream_rdkafka::{
     Commit, KafkaBroker, KafkaMessage, KafkaOptions, KafkaPosition, KafkaPublish, KafkaTopic,
     LaneKey, PARTITION_KEY_HEADER, StartOffset,
@@ -202,6 +202,17 @@ async fn the_in_process_broker_passes_seeking() {
     capabilities::seeking(in_process, in_process_topic, |connected| {
         connected.publisher(KafkaPublish::default())
     })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_in_process_broker_passes_seeking_with_backlog() {
+    capabilities::seeking_with_backlog(
+        in_process,
+        in_process_topic,
+        |connected| connected.publisher(KafkaPublish::default()),
+        nonzero!(1000),
+    )
     .await;
 }
 
@@ -569,6 +580,22 @@ async fn passes_seeking_capability() {
         || KafkaBroker::new([url.clone()]),
         |name| topic_created(&url, &group, name),
         |connected| connected.publisher(KafkaPublish::default()),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_seeking_with_backlog_capability() {
+    let Some(url) = live_cluster().await else {
+        return;
+    };
+    let group = group("seeking-backlog");
+    capabilities::seeking_with_backlog(
+        || KafkaBroker::new([url.clone()]),
+        // A short prefetch, so that the backlog is far beyond what the consumer holds.
+        |name| topic_created(&url, &group, name).config("queued.min.messages", "10"),
+        |connected| connected.publisher(KafkaPublish::default()),
+        nonzero!(1000),
     )
     .await;
 }
